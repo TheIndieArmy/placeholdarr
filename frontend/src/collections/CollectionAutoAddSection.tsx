@@ -7,7 +7,7 @@ import { BrandSelect } from "../BrandSelect";
 import { getCollectionTheme } from "./collectionTheme";
 import type { ThemeMode } from "../brandTypes";
 import { ToggleSwitch } from "./ToggleSwitch";
-import { normalizeAutoAddConfig } from "./collectionAutoAddUtils";
+import { DEFAULT_AUTO_ADD_MISSING_LIMIT, normalizeAutoAddConfig } from "./collectionAutoAddUtils";
 
 const DEFAULT_AUTO_ADD: CollectionAutoAddConfig = {
   enabled: true,
@@ -18,7 +18,7 @@ const DEFAULT_AUTO_ADD: CollectionAutoAddConfig = {
   monitored: true,
   search: false,
   tags: ["placeholdarr-discover"],
-  missing_limit: 10,
+  missing_limit: DEFAULT_AUTO_ADD_MISSING_LIMIT,
   prune: { enabled: false, grace_days: 14 },
 };
 
@@ -49,6 +49,8 @@ export function CollectionAutoAddSection(props: {
   hideHeader?: boolean;
   /** When false, hide instance pickers until Plex library type is known. */
   arrTargetsReady?: boolean;
+  /** Shown directly under the titles-you-don't-have toggle (e.g. genre TMDB gaps). */
+  genreDiscoverNotice?: string | null;
 }) {
   const isLight = props.themeMode === "light";
   const theme = getCollectionTheme(isLight);
@@ -133,7 +135,7 @@ export function CollectionAutoAddSection(props: {
     props.autoAdd?.missing_limit ?? props.autoAdd?.max_per_run ?? DEFAULT_AUTO_ADD.missing_limit;
   const pruneEnabled = Boolean(props.autoAdd?.prune?.enabled);
   const pruneGrace = props.autoAdd?.prune?.grace_days ?? 14;
-  const showPruneSection = instanceKeys.length > 0 || pruneEnabled;
+  const pruneLocked = instanceKeys.length === 0 && !pruneEnabled;
 
   return (
     <div className={layout === "section" ? `border-t pt-4 ${theme.divider}` : "space-y-3"}>
@@ -155,7 +157,7 @@ export function CollectionAutoAddSection(props: {
           {props.disabledReason}
         </p>
       ) : null}
-      <label className={`flex flex-wrap items-center gap-3 text-[13px] ${theme.label} ${disabled ? "opacity-50" : ""}`}>
+      <div className={`flex flex-wrap items-center gap-3 text-[13px] ${theme.label} ${disabled ? "opacity-50" : ""}`}>
         <ToggleSwitch
           checked={Boolean(props.autoAdd?.enabled) && !disabled}
           accentHex={props.accentHex}
@@ -168,6 +170,14 @@ export function CollectionAutoAddSection(props: {
                     ...DEFAULT_AUTO_ADD,
                     ...(config?.enabled ? config : {}),
                     enabled: true,
+                    missing_limit:
+                      config?.missing_limit ??
+                      config?.max_per_run ??
+                      DEFAULT_AUTO_ADD.missing_limit,
+                    max_per_run:
+                      config?.missing_limit ??
+                      config?.max_per_run ??
+                      DEFAULT_AUTO_ADD.missing_limit,
                   }
                 : { enabled: false },
             )
@@ -181,20 +191,31 @@ export function CollectionAutoAddSection(props: {
               type="number"
               className={theme.field}
               style={{ width: 90 }}
-              value={missingLimit ?? 10}
+              value={
+                typeof missingLimit === "number" && Number.isFinite(missingLimit)
+                  ? missingLimit
+                  : DEFAULT_AUTO_ADD.missing_limit
+              }
               min={1}
-              max={50}
+              max={100}
               onChange={(e) => {
                 const raw = e.target.value;
-                const parsed = raw === "" ? 10 : Number(raw);
+                const parsed = raw === "" ? DEFAULT_AUTO_ADD_MISSING_LIMIT : Number(raw);
                 patchConfig({
-                  missing_limit: Number.isFinite(parsed) ? Math.min(50, Math.max(1, parsed)) : 10,
+                  missing_limit: Number.isFinite(parsed)
+                    ? Math.min(100, Math.max(1, parsed))
+                    : DEFAULT_AUTO_ADD_MISSING_LIMIT,
                 });
               }}
             />
           </>
         ) : null}
-      </label>
+      </div>
+      {props.autoAdd?.enabled && !disabled && props.genreDiscoverNotice ? (
+        <p className={`text-[13px] ${isLight ? "text-amber-800" : "text-amber-300"}`}>
+          {props.genreDiscoverNotice}
+        </p>
+      ) : null}
       {props.autoAdd?.enabled && !disabled ? (
         <>
           <div className="mt-4 space-y-2">
@@ -308,55 +329,58 @@ export function CollectionAutoAddSection(props: {
               </>
             ) : null}
           </div>
-          {showPruneSection ? (
-            <div className={`mt-4 rounded-lg border px-3 py-3 space-y-2 ${theme.divider}`}>
-              <label className={`flex flex-wrap items-center gap-3 text-[13px] ${theme.label}`}>
-                <ToggleSwitch
-                  checked={pruneEnabled}
-                  accentHex={props.accentHex}
-                  ariaLabel="Prune never-played auto-adds"
-                  onChange={(next) =>
-                    patchConfig({
-                      prune: { enabled: next, grace_days: pruneGrace },
-                    })
-                  }
-                />
-                <span className="shrink-0">Prune never-played auto-adds after grace period</span>
-              </label>
-              <p className={`text-[12px] ${theme.muted}`}>
-                Grace resets while a title is still on this collection&apos;s would-add list. After it drops off and
-                nothing was played, it can be removed from Arr.
-              </p>
-              <label
-                className={`flex items-center gap-2 text-[13px] ${theme.label} ${!pruneEnabled ? "opacity-50" : ""}`}
-              >
-                Grace days
-                <input
-                  type="number"
-                  className={theme.field}
-                  style={{ width: 72 }}
-                  value={pruneGrace}
-                  min={1}
-                  max={365}
-                  disabled={!pruneEnabled}
-                  onChange={(e) => {
-                    if (!pruneEnabled) return;
-                    const parsed = Number(e.target.value);
-                    patchConfig({
-                      prune: {
-                        enabled: true,
-                        grace_days: Number.isFinite(parsed) ? Math.min(365, Math.max(1, parsed)) : 14,
-                      },
-                    });
-                  }}
-                />
-              </label>
+          <div
+            className={`mt-4 rounded-lg border px-3 py-3 space-y-2 ${theme.divider} ${pruneLocked ? "opacity-60" : ""}`}
+          >
+            <div className={`flex flex-wrap items-center gap-3 text-[13px] ${theme.label}`}>
+              <ToggleSwitch
+                checked={pruneEnabled}
+                accentHex={props.accentHex}
+                ariaLabel="Prune never-played auto-adds"
+                disabled={pruneLocked}
+                onChange={(next) =>
+                  patchConfig({
+                    prune: { enabled: next, grace_days: pruneGrace },
+                  })
+                }
+              />
+              <span className="shrink-0">Prune never-played auto-adds after grace period</span>
             </div>
-          ) : arrTargetsReady ? (
-            <p className={`mt-4 text-[12px] ${theme.muted}`}>
-              Select at least one {arrLabel} instance above to configure prune.
+            <p className={`text-[12px] ${theme.muted}`}>
+              Titles this collection added are safe while they still match its settings. Once one stops matching,
+              the grace period starts. If nobody has played it by the end, Placeholdarr removes it from{" "}
+              {arrLabel}. Played titles and titles with a real file are never pruned.
             </p>
-          ) : null}
+            <label
+              className={`flex items-center gap-2 text-[13px] ${theme.label} ${!pruneEnabled ? "opacity-50" : ""}`}
+            >
+              Grace days
+              <input
+                type="number"
+                className={theme.field}
+                style={{ width: 72 }}
+                value={pruneGrace}
+                min={1}
+                max={365}
+                disabled={!pruneEnabled}
+                onChange={(e) => {
+                  if (!pruneEnabled) return;
+                  const parsed = Number(e.target.value);
+                  patchConfig({
+                    prune: {
+                      enabled: true,
+                      grace_days: Number.isFinite(parsed) ? Math.min(365, Math.max(1, parsed)) : 14,
+                    },
+                  });
+                }}
+              />
+            </label>
+            {pruneLocked ? (
+              <p className={`text-[12px] ${theme.muted}`}>
+                Select at least one {arrLabel} instance above to turn on prune.
+              </p>
+            ) : null}
+          </div>
         </>
       ) : null}
     </div>

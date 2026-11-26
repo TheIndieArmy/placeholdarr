@@ -1,3 +1,5 @@
+import { DEFAULT_AUTO_ADD_MISSING_LIMIT } from "./collectionAutoAddUtils";
+
 /** Upper bound on titles per collection from library + not-in-library caps (null = no finite cap). */
 export function maxCappedTitlesPerCollection(params: {
   includeLibrary: boolean;
@@ -21,7 +23,7 @@ export function maxCappedTitlesPerCollection(params: {
     }
   }
   if (autoAddEnabled) {
-    const missing = params.missingLimit ?? 10;
+    const missing = params.missingLimit ?? DEFAULT_AUTO_ADD_MISSING_LIMIT;
     total += Math.max(0, missing);
   }
   if (libraryUnbounded) {
@@ -50,7 +52,7 @@ export function minItemsVersusCapsConflict(params: {
     parts.push(`${params.libraryLimit} in your library`);
   }
   if (params.autoAddEnabled) {
-    const missing = params.missingLimit ?? 10;
+    const missing = params.missingLimit ?? DEFAULT_AUTO_ADD_MISSING_LIMIT;
     parts.push(`${missing} not in your library`);
   }
   const capPhrase =

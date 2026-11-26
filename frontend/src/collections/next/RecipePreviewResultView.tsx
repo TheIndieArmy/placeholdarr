@@ -3,6 +3,7 @@ import { FG_ON_ACCENT_TEXT_CLASS, accentFilledStyle } from "../../brandAccentUi"
 import type { ThemeMode } from "../../brandTypes";
 import type { CollectionPreviewResponse, PlexSectionOption } from "../../types/api";
 import { CatalogSamplePoster, PosterTitleFallback } from "../collectionPreviewPosters";
+import { PREVIEW_POSTER_GRID_CLASS, PreviewPosterSkeletons } from "../previewPosterGrid";
 import { CollectionThemeProvider, getCollectionTheme } from "../collectionTheme";
 import { PreviewLibraryChips } from "./PreviewLibraryChips";
 
@@ -45,7 +46,7 @@ export function RecipePreviewResultView(props: {
   const targetLibraries = props.sections.filter((s) => props.sectionIds.includes(s.id));
   const showLibraryTicks = targetLibraries.length > 1;
   const stages: { label: string; value: number | null | undefined }[] = [
-    { label: "List candidates", value: preview?.tmdb_candidates },
+    { label: "From sources", value: preview?.source_pool ?? preview?.tmdb_candidates },
     { label: "Matched in catalog", value: preview?.matched_in_catalog },
     { label: "After filters", value: preview?.after_filters },
     { label: "Selected", value: preview?.selected },
@@ -60,10 +61,8 @@ export function RecipePreviewResultView(props: {
   const tabStyle = (active: boolean) =>
     active ? { ...accentFilledStyle(props.accentHex), borderColor: props.accentHex } : undefined;
 
-  const posterGridClass =
-    props.layout === "sheet"
-      ? "grid grid-cols-4 gap-2 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-10"
-      : "grid grid-cols-4 gap-2 sm:grid-cols-5";
+  const posterGridClass = props.layout === "sheet" ? PREVIEW_POSTER_GRID_CLASS : "grid grid-cols-4 gap-2 sm:grid-cols-5";
+  const refreshPosters = loading && Boolean(preview);
 
   return (
     <CollectionThemeProvider value={theme}>
@@ -71,7 +70,16 @@ export function RecipePreviewResultView(props: {
         <div className="flex items-center gap-2">
           <span className={`min-w-0 flex-1 truncate ${theme.heading}`}>{props.title ?? "Preview"}</span>
           {loading ? (
-            <span className="h-2 w-2 animate-pulse rounded-full" style={{ backgroundColor: props.accentHex }} />
+            <span className="flex items-center gap-2 shrink-0">
+              <span
+                className="h-2 w-2 animate-pulse rounded-full"
+                style={{ backgroundColor: props.accentHex }}
+                aria-hidden
+              />
+              <span className="text-[11px] font-headline uppercase tracking-wider" style={{ color: props.accentHex }}>
+                Updating…
+              </span>
+            </span>
           ) : null}
         </div>
         {error ? <p className="text-[13px] text-red-400">{error}</p> : null}
@@ -105,32 +113,36 @@ export function RecipePreviewResultView(props: {
               </div>
             ) : null}
             <div className={posterGridClass}>
-              {missingItems.map((item) => {
-                const sync = Boolean(item.would_auto_add);
-                return (
-                  <div
-                    key={`${item.tmdb_id ?? ""}:${item.tvdb_id ?? ""}:${item.title}:${item.year ?? ""}`}
-                    title={`${item.title}${item.year ? ` (${item.year})` : ""}${sync ? " · Added on next sync" : ""}`}
-                    className={`relative aspect-[2/3] w-full overflow-hidden rounded-md ${theme.posterFallback} ${
-                      sync ? "outline outline-2 outline-offset-[-2px] outline-amber-400" : "opacity-70"
-                    }`}
-                  >
-                    {item.poster ? (
-                      <img src={item.poster} alt={item.title} className="h-full w-full object-cover" loading="lazy" />
-                    ) : (
-                      <PosterTitleFallback title={item.title} />
-                    )}
-                    {sync ? (
-                      <span className="absolute left-1 top-1 rounded bg-amber-500/90 px-1 text-[8px] font-headline uppercase tracking-wider text-black">
-                        Sync
-                      </span>
-                    ) : null}
-                  </div>
-                );
-              })}
+              {refreshPosters ? (
+                <PreviewPosterSkeletons count={30} />
+              ) : (
+                missingItems.map((item) => {
+                  const sync = Boolean(item.would_auto_add);
+                  return (
+                    <div
+                      key={`${item.tmdb_id ?? ""}:${item.tvdb_id ?? ""}:${item.title}:${item.year ?? ""}`}
+                      title={`${item.title}${item.year ? ` (${item.year})` : ""}${sync ? " · Added on next sync" : ""}`}
+                      className={`relative aspect-[2/3] w-full overflow-hidden rounded-md ${theme.posterFallback} ${
+                        sync ? "outline outline-2 outline-offset-[-2px] outline-amber-400" : "opacity-70"
+                      }`}
+                    >
+                      {item.poster ? (
+                        <img src={item.poster} alt={item.title} className="h-full w-full object-cover" loading="lazy" />
+                      ) : (
+                        <PosterTitleFallback title={item.title} />
+                      )}
+                      {sync ? (
+                        <span className="absolute left-1 top-1 rounded bg-amber-500/90 px-1 text-[8px] font-headline uppercase tracking-wider text-black">
+                          Sync
+                        </span>
+                      ) : null}
+                    </div>
+                  );
+                })
+              )}
             </div>
           </>
-        ) : sample.length ? (
+        ) : sample.length && !refreshPosters ? (
           <>
             <div className={`flex flex-wrap items-center gap-2 text-[12px] ${theme.muted}`}>
               <span className="inline-flex items-center gap-1">
@@ -169,6 +181,10 @@ export function RecipePreviewResultView(props: {
               ))}
             </div>
           </>
+        ) : refreshPosters || (loading && !preview) ? (
+          <div className={posterGridClass}>
+            <PreviewPosterSkeletons count={30} />
+          </div>
         ) : !loading && preview ? (
           <p className={`text-[13px] ${theme.muted}`}>Nothing in your library matches this collection yet.</p>
         ) : null}

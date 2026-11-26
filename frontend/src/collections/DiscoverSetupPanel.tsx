@@ -23,9 +23,10 @@ import {
   type DiscoverStarterPresetKey,
 } from "./discoverStarterSets";
 import { getCollectionTheme } from "./collectionTheme";
-import { CollectionAutoAddSection } from "./CollectionAutoAddSection";
+import { CollectionShelfContentsSection } from "./CollectionShelfContentsSection";
 import {
   buildAutoAddPayload,
+  DEFAULT_AUTO_ADD_MISSING_LIMIT,
   isCollectionAutoAddReady,
 } from "./collectionAutoAddUtils";
 import type { CollectionAutoAddConfig } from "../types/api";
@@ -42,9 +43,32 @@ import { buildFilmstrip, filmstripForLibrary } from "./next/filmstrip";
 import { PlexRowMock } from "./next/PlexRowMock";
 import { PreviewDock } from "./next/PreviewDock";
 import { PreviewSheet } from "./next/PreviewSheet";
+import { CollectionsPostCreatePrompt } from "./next/CollectionsPostCreatePrompt";
 import { useDiscoverShelfPreview, useRecipePreview } from "./next/useRecipePreview";
 
 const LAYOUT_CLASS = "w-full min-w-[max(100%,52rem)] max-w-4xl mx-auto pb-16";
+
+function discoverContentsSummary(
+  includeLibrary: boolean,
+  libraryLimit: number | null,
+  autoAdd: CollectionAutoAddConfig | null,
+): string {
+  const nonLibraryOn = Boolean(autoAdd?.enabled);
+  if (!includeLibrary && !nonLibraryOn) {
+    return "Turn on at least one source";
+  }
+  const parts: string[] = [];
+  if (includeLibrary) {
+    parts.push(
+      libraryLimit != null && libraryLimit > 0 ? `up to ${libraryLimit} in library` : "library titles",
+    );
+  }
+  if (nonLibraryOn) {
+    const missingCap = autoAdd?.missing_limit ?? autoAdd?.max_per_run ?? DEFAULT_AUTO_ADD_MISSING_LIMIT;
+    parts.push(`up to ${missingCap} not in library`);
+  }
+  return parts.join(" + ");
+}
 
 function arrangeOptionsForShelf(shelf: DiscoverPresetShelf): { value: string; label: string }[] {
   return collectionArrangeSortOptions(shelf.plex_section_type === "show" ? "show" : "movie");
@@ -146,19 +170,26 @@ export function DiscoverSetupPanel(props: {
     null,
   );
   const [applyRowOrder, setApplyRowOrder] = useState(true);
+  const [postCreatePromptOpen, setPostCreatePromptOpen] = useState(false);
   const [defaultCollectionLimit, setDefaultCollectionLimit] = useState(20);
   const [shelfLayout, setShelfLayout] = useState<Record<string, DiscoverShelfLayout>>({});
   const [applyError, setApplyError] = useState<string | null>(null);
   const [applying, setApplying] = useState(false);
   const [autoAddMovie, setAutoAddMovie] = useState<CollectionAutoAddConfig | null>(null);
   const [autoAddShow, setAutoAddShow] = useState<CollectionAutoAddConfig | null>(null);
+  const [movieIncludeLibrary, setMovieIncludeLibrary] = useState(true);
+  const [movieLibraryLimit, setMovieLibraryLimit] = useState<number | null>(20);
+  const [showIncludeLibrary, setShowIncludeLibrary] = useState(true);
+  const [showLibraryLimit, setShowLibraryLimit] = useState<number | null>(20);
 
   const plexReady = sectionsLoaded && !sectionsError && sections.length > 0;
+  // Dock preview can fall back when nothing is expanded. Row expand UI only follows previewShelfId.
   const focusedShelf =
     shelves.find((s) => s.shelf_id === previewShelfId) ??
     shelves.find((s) => selectedShelfIds.has(s.shelf_id)) ??
     shelves[0] ??
     null;
+  const expandedShelfId = previewShelfId;
 
   const movieShelves = useMemo(
     () => sortShelvesByOrder(
@@ -333,6 +364,27 @@ export function DiscoverSetupPanel(props: {
 
   const movieAutoAddOk = !movieShelfSelected || isCollectionAutoAddReady(autoAddMovie);
   const showAutoAddOk = !showShelfSelected || isCollectionAutoAddReady(autoAddShow);
+  const movieContentsOk =
+    !movieShelfSelected || movieIncludeLibrary || Boolean(autoAddMovie?.enabled);
+  const showContentsOk = !showShelfSelected || showIncludeLibrary || Boolean(autoAddShow?.enabled);
+
+  const discoverContents = useMemo(() => {
+    const out: Record<string, { include_library: boolean; library_limit: number | null }> = {};
+    if (movieShelfSelected) {
+      out.movie = { include_library: movieIncludeLibrary, library_limit: movieLibraryLimit };
+    }
+    if (showShelfSelected) {
+      out.show = { include_library: showIncludeLibrary, library_limit: showLibraryLimit };
+    }
+    return Object.keys(out).length ? out : null;
+  }, [
+    movieShelfSelected,
+    showShelfSelected,
+    movieIncludeLibrary,
+    movieLibraryLimit,
+    showIncludeLibrary,
+    showLibraryLimit,
+  ]);
 
   const canApply =
     plexReady &&
@@ -342,7 +394,9 @@ export function DiscoverSetupPanel(props: {
     (!movieGenresSelected || movieGenreValues.length > 0) &&
     (!showGenresSelected || showGenreValues.length > 0) &&
     movieAutoAddOk &&
-    showAutoAddOk;
+    showAutoAddOk &&
+    movieContentsOk &&
+    showContentsOk;
 
   const focusedType: "movie" | "show" = focusedShelf?.plex_section_type === "show" ? "show" : "movie";
   const focusedIsSet = focusedShelf?.kind === "collection_set";
@@ -361,6 +415,7 @@ export function DiscoverSetupPanel(props: {
     setValues: focusedSetValues,
     autoAdd: focusedAutoAdd,
     autoAddReady: focusedAutoAddReady,
+    contents: discoverContents,
   });
   const [discoverChildTitle, setDiscoverChildTitle] = useState<string | null>(null);
   const discoverChildRows = useMemo(
@@ -378,6 +433,7 @@ export function DiscoverSetupPanel(props: {
     focusedIsSet ? (selectedDiscoverChild?.definition ?? null) : null,
     focusedSectionIds,
     focusedType,
+    focusedType === "movie" ? autoAddMovie : autoAddShow,
   );
   const dockState = focusedIsSet ? discoverChildPreview : shelfPreview;
   const [sheetOpen, setSheetOpen] = useState(false);
@@ -408,6 +464,7 @@ export function DiscoverSetupPanel(props: {
         set_values: Object.keys(set_values).length ? set_values : undefined,
         apply_row_order: applyRowOrder,
         auto_add: Object.keys(auto_add).length ? auto_add : undefined,
+        contents: discoverContents ?? undefined,
         shelf_layout: Object.fromEntries(
           [...selectedShelfIds].map((id) => {
             const row = shelfLayout[id];
@@ -423,7 +480,7 @@ export function DiscoverSetupPanel(props: {
           }),
         ),
       });
-      props.onDone();
+      setPostCreatePromptOpen(true);
     } catch (err) {
       setApplyError(err instanceof Error ? err.message : "Discover preset apply failed");
     } finally {
@@ -589,12 +646,12 @@ export function DiscoverSetupPanel(props: {
 
   function renderNextRow(shelf: DiscoverPresetShelf) {
     const checked = selectedShelfIds.has(shelf.shelf_id);
-    const focused = focusedShelf?.shelf_id === shelf.shelf_id;
+    const expanded = expandedShelfId === shelf.shelf_id;
     return (
       <div
         key={shelf.shelf_id}
         className={`flex flex-col rounded-lg border px-2.5 py-2 transition-colors ${
-          focused
+          expanded
             ? isLight
               ? "border-sky-300 bg-sky-50"
               : "border-[#4b5a70] bg-[#1e2430]"
@@ -615,8 +672,11 @@ export function DiscoverSetupPanel(props: {
         />
         <button
           type="button"
-          onClick={() => setPreviewShelfId(shelf.shelf_id)}
+          onClick={() =>
+            setPreviewShelfId((current) => (current === shelf.shelf_id ? null : shelf.shelf_id))
+          }
           className={`flex min-w-0 flex-1 items-baseline gap-2 text-left ${checked ? "" : "opacity-60"}`}
+          aria-expanded={expanded}
         >
           <span className={`truncate text-[14px] font-semibold ${isLight ? "text-slate-900" : "text-slate-100"}`}>
             {shelfLabel(shelf)}
@@ -624,14 +684,14 @@ export function DiscoverSetupPanel(props: {
           <span className={`ml-auto shrink-0 text-[12px] ${theme.muted}`}>{checked ? shelfSummary(shelf) : "Not included"}</span>
         </button>
         <span
-          className={`material-symbols-outlined shrink-0 ${focused ? "" : theme.iconMuted}`}
-          style={{ fontSize: 18, color: focused ? accentHex : undefined }}
+          className={`material-symbols-outlined shrink-0 ${expanded ? "" : theme.iconMuted}`}
+          style={{ fontSize: 18, color: expanded ? accentHex : undefined }}
           aria-hidden
         >
-          {focused && checked ? "expand_less" : "expand_more"}
+          {expanded && checked ? "expand_less" : "expand_more"}
         </span>
         </div>
-        {focused && checked ? (
+        {expanded && checked ? (
           <div className="flex flex-col gap-3 px-1 pb-1 pt-3">
             <p className={`text-[12px] ${theme.muted}`}>{shelfSubtext(shelf)}</p>
             {renderShelfControls(shelf, "flex flex-wrap items-end gap-3")}
@@ -831,18 +891,21 @@ export function DiscoverSetupPanel(props: {
         </div>
         <LibrarySkipHint theme={theme} type="movie" selected={movieShelfSelected} />
         <p className={`mt-3 text-[12px] ${theme.muted}`}>
-          <span className="font-semibold text-inherit">TMDB rows</span> are single collections from TMDB.{" "}
-          <span className="font-semibold text-inherit">Collection sets</span> add one Plex collection per genre you pick.
-          Controls sit on the same line as each checked recipe.
+          Each TMDB row becomes one Plex collection. Controls sit on the same line as each checked row. For genre, studio,
+          or network shelves, use Collection sets in Recipes.
         </p>
         <p className={`mt-2 text-[12px] font-headline uppercase tracking-widest ${theme.sectionLabel}`}>TMDB rows</p>
         <div className="mt-2 flex flex-col gap-2">
           {movieRowShelves.map((shelf) => renderShelfRow(shelf))}
         </div>
-        <p className={`mt-4 text-[12px] font-headline uppercase tracking-widest ${theme.sectionLabel}`}>Collection sets</p>
-        <div className="mt-2 flex flex-col gap-2">
-          {movieSetShelves.map((shelf) => renderShelfRow(shelf))}
-        </div>
+        {movieSetShelves.length ? (
+          <>
+            <p className={`mt-4 text-[12px] font-headline uppercase tracking-widest ${theme.sectionLabel}`}>Collection sets</p>
+            <div className="mt-2 flex flex-col gap-2">
+              {movieSetShelves.map((shelf) => renderShelfRow(shelf))}
+            </div>
+          </>
+        ) : null}
       </section>
 
       <section className={`mb-6 rounded-xl border p-5 ${theme.blockCard}`}>
@@ -859,59 +922,74 @@ export function DiscoverSetupPanel(props: {
         </div>
         <LibrarySkipHint theme={theme} type="show" selected={showShelfSelected} />
         <p className={`mt-3 text-[12px] ${theme.muted}`}>
-          Same split as movies: TMDB rows vs a per-genre collection set.
+          Same TMDB rows as movies. Use Collection sets in Recipes for per-genre shelves.
         </p>
         <p className={`mt-2 text-[12px] font-headline uppercase tracking-widest ${theme.sectionLabel}`}>TMDB rows</p>
         <div className="mt-2 flex flex-col gap-2">
           {showRowShelves.map((shelf) => renderShelfRow(shelf))}
         </div>
-        <p className={`mt-4 text-[12px] font-headline uppercase tracking-widest ${theme.sectionLabel}`}>Collection sets</p>
-        <div className="mt-2 flex flex-col gap-2">
-          {showSetShelves.map((shelf) => renderShelfRow(shelf))}
-        </div>
+        {showSetShelves.length ? (
+          <>
+            <p className={`mt-4 text-[12px] font-headline uppercase tracking-widest ${theme.sectionLabel}`}>Collection sets</p>
+            <div className="mt-2 flex flex-col gap-2">
+              {showSetShelves.map((shelf) => renderShelfRow(shelf))}
+            </div>
+          </>
+        ) : null}
       </section>
 
       <section className={`mb-6 rounded-xl border p-5 ${theme.blockCard}`}>
-        <h2 className={`text-[13px] font-headline uppercase tracking-widest ${theme.sectionLabel}`}>4 · Auto-add</h2>
+        <h2 className={`text-[13px] font-headline uppercase tracking-widest ${theme.sectionLabel}`}>
+          4 · What&apos;s in each collection
+        </h2>
         <p className={`mt-1 text-[13px] ${theme.muted}`}>
-          Optional: on each sync, add Missing from ARR titles to Radarr or Sonarr for the recipes you create below.
+          Caps for titles already in your library and titles to send to Radarr or Sonarr on sync.
         </p>
         {movieShelfSelected ? (
           <div className="mt-4">
-            <CollectionAutoAddSection
+            <CollectionShelfContentsSection
               layout="panel"
               themeMode={props.themeMode}
               accentHex={accentHex}
               mediaType="movie"
+              includeLibrary={movieIncludeLibrary}
+              libraryLimit={movieLibraryLimit}
+              onIncludeLibraryChange={setMovieIncludeLibrary}
+              onLibraryLimitChange={setMovieLibraryLimit}
               autoAdd={autoAddMovie}
-              onChange={(next) => setAutoAddMovie(next ?? null)}
+              onAutoAddChange={(next) => setAutoAddMovie(next ?? null)}
               scopeHint="Applies to every movie Discover recipe and collection set created in this run."
+              arrTargetsReady={movieSectionId !== ""}
             />
           </div>
         ) : null}
         {showShelfSelected ? (
           <div className={movieShelfSelected ? "mt-4 pt-4 border-t border-[#424753]/30" : "mt-4"}>
-            <CollectionAutoAddSection
+            <CollectionShelfContentsSection
               layout="panel"
               themeMode={props.themeMode}
               accentHex={accentHex}
               mediaType="show"
+              includeLibrary={showIncludeLibrary}
+              libraryLimit={showLibraryLimit}
+              onIncludeLibraryChange={setShowIncludeLibrary}
+              onLibraryLimitChange={setShowLibraryLimit}
               autoAdd={autoAddShow}
-              onChange={(next) => setAutoAddShow(next ?? null)}
+              onAutoAddChange={(next) => setAutoAddShow(next ?? null)}
               scopeHint="Applies to every TV Discover recipe and collection set created in this run."
+              arrTargetsReady={showSectionId !== ""}
             />
           </div>
         ) : null}
         {!movieShelfSelected && !showShelfSelected ? (
-          <p className={`mt-3 text-[13px] ${theme.muted}`}>Select movie or TV collections above to configure auto-add.</p>
+          <p className={`mt-3 text-[13px] ${theme.muted}`}>Select movie or TV collections above to configure contents.</p>
         ) : null}
       </section>
 
       <section className={`mb-6 rounded-xl border p-5 ${theme.blockCard}`}>
-        <h2 className={`text-[13px] font-headline uppercase tracking-widest ${theme.sectionLabel}`}>5 · Options</h2>
-        <p className={`mt-1 text-[13px] ${theme.muted}`}>
-          Arrange by and item limits are set on each recipe above (for example release date on Upcoming, random on Genres).
-        </p>
+        <h2 className={`text-[13px] font-headline uppercase tracking-widest ${theme.sectionLabel}`}>
+          5 · Row order
+        </h2>
         <label className={`mt-3 flex items-start gap-2.5 text-[14px] ${theme.label}`}>
           <BrandCheckbox
             checked={applyRowOrder}
@@ -925,19 +1003,8 @@ export function DiscoverSetupPanel(props: {
           <span>
             Apply preset Recommended row order after create
             <span className={`mt-0.5 block text-[12px] ${theme.muted}`}>
-              Reorders only the Discover collections you create. Change order anytime under Collections → Ordering
-              {props.onOpenOrdering ? (
-                <>
-                  {" "}
-                  (
-                  <button type="button" className="underline" onClick={() => props.onOpenOrdering?.()}>
-                    open Ordering
-                  </button>
-                  ).
-                </>
-              ) : (
-                "."
-              )}
+              Reorders only the Discover collections you create in this run. Change order later under Collections →
+              Ordering.
             </span>
           </span>
         </label>
@@ -983,6 +1050,20 @@ export function DiscoverSetupPanel(props: {
     </div>
   );
 
+  const postCreateOrderingPrompt = (
+    <CollectionsPostCreatePrompt
+      open={postCreatePromptOpen}
+      themeMode={props.themeMode}
+      accentHex={accentHex}
+      onStay={() => setPostCreatePromptOpen(false)}
+      onGoToOrdering={() => {
+        setPostCreatePromptOpen(false);
+        props.onOpenOrdering?.();
+        props.onDone();
+      }}
+    />
+  );
+
   if (useNextLayout) {
     const movieLibraryTitle = sections.find((s) => s.id === movieSectionId)?.title;
     const showLibraryTitle = sections.find((s) => s.id === showSectionId)?.title;
@@ -994,6 +1075,8 @@ export function DiscoverSetupPanel(props: {
       showGenresSelected && !showGenreValues.length ? "Pick TV genres" : null,
       !movieAutoAddOk ? "Finish Radarr targets" : null,
       !showAutoAddOk ? "Finish Sonarr targets" : null,
+      !movieContentsOk ? "Turn on library or not-in-library for movies" : null,
+      !showContentsOk ? "Turn on library or not-in-library for TV" : null,
     ].filter((v): v is string => Boolean(v));
     const readyLabel = [
       reviewMovieCount ? `${reviewMovieCount} movie row${reviewMovieCount === 1 ? "" : "s"}` : null,
@@ -1053,8 +1136,8 @@ export function DiscoverSetupPanel(props: {
               Discover setup
             </h1>
             <p className={`mt-1 max-w-2xl text-[14px] ${theme.muted}`}>
-              Streaming-style rows for Plex: trending, popular, upcoming, and one collection per genre. For studio or
-              network collections, create a Collection set instead.
+              Streaming-style rows for Plex: trending, popular, and upcoming. For genre, studio, or network collections,
+              create a Collection set in Recipes.
             </p>
           </div>
           <span className="rounded-full border border-sky-400/40 bg-sky-500/10 px-2 py-0.5 text-[11px] font-headline uppercase tracking-wider text-sky-300">
@@ -1118,41 +1201,56 @@ export function DiscoverSetupPanel(props: {
 
         <BuilderSection
           number={4}
-          title="Titles you don't have"
+          title="What's in each collection"
           themeMode={props.themeMode}
           defaultOpen={false}
-          summary={[
-            movieShelfSelected ? `Movies: ${autoAddMovie?.enabled ? "add to Radarr" : "off"}` : null,
-            showShelfSelected ? `TV: ${autoAddShow?.enabled ? "add to Sonarr" : "off"}` : null,
-          ]
-            .filter(Boolean)
-            .join(" · ") || "Off"}
+          summary={
+            [
+              movieShelfSelected
+                ? `Movies: ${discoverContentsSummary(movieIncludeLibrary, movieLibraryLimit, autoAddMovie)}`
+                : null,
+              showShelfSelected
+                ? `TV: ${discoverContentsSummary(showIncludeLibrary, showLibraryLimit, autoAddShow)}`
+                : null,
+            ]
+              .filter(Boolean)
+              .join(" · ") || "Pick rows above"
+          }
         >
           <div className="flex flex-col gap-4">
-            <p className={`text-[13px] ${theme.muted}`}>
-              Optional: on each sync, send titles these rows find but you do not have to Radarr or Sonarr.
-            </p>
             {movieShelfSelected ? (
-              <CollectionAutoAddSection
+              <CollectionShelfContentsSection
                 layout="panel"
                 themeMode={props.themeMode}
                 accentHex={accentHex}
                 mediaType="movie"
+                includeLibrary={movieIncludeLibrary}
+                libraryLimit={movieLibraryLimit}
+                onIncludeLibraryChange={setMovieIncludeLibrary}
+                onLibraryLimitChange={setMovieLibraryLimit}
                 autoAdd={autoAddMovie}
-                onChange={(next) => setAutoAddMovie(next ?? null)}
+                onAutoAddChange={(next) => setAutoAddMovie(next ?? null)}
                 scopeHint="Applies to every movie row and collection set created in this run."
+                arrTargetsReady={movieSectionId !== ""}
               />
             ) : null}
             {showShelfSelected ? (
-              <CollectionAutoAddSection
-                layout="panel"
-                themeMode={props.themeMode}
-                accentHex={accentHex}
-                mediaType="show"
-                autoAdd={autoAddShow}
-                onChange={(next) => setAutoAddShow(next ?? null)}
-                scopeHint="Applies to every TV row and collection set created in this run."
-              />
+              <div className={movieShelfSelected ? `pt-4 border-t ${theme.divider}` : undefined}>
+                <CollectionShelfContentsSection
+                  layout="panel"
+                  themeMode={props.themeMode}
+                  accentHex={accentHex}
+                  mediaType="show"
+                  includeLibrary={showIncludeLibrary}
+                  libraryLimit={showLibraryLimit}
+                  onIncludeLibraryChange={setShowIncludeLibrary}
+                  onLibraryLimitChange={setShowLibraryLimit}
+                  autoAdd={autoAddShow}
+                  onAutoAddChange={(next) => setAutoAddShow(next ?? null)}
+                  scopeHint="Applies to every TV row and collection set created in this run."
+                  arrTargetsReady={showSectionId !== ""}
+                />
+              </div>
             ) : null}
             {!movieShelfSelected && !showShelfSelected ? (
               <p className={`text-[13px] ${theme.muted}`}>Tick movie or TV rows first.</p>
@@ -1162,33 +1260,30 @@ export function DiscoverSetupPanel(props: {
 
         <BuilderSection
           number={5}
-          title="Where it appears"
+          title="Row order"
           themeMode={props.themeMode}
           defaultOpen={false}
-          summary={applyRowOrder ? "Preset Recommended row order" : "Leave Plex row order alone"}
+          summary={applyRowOrder ? "Preset row order after create" : "Keep Plex row order"}
         >
-          <label className={`flex items-start gap-2.5 text-[14px] ${theme.label}`}>
-            <BrandCheckbox
-              checked={applyRowOrder}
-              size="sm"
-              accentHex={accentHex}
-              themeMode={props.themeMode}
-              align="start"
-              ariaLabel="Apply preset hub order in Plex"
-              onChange={setApplyRowOrder}
-            />
-            <span>
-              Apply the preset Recommended row order after create
-              <span className={`mt-0.5 block text-[12px] ${theme.muted}`}>
-                Only reorders the Discover collections you create. Change order any time on the Ordering page.
+          <div className="flex flex-col gap-4">
+            <label className={`flex items-start gap-2.5 text-[14px] ${theme.label}`}>
+              <BrandCheckbox
+                checked={applyRowOrder}
+                size="sm"
+                accentHex={accentHex}
+                themeMode={props.themeMode}
+                align="start"
+                ariaLabel="Apply preset hub order in Plex"
+                onChange={setApplyRowOrder}
+              />
+              <span>
+                Apply the preset Recommended row order after create
+                <span className={`mt-0.5 block text-[12px] ${theme.muted}`}>
+                  Only reorders the Discover collections you create in this run.
+                </span>
               </span>
-            </span>
-          </label>
-          {props.onOpenOrdering ? (
-            <button type="button" className={`${theme.cancelButton} mt-3`} onClick={() => props.onOpenOrdering?.()}>
-              Open Ordering
-            </button>
-          ) : null}
+            </label>
+          </div>
         </BuilderSection>
       </>
     );
@@ -1222,6 +1317,7 @@ export function DiscoverSetupPanel(props: {
     );
 
     return (
+      <>
       <BuilderShell
         config={nextConfig}
         dock={
@@ -1318,10 +1414,17 @@ export function DiscoverSetupPanel(props: {
           </PreviewSheet>
         }
       />
+      {postCreateOrderingPrompt}
+      </>
     );
   }
 
-  return discoverBody;
+  return (
+    <>
+      {discoverBody}
+      {postCreateOrderingPrompt}
+    </>
+  );
 }
 
 function PresetBadge({ theme }: { theme: ReturnType<typeof getCollectionTheme> }) {

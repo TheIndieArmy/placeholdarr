@@ -767,6 +767,8 @@ export interface CollectionSourceBlock {
   window?: "day" | "week";
   /** tmdb discover / tmdb_discover */
   genre_ids?: number[];
+  /** tmdb discover: "any" (default) matches titles with any listed genre; "all" requires every genre. */
+  genre_match?: "any" | "all";
   year_from?: number | null;
   year_to?: number | null;
   provider_ids?: number[];
@@ -1066,6 +1068,10 @@ export interface CollectionBuilderMeta {
   languages: string[];
   /** Catalog genres merged with TMDB when configured. */
   genres: string[];
+  /** Genres present in Arr catalog only (before TMDB/TVDB picker merge). */
+  catalog_genres?: string[];
+  /** Genre names that map to TMDB Discover for this media type. */
+  genre_tmdb_aligned?: string[];
   /** Distinct Radarr/Sonarr certifications present in the catalog (matches filter evaluation). */
   certifications: string[];
   /** Decade labels (e.g. 1990s) derived from catalog years. */
@@ -1212,6 +1218,8 @@ export interface CollectionPreviewResponse {
   set_collection_count_total?: number;
   would_add_total?: number;
   tmdb_candidates: number | null;
+  /** Unique titles from all sources before Refine (catalog + external not in catalog). */
+  source_pool?: number | null;
   matched_in_catalog: number;
   after_filters: number;
   pinned_in: number;

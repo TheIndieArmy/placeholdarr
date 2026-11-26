@@ -14,7 +14,6 @@ export const MOVIE_SHELF_ORDER = [
   "movie:popular-movies",
   "movie:recently-released",
   "movie:upcoming-movies",
-  "movie:genres",
 ] as const;
 
 export const SHOW_SHELF_ORDER = [
@@ -22,7 +21,6 @@ export const SHOW_SHELF_ORDER = [
   "show:popular-series",
   "show:recently-aired",
   "show:upcoming-series",
-  "show:genres",
 ] as const;
 
 export function resolvePresetNames(preset: string[], options: string[]): string[] {

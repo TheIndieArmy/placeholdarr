@@ -1735,18 +1735,20 @@ a.movie-file-state-dark-tile:focus-visible {
 /* Reserve space for horizontal scrollbar so the dock does not jump when it appears. */
 .dock-filmstrip-outer {
   flex-shrink: 0;
-  height: 6.75rem;
+  /* Poster (6rem) + top pad for badges/outlines + bottom pad for the scrollbar. Fixed so the dock does not jump. */
+  height: 7.25rem;
 }
 
 .dock-filmstrip-row {
   display: flex;
-  height: 6rem;
-  align-items: center;
+  box-sizing: border-box;
+  height: 100%;
+  align-items: flex-start;
   gap: 0.5rem;
   overflow-x: auto;
   overflow-y: hidden;
-  padding-bottom: 0.75rem;
-  box-sizing: content-box;
+  padding-top: 0.25rem;
+  padding-bottom: 0.85rem;
 }
 
 @keyframes dock-delta-fade {

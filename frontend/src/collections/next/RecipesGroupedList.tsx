@@ -43,6 +43,13 @@ export function RecipesGroupedList(props: {
   onDelete: (recipe: CollectionRecipe) => void;
   onToggleEnabled: (recipe: CollectionRecipe, enabled: boolean) => void;
   onOpenOrdering?: () => void;
+  onExportSelected?: () => void;
+  onRunSelected?: () => void;
+  onEnableSelected?: () => void;
+  onDisableSelected?: () => void;
+  onDeleteSelected?: () => void;
+  onClearSelection?: () => void;
+  selectionBusy?: boolean;
 }) {
   const isLight = props.themeMode === "light";
   const theme = getCollectionTheme(isLight);
@@ -74,7 +81,7 @@ export function RecipesGroupedList(props: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.plexReady, sectionKey]);
 
-  const placementFor = (recipeId: number, sectionId: number): Placement | null => {
+  const placementForSection = (recipeId: number, sectionId: number): Placement | null => {
     const hubs = hubsBySection[sectionId];
     if (!hubs) return null;
     const mine = hubs.filter((h) => h.recipe_id === recipeId);
@@ -86,28 +93,41 @@ export function RecipesGroupedList(props: {
     };
   };
 
+  const placementForRecipe = (recipe: CollectionRecipe): Placement | null | undefined => {
+    const ids = recipeSectionIds(recipe);
+    if (!ids.length) return null;
+    let sawHubData = false;
+    const total: Placement = { hubs: 0, recommended: 0, home: 0, shared: 0 };
+    for (const sectionId of ids) {
+      const row = placementForSection(recipe.id, sectionId);
+      if (row === null) continue;
+      sawHubData = true;
+      total.hubs += row.hubs;
+      total.recommended += row.recommended;
+      total.home += row.home;
+      total.shared += row.shared;
+    }
+    if (!sawHubData) return undefined;
+    return total;
+  };
+
+  const libraryLabel = (recipe: CollectionRecipe) => {
+    const ids = recipeSectionIds(recipe);
+    const names = ids.map((id) => props.sections.find((s) => s.id === id)?.title ?? `Section ${id}`);
+    const typeLabel = recipe.plex_section_type === "movie" ? "Movies" : "TV";
+    return { names: names.join(", "), typeLabel };
+  };
+
   const kindCounts = useMemo(() => {
     const counts: Record<RecipeKind, number> = { recipe: 0, set: 0, discover: 0 };
     for (const recipe of props.recipes) counts[recipeKind(recipe)] += 1;
     return counts;
   }, [props.recipes]);
 
-  const groups = useMemo(() => {
+  const visibleRecipes = useMemo(() => {
     const visible = props.recipes.filter((r) => kindFilter === "all" || recipeKind(r) === kindFilter);
-    return sectionIdsInUse
-      .map((sectionId) => {
-        const section = props.sections.find((s) => s.id === sectionId);
-        return {
-          sectionId,
-          title: section?.title ?? `Section ${sectionId}`,
-          type: section?.type ?? visible.find((r) => recipeSectionIds(r).includes(sectionId))?.plex_section_type,
-          recipes: visible
-            .filter((r) => recipeSectionIds(r).includes(sectionId))
-            .sort((a, b) => a.name.localeCompare(b.name)),
-        };
-      })
-      .filter((g) => g.recipes.length);
-  }, [props.recipes, props.sections, sectionIdsInUse, kindFilter]);
+    return [...visible].sort((a, b) => a.name.localeCompare(b.name));
+  }, [props.recipes, kindFilter]);
 
   const chip = (active: boolean) =>
     `rounded-full border px-3 py-1 text-[12px] font-headline uppercase tracking-wider transition-colors ${
@@ -129,12 +149,16 @@ export function RecipesGroupedList(props: {
           : "Recipe";
     const color =
       kind === "discover"
-        ? "border-violet-400/40 text-violet-300"
+        ? isLight
+          ? "border-violet-300 bg-violet-100 text-violet-800"
+          : "border-violet-400/45 bg-violet-500/15 text-violet-200"
         : kind === "set"
-          ? "border-sky-400/40 text-sky-300"
+          ? isLight
+            ? "border-sky-300 bg-sky-100 text-sky-900"
+            : "border-sky-400/45 bg-sky-500/15 text-sky-200"
           : isLight
-            ? "border-slate-300 text-slate-600"
-            : "border-[#424753] text-slate-300";
+            ? "border-slate-300 bg-slate-100 text-slate-700"
+            : "border-slate-400/40 bg-[#252b36] text-slate-200";
     return (
       <span
         className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-headline uppercase tracking-wider ${color}`}
@@ -144,9 +168,10 @@ export function RecipesGroupedList(props: {
     );
   };
 
-  const placementPills = (recipe: CollectionRecipe, sectionId: number) => {
-    const placement = placementFor(recipe.id, sectionId);
-    if (!placement) return <span className={`text-[12px] ${theme.muted}`}>…</span>;
+  const placementPills = (recipe: CollectionRecipe) => {
+    const placement = placementForRecipe(recipe);
+    if (placement === undefined) return <span className={`text-[12px] ${theme.muted}`}>…</span>;
+    if (!placement) return <span className={`text-[12px] ${theme.muted}`}>—</span>;
     if (!placement.hubs) {
       return <span className={`text-[12px] ${theme.muted}`}>{recipe.last_run_at ? "Not in Plex" : "Not built yet"}</span>;
     }
@@ -208,6 +233,10 @@ export function RecipesGroupedList(props: {
     );
   };
 
+  /** Fixed track sizes so each row shares the same column boundaries (avoid minmax(..., auto) per row). */
+  const rowGrid =
+    "grid grid-cols-[2.25rem_minmax(0,1fr)_9.5rem_8.75rem_9.5rem_2.75rem_6.5rem] items-start gap-x-4";
+
   const iconButton = (variant: "neutral" | "danger") =>
     `inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border transition disabled:cursor-not-allowed disabled:opacity-40 ${
       variant === "danger"
@@ -218,6 +247,31 @@ export function RecipesGroupedList(props: {
           ? "border-slate-200 text-slate-600 hover:border-slate-300 hover:text-slate-900"
           : "border-white/10 text-slate-300 hover:border-white/25 hover:text-white"
     }`;
+
+  const selectedCount = props.selectedIds.size;
+  const bulkDisabled = selectedCount === 0 || Boolean(props.selectionBusy);
+  const selectionBarButton = (
+    label: string,
+    onClick: (() => void) | undefined,
+    variant: "default" | "danger" = "default",
+  ) => (
+    <button
+      type="button"
+      disabled={bulkDisabled || !onClick}
+      onClick={onClick}
+      className={`rounded-lg border px-2.5 py-1 text-[11px] font-headline uppercase tracking-wider disabled:cursor-not-allowed disabled:opacity-40 ${
+        variant === "danger"
+          ? isLight
+            ? "border-red-300/60 text-red-700 hover:bg-red-50"
+            : "border-red-400/30 text-red-300 hover:bg-red-500/10"
+          : isLight
+            ? "border-slate-200 text-slate-700 hover:bg-slate-50"
+            : "border-[#424753]/60 text-slate-200 hover:bg-[#1e2430]"
+      }`}
+    >
+      {label}
+    </button>
+  );
 
   return (
     <div className="flex flex-col gap-5">
@@ -236,137 +290,161 @@ export function RecipesGroupedList(props: {
         </button>
       </div>
 
-      {groups.map((group) => {
-        const ids = group.recipes.map((r) => r.id);
-        const allSelected = ids.every((id) => props.selectedIds.has(id));
-        return (
-          <section key={group.sectionId} className={`${theme.blockCard} overflow-hidden`}>
-            <header className={`flex items-center gap-3 border-b px-4 py-3 ${theme.divider}`}>
-              <BrandCheckbox
-                checked={allSelected}
-                size="sm"
-                accentHex={props.accentHex}
-                ariaLabel={`Select all in ${group.title}`}
-                onChange={() => props.onSetSelected(ids, !allSelected)}
-              />
-              <span className="material-symbols-outlined" style={{ fontSize: 18, color: props.accentHex }} aria-hidden>
-                {group.type === "show" ? "tv" : "movie"}
+      <section className={`${theme.blockCard} overflow-hidden`}>
+        <header
+          className={`flex flex-wrap items-center gap-x-3 gap-y-2 border-b px-4 py-3 ${theme.divider}`}
+        >
+          <BrandCheckbox
+            checked={visibleRecipes.length > 0 && visibleRecipes.every((r) => props.selectedIds.has(r.id))}
+            size="sm"
+            accentHex={props.accentHex}
+            ariaLabel="Select all collections"
+            onChange={() => {
+              const ids = visibleRecipes.map((r) => r.id);
+              const allSelected = ids.every((id) => props.selectedIds.has(id));
+              props.onSetSelected(ids, !allSelected);
+            }}
+          />
+          <span className={`text-[12px] font-headline uppercase tracking-widest ${theme.muted}`}>
+            {visibleRecipes.length} collection{visibleRecipes.length === 1 ? "" : "s"}
+            {selectedCount > 0 ? (
+              <span className={`ml-2 font-normal normal-case ${isLight ? "text-slate-600" : "text-slate-300"}`}>
+                · {selectedCount} selected
               </span>
-              <span className={`text-[16px] font-headline font-bold ${isLight ? "text-slate-900" : "text-white"}`}>
-                {group.title}
-              </span>
-              <span className={`text-[12px] uppercase tracking-wider ${theme.muted}`}>
-                {group.type === "show" ? "TV" : "Movies"} · {group.recipes.length}
-              </span>
-            </header>
-            <div className={`grid grid-cols-[auto_minmax(0,1fr)_minmax(9rem,auto)_minmax(8rem,auto)_auto_auto] items-center gap-x-4 px-4 py-2 text-[11px] font-headline uppercase tracking-widest ${theme.muted}`}>
-              <span className="w-4" />
-              <span>Collection</span>
-              <span>Shows on</span>
-              <span>Last run</span>
-              <span>On</span>
-              <span className="w-[6.5rem]" />
-            </div>
-            <ul className={isLight ? "divide-y divide-slate-200/80" : "divide-y divide-[#424753]/15"}>
-              {group.recipes.map((recipe) => {
-                const running = props.runningIds.has(recipe.id);
-                const kind = recipeKind(recipe);
-                const otherLibraries = recipeSectionIds(recipe).length - 1;
-                return (
-                  <li
-                    key={recipe.id}
-                    className={`grid grid-cols-[auto_minmax(0,1fr)_minmax(9rem,auto)_minmax(8rem,auto)_auto_auto] items-center gap-x-4 px-4 py-3 ${
-                      isLight ? "hover:bg-[#f2f7ff]" : "hover:bg-[#1e2430]/40"
-                    }`}
+            ) : null}
+          </span>
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+            {selectionBarButton("Export", props.onExportSelected)}
+            {selectionBarButton("Run now", props.onRunSelected)}
+            {selectionBarButton("Turn on", props.onEnableSelected)}
+            {selectionBarButton("Turn off", props.onDisableSelected)}
+            {selectionBarButton("Delete", props.onDeleteSelected, "danger")}
+            <button
+              type="button"
+              disabled={bulkDisabled || !props.onClearSelection}
+              onClick={props.onClearSelection}
+              className={`px-1 text-[11px] uppercase tracking-wider underline disabled:cursor-not-allowed disabled:opacity-40 ${theme.muted}`}
+            >
+              Clear
+            </button>
+          </div>
+        </header>
+        <div
+          className={`${rowGrid} px-4 py-2 text-[11px] font-headline uppercase tracking-widest ${theme.muted}`}
+        >
+          <span className="w-4" />
+          <span>Collection</span>
+          <span>Libraries</span>
+          <span>Shows on</span>
+          <span>Last run</span>
+          <span>On</span>
+          <span className="w-[6.5rem]" />
+        </div>
+        <ul className={isLight ? "divide-y divide-slate-200/80" : "divide-y divide-[#424753]/15"}>
+          {visibleRecipes.map((recipe) => {
+            const running = props.runningIds.has(recipe.id);
+            const kind = recipeKind(recipe);
+            const lib = libraryLabel(recipe);
+            return (
+              <li
+                key={recipe.id}
+                className={`${rowGrid} px-4 py-3 ${
+                  isLight ? "hover:bg-[#f2f7ff]" : "hover:bg-[#1e2430]/40"
+                }`}
+              >
+                <BrandCheckbox
+                  checked={props.selectedIds.has(recipe.id)}
+                  size="sm"
+                  accentHex={props.accentHex}
+                  ariaLabel={`Select ${recipe.name}`}
+                  onChange={() => props.onToggleSelected(recipe.id)}
+                />
+                <button type="button" onClick={() => props.onEdit(recipe)} className="min-w-0 text-left">
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span
+                      className={`truncate text-[15px] ${isLight ? "text-slate-900 hover:text-sky-800" : "text-slate-100 hover:text-white"}`}
+                    >
+                      {kind === "discover" ? recipe.name.slice(DISCOVER_NAME_PREFIX.length) : recipe.name}
+                    </span>
+                    {kindBadge(recipe)}
+                    {recipe.active_window && !recipe.window_active ? (
+                      <span className="shrink-0 rounded-full border border-slate-500/40 px-2 py-0.5 text-[10px] font-headline uppercase tracking-wider text-slate-400">
+                        Dormant
+                      </span>
+                    ) : null}
+                  </span>
+                  <span className={`mt-0.5 block truncate text-[12px] ${theme.muted}`}>
+                    {kind === "set"
+                      ? `${recipe.definition.collection_set?.category ?? "category"} · ${recipe.collection_title}`
+                      : `"${recipe.collection_title}"`}
+                    {" · "}
+                    {props.describeSchedule(recipe)}
+                  </span>
+                </button>
+                <div className={`min-w-0 pt-0.5 text-[13px] leading-snug ${isLight ? "text-slate-600" : "text-slate-400"}`}>
+                  <span className="block truncate" title={lib.names}>
+                    {lib.names}
+                  </span>
+                  <span className={`text-[11px] uppercase ${theme.muted}`}>{lib.typeLabel}</span>
+                </div>
+                <div className="min-w-0 pt-0.5">{placementPills(recipe)}</div>
+                <div className="flex min-w-0 flex-col pt-0.5">
+                  <span className={`text-[13px] ${isLight ? "text-slate-600" : "text-slate-400"}`}>
+                    {props.describeLastRun(recipe)}
+                  </span>
+                  {statusLine(recipe)}
+                </div>
+                <div className="flex pt-1">
+                  <ToggleSwitch
+                    checked={recipe.enabled}
+                    onChange={(enabled) => props.onToggleEnabled(recipe, enabled)}
+                    accentHex={props.accentHex}
+                    size="sm"
+                    ariaLabel={recipe.enabled ? "Disable scheduled runs" : "Enable scheduled runs"}
+                  />
+                </div>
+                <div className="flex w-[6.5rem] items-center justify-end gap-1 pt-0.5">
+                  <button
+                    type="button"
+                    disabled={running || !props.plexReady}
+                    onClick={() => props.onRun(recipe)}
+                    className={iconButton("neutral")}
+                    title={running ? "Running…" : "Run now"}
+                    aria-label={running ? "Running" : "Run now"}
                   >
-                    <BrandCheckbox
-                      checked={props.selectedIds.has(recipe.id)}
-                      size="sm"
-                      accentHex={props.accentHex}
-                      ariaLabel={`Select ${recipe.name}`}
-                      onChange={() => props.onToggleSelected(recipe.id)}
-                    />
-                    <button type="button" onClick={() => props.onEdit(recipe)} className="min-w-0 text-left">
-                      <span className="flex items-center gap-2">
-                        {kindBadge(recipe)}
-                        <span
-                          className={`truncate text-[15px] ${isLight ? "text-slate-900 hover:text-sky-800" : "text-slate-100 hover:text-white"}`}
-                        >
-                          {kind === "discover" ? recipe.name.slice(DISCOVER_NAME_PREFIX.length) : recipe.name}
-                        </span>
-                        {recipe.active_window && !recipe.window_active ? (
-                          <span className="shrink-0 rounded-full border border-slate-500/40 px-2 py-0.5 text-[10px] font-headline uppercase tracking-wider text-slate-400">
-                            Dormant
-                          </span>
-                        ) : null}
-                      </span>
-                      <span className={`mt-0.5 block truncate text-[12px] ${theme.muted}`}>
-                        {kind === "set"
-                          ? `${recipe.definition.collection_set?.category ?? "category"} · ${recipe.collection_title}`
-                          : `"${recipe.collection_title}"`}
-                        {" · "}
-                        {props.describeSchedule(recipe)}
-                        {otherLibraries > 0 ? ` · also in ${otherLibraries} other librar${otherLibraries === 1 ? "y" : "ies"}` : ""}
-                      </span>
-                    </button>
-                    <div>{placementPills(recipe, group.sectionId)}</div>
-                    <div className="flex flex-col">
-                      <span className={`text-[13px] ${isLight ? "text-slate-600" : "text-slate-400"}`}>
-                        {props.describeLastRun(recipe)}
-                      </span>
-                      {statusLine(recipe)}
-                    </div>
-                    <ToggleSwitch
-                      checked={recipe.enabled}
-                      onChange={(enabled) => props.onToggleEnabled(recipe, enabled)}
-                      accentHex={props.accentHex}
-                      size="sm"
-                      ariaLabel={recipe.enabled ? "Disable scheduled runs" : "Enable scheduled runs"}
-                    />
-                    <div className="flex w-[6.5rem] items-center justify-end gap-1">
-                      <button
-                        type="button"
-                        disabled={running || !props.plexReady}
-                        onClick={() => props.onRun(recipe)}
-                        className={iconButton("neutral")}
-                        title={running ? "Running…" : "Run now"}
-                        aria-label={running ? "Running" : "Run now"}
-                      >
-                        <span className={`material-symbols-outlined ${running ? "animate-spin" : ""}`} style={{ fontSize: 18 }}>
-                          {running ? "progress_activity" : "play_arrow"}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => props.onEdit(recipe)}
-                        className={iconButton("neutral")}
-                        title="Edit"
-                        aria-label="Edit"
-                      >
-                        <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
-                          edit
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => props.onDelete(recipe)}
-                        className={iconButton("danger")}
-                        title="Delete"
-                        aria-label="Delete"
-                      >
-                        <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
-                          delete
-                        </span>
-                      </button>
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-          </section>
-        );
-      })}
-      {!groups.length ? <p className={`text-[14px] ${theme.muted}`}>Nothing matches this filter.</p> : null}
+                    <span className={`material-symbols-outlined ${running ? "animate-spin" : ""}`} style={{ fontSize: 18 }}>
+                      {running ? "progress_activity" : "play_arrow"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => props.onEdit(recipe)}
+                    className={iconButton("neutral")}
+                    title="Edit"
+                    aria-label="Edit"
+                  >
+                    <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
+                      edit
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => props.onDelete(recipe)}
+                    className={iconButton("danger")}
+                    title="Delete"
+                    aria-label="Delete"
+                  >
+                    <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
+                      delete
+                    </span>
+                  </button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      </section>
+      {!visibleRecipes.length ? <p className={`text-[14px] ${theme.muted}`}>Nothing matches this filter.</p> : null}
     </div>
   );
 }

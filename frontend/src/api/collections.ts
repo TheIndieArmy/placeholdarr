@@ -116,6 +116,22 @@ export function getCollectionTmdbMeta(mediaType: "movie" | "tv", region: string)
   return fetchJson(`/api/collections/tmdb-meta?${params.toString()}`);
 }
 
+export type GenreShelfBadge = "both" | "library" | "auto_add";
+
+export type GenreTmdbDiscoverResponse = {
+  configured: boolean;
+  with_tmdb: string[];
+  without_tmdb: string[];
+  badges?: Record<string, GenreShelfBadge>;
+};
+
+export function postGenreTmdbDiscover(payload: {
+  media_type: "movie" | "show";
+  labels: string[];
+}): Promise<GenreTmdbDiscoverResponse> {
+  return postJson("/api/collections/genre-tmdb-discover", payload);
+}
+
 export function getCollectionBuilderMeta(mediaType: "movie" | "show"): Promise<CollectionBuilderMeta> {
   const params = new URLSearchParams({ media_type: mediaType });
   return fetchJson(`/api/collections/builder-meta?${params.toString()}`);
@@ -181,6 +197,7 @@ export function previewDiscoverShelf(payload: {
   set_values?: Record<string, string[]> | null;
   shelf_layout?: DiscoverShelfLayout | null;
   auto_add?: Record<string, unknown> | null;
+  contents?: Record<string, { include_library?: boolean; library_limit?: number | null }> | null;
 }): Promise<CollectionPreviewResponse> {
   return postJson("/api/collections/presets/discover/shelf-preview", payload);
 }
@@ -192,6 +209,8 @@ export function applyDiscoverPreset(payload: {
   set_values?: Record<string, string[]>;
   apply_row_order?: boolean;
   auto_add?: Record<string, unknown> | { movie?: Record<string, unknown> | null; show?: Record<string, unknown> | null } | null;
+  contents?: Record<string, { include_library: boolean; library_limit: number | null }> | null;
+  visible_on?: { library?: boolean; home?: boolean; shared?: boolean } | null;
   shelf_layout?: Record<string, DiscoverShelfLayout>;
 }): Promise<{ ok: boolean; recipe_ids?: { movie: number[]; show: number[] }; hub?: Record<string, unknown> }> {
   return postJson("/api/collections/presets/discover/apply", payload);

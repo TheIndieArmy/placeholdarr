@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { previewCollectionDefinition, previewDiscoverShelf, type DiscoverShelfLayout } from "../../api/collections";
 import type { CollectionAutoAddConfig, CollectionDefinition, CollectionPreviewResponse } from "../../types/api";
+import { buildAutoAddPayload, isCollectionAutoAddReady } from "../collectionAutoAddUtils";
 
 const DEBOUNCE_MS = 350;
 
@@ -59,15 +60,28 @@ export function useRecipePreview(
   definition: CollectionDefinition | null | undefined,
   sectionIds: number[],
   sectionType: "movie" | "show",
+  autoAdd?: CollectionAutoAddConfig | null,
 ): PreviewState {
   const sectionId = sectionIds[0];
-  const key = JSON.stringify({ definition: definition ?? null, sectionIds, sectionType });
-  return useDebouncedPreview(key, Boolean(sectionId && definition), () =>
+  const autoAddReady = autoAdd !== undefined ? isCollectionAutoAddReady(autoAdd) : true;
+  const autoAddBuilt = autoAddReady && autoAdd ? buildAutoAddPayload(autoAdd) : undefined;
+  const previewDefinition = useMemo(() => {
+    if (!definition) return null;
+    if (!autoAddBuilt) return definition;
+    return { ...definition, auto_add: autoAddBuilt };
+  }, [definition, autoAddBuilt]);
+  const key = JSON.stringify({
+    definition: previewDefinition,
+    sectionIds,
+    sectionType,
+    autoAdd: autoAddBuilt ?? null,
+  });
+  return useDebouncedPreview(key, Boolean(sectionId && previewDefinition), () =>
     previewCollectionDefinition({
       plex_section_id: sectionId,
       plex_section_ids: sectionIds,
       plex_section_type: sectionType,
-      definition: definition as CollectionDefinition,
+      definition: previewDefinition as CollectionDefinition,
     }),
   );
 }
@@ -82,6 +96,7 @@ export function useDiscoverShelfPreview(args: {
   setValues: string[] | undefined;
   autoAdd: CollectionAutoAddConfig | null;
   autoAddReady: boolean;
+  contents?: Record<string, { include_library: boolean; library_limit: number | null }> | null;
 }): PreviewState {
   const autoAdd = args.autoAddReady && args.autoAdd ? { [args.sectionType]: args.autoAdd } : undefined;
   const setValues = args.isSet && args.shelfId && args.setValues?.length ? { [args.shelfId]: args.setValues } : undefined;
@@ -91,6 +106,7 @@ export function useDiscoverShelfPreview(args: {
     layout: args.layout ?? null,
     setValues: setValues ?? null,
     autoAdd: autoAdd ?? null,
+    contents: args.contents ?? null,
   });
   return useDebouncedPreview(key, Boolean(args.shelfId) && args.sectionId !== "", () =>
     previewDiscoverShelf({
@@ -99,6 +115,7 @@ export function useDiscoverShelfPreview(args: {
       set_values: setValues,
       shelf_layout: args.layout,
       auto_add: autoAdd,
+      contents: args.contents ?? undefined,
     }),
   );
 }

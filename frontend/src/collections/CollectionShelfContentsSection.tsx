@@ -4,6 +4,7 @@ import type { ThemeMode } from "../brandTypes";
 import { getCollectionTheme } from "./collectionTheme";
 import { ToggleSwitch } from "./ToggleSwitch";
 import { CollectionAutoAddSection } from "./CollectionAutoAddSection";
+import { DEFAULT_AUTO_ADD_MISSING_LIMIT } from "./collectionAutoAddUtils";
 
 function ShelfNumberInput(props: {
   value: number | null | undefined;
@@ -52,13 +53,15 @@ export function CollectionShelfContentsSection(props: {
   layout?: "section" | "panel";
   /** When false, Arr target pickers stay hidden until a Plex library is chosen. */
   arrTargetsReady?: boolean;
+  /** Genre set: genres without exact TMDB match (shown when titles you don't have is on). */
+  genreDiscoverNotice?: string | null;
 }) {
   const isLight = props.themeMode === "light";
   const theme = getCollectionTheme(isLight);
   const layout = props.layout ?? "section";
   const nonLibraryOn = Boolean(props.autoAdd?.enabled);
   const libraryCap = props.libraryLimit ?? null;
-  const missingCap = props.autoAdd?.missing_limit ?? props.autoAdd?.max_per_run ?? 10;
+  const missingCap = props.autoAdd?.missing_limit ?? props.autoAdd?.max_per_run ?? DEFAULT_AUTO_ADD_MISSING_LIMIT;
 
   const summary = useMemo(() => {
     if (!props.includeLibrary && !nonLibraryOn) {
@@ -90,7 +93,7 @@ export function CollectionShelfContentsSection(props: {
       ) : null}
 
       <div className="space-y-3">
-        <label className={`flex flex-wrap items-center gap-3 text-[13px] ${theme.label}`}>
+        <div className={`flex flex-wrap items-center gap-3 text-[13px] ${theme.label}`}>
           <ToggleSwitch
             checked={props.includeLibrary}
             accentHex={props.accentHex}
@@ -112,7 +115,7 @@ export function CollectionShelfContentsSection(props: {
               />
             </>
           ) : null}
-        </label>
+        </div>
 
         <CollectionAutoAddSection
           layout="panel"
@@ -124,6 +127,7 @@ export function CollectionShelfContentsSection(props: {
           disabledReason={props.disabledReason}
           hideHeader
           arrTargetsReady={props.arrTargetsReady}
+          genreDiscoverNotice={props.genreDiscoverNotice}
         />
       </div>
 

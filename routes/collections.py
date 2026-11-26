@@ -498,9 +498,9 @@ def _builder_meta_sync(media_type: str) -> dict[str, Any]:
             networks = [str(row[0]).strip() for row in session.execute(network_sql) if row[0]]
             studios = []
 
-    from services.collections.collection_sets import decade_label
+    from services.collections.collection_sets import decade_label, sort_decade_labels
 
-    decades = sorted({decade_label(y) for y in years}, key=lambda s: int(s.rstrip("s")))
+    decades = sort_decade_labels(decade_label(y) for y in years)
 
     arr_tags: list[dict[str, Any]] = []
     for item in instances:
@@ -527,17 +527,30 @@ def _builder_meta_sync(media_type: str) -> dict[str, Any]:
         picker_genre_names,
     )
 
-    genres = merge_picker_values(genres, picker_genre_names(media_type))
+    section_type = "movie" if media_type == "movie" else "show"
+    catalog_genres = list(genres)
+    genres = merge_picker_values(genres, picker_genre_names(section_type))
     if media_type == "movie":
         studios = merge_picker_values(studios, discover_picker_studios())
     else:
         networks = merge_picker_values(networks, discover_picker_networks())
+
+    from services.collections.discover_defaults import partition_genres_for_tmdb_discover
+
+    genre_tmdb_aligned: list[str] = []
+    if tmdb_client.tmdb_configured():
+        try:
+            genre_tmdb_aligned = partition_genres_for_tmdb_discover(section_type, genres)["with_tmdb"]
+        except tmdb_client.TmdbError:
+            genre_tmdb_aligned = []
 
     return {
         "instances": instance_options,
         "quality_profiles": profile_options,
         "languages": languages,
         "genres": genres,
+        "catalog_genres": catalog_genres,
+        "genre_tmdb_aligned": genre_tmdb_aligned,
         "certifications": certifications,
         "decades": decades,
         "studios": studios if media_type == "movie" else [],
@@ -634,6 +647,37 @@ async def validate_source(body: ValidateSourcePayload):
         reference=body.reference,
         subtype=body.subtype,
     )
+
+
+class GenreTmdbDiscoverPayload(BaseModel):
+    media_type: str = Field(..., pattern="^(movie|show)$")
+    labels: list[str] = Field(default_factory=list)
+
+
+@router.post("/api/collections/genre-tmdb-discover")
+async def genre_tmdb_discover(body: GenreTmdbDiscoverPayload):
+    """Which genre labels have an exact TMDB genre id for Discover on this media type."""
+    from services.collections.discover_defaults import partition_genres_for_tmdb_discover
+
+    section_type = "movie" if body.media_type == "movie" else "show"
+    configured = tmdb_client.tmdb_configured()
+
+    def _work() -> dict[str, Any]:
+        clean = list(dict.fromkeys(str(x or "").strip() for x in body.labels if str(x or "").strip()))
+        if not configured:
+            return {
+                "configured": False,
+                "with_tmdb": [],
+                "without_tmdb": clean,
+                "badges": {name: "library" for name in clean},
+            }
+        split = partition_genres_for_tmdb_discover(section_type, body.labels)
+        return {"configured": True, **split}
+
+    try:
+        return await asyncio.to_thread(_work)
+    except tmdb_client.TmdbError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 class ArrAddItem(BaseModel):
@@ -879,6 +923,8 @@ class DiscoverApplyPayload(BaseModel):
     set_values: dict[str, list[str]] | None = None
     apply_row_order: bool = True
     auto_add: dict[str, Any] | None = None
+    contents: dict[str, Any] | None = None
+    visible_on: dict[str, Any] | None = None
     shelf_layout: dict[str, dict[str, Any]] | None = None
 
 
@@ -888,6 +934,7 @@ class DiscoverShelfPreviewPayload(BaseModel):
     set_values: dict[str, list[str]] | None = None
     shelf_layout: dict[str, Any] | None = None
     auto_add: dict[str, Any] | None = None
+    contents: dict[str, Any] | None = None
 
 
 class HubOrderPayload(BaseModel):
@@ -924,6 +971,8 @@ async def discover_preset_apply(body: DiscoverApplyPayload):
             shelf_ids=body.shelf_ids,
             set_values=body.set_values,
             auto_add=body.auto_add,
+            contents=body.contents,
+            visible_on=body.visible_on,
             apply_row_order=body.apply_row_order,
             shelf_layout=body.shelf_layout,
         )
@@ -943,6 +992,7 @@ async def discover_shelf_preview(body: DiscoverShelfPreviewPayload):
             set_values=body.set_values,
             shelf_layout=body.shelf_layout,
             auto_add=body.auto_add,
+            contents=body.contents,
         )
     except RecipeValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -27,6 +27,7 @@ import { RecipeBuilder } from "./next/RecipeBuilder";
 import { SetBuilder } from "./next/SetBuilder";
 import { RecipesGroupedList } from "./next/RecipesGroupedList";
 import { SplitAddButton } from "./next/SplitAddButton";
+import { CollectionsPostCreatePrompt } from "./next/CollectionsPostCreatePrompt";
 import { getCollectionTheme } from "./collectionTheme";
 
 /** Scale with main until this floor, then horizontal scroll on main (header, card, footnote move together). */
@@ -258,6 +259,7 @@ export function CollectionsPanel(props: {
   // null = list view; "new" = creating recipe; "new-set" = creating collection set; recipe = editing
   const [editing, setEditing] = useState<CollectionRecipe | "new" | "new-set" | null>(null);
   const [editorDirty, setEditorDirty] = useState(false);
+  const [postCreatePromptOpen, setPostCreatePromptOpen] = useState(false);
   const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -269,6 +271,7 @@ export function CollectionsPanel(props: {
   const [runningIds, setRunningIds] = useState<Set<number>>(new Set());
   const [actionError, setActionError] = useState<string | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<CollectionRecipe | null>(null);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [deletePlexToo, setDeletePlexToo] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
@@ -366,14 +369,24 @@ export function CollectionsPanel(props: {
   }, [runningIds, refresh, recipes]);
 
   const persistRecipe = async (payload: RecipeWritePayload) => {
+    const creating = editing === "new" || editing === "new-set";
     if (editing && editing !== "new" && editing !== "new-set") {
       await updateCollectionRecipe(editing.id, payload);
-    } else {
-      await createCollectionRecipe(payload);
+      setEditing(null);
+      setTitleConflict(null);
+      await refresh();
+      return;
+    }
+    const created = await createCollectionRecipe(payload);
+    await refresh();
+    if (props.useNextUi && creating) {
+      setEditing(created.recipe);
+      setTitleConflict(null);
+      setPostCreatePromptOpen(true);
+      return;
     }
     setEditing(null);
     setTitleConflict(null);
-    await refresh();
   };
 
   const handleSave = async (payload: RecipeWritePayload) => {
@@ -487,6 +500,42 @@ export function CollectionsPanel(props: {
       return;
     }
     setSelectedIds(new Set(recipes.map((r) => r.id)));
+  };
+
+  const handleRunSelected = async () => {
+    if (!plexReady || !selectedIds.size) return;
+    setActionError(null);
+    for (const id of selectedIds) {
+      const recipe = recipes.find((r) => r.id === id);
+      if (recipe) await handleRun(recipe);
+    }
+  };
+
+  const handleBulkSetEnabled = async (enabled: boolean) => {
+    if (!selectedIds.size) return;
+    setActionError(null);
+    for (const id of selectedIds) {
+      const recipe = recipes.find((r) => r.id === id);
+      if (recipe && recipe.enabled !== enabled) await handleToggle(recipe, enabled);
+    }
+  };
+
+  const handleBulkDelete = async () => {
+    if (!selectedIds.size || deleting) return;
+    setDeleting(true);
+    setActionError(null);
+    try {
+      for (const id of [...selectedIds]) {
+        await deleteCollectionRecipe(id, { deletePlex: false });
+      }
+      setSelectedIds(new Set());
+      setBulkDeleteOpen(false);
+      await refresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Delete failed");
+    } finally {
+      setDeleting(false);
+    }
   };
 
   const handleExportSelected = async () => {
@@ -744,6 +793,19 @@ export function CollectionsPanel(props: {
             clockFormat={clockFormat}
           />
         )}
+        {props.useNextUi ? (
+          <CollectionsPostCreatePrompt
+            open={postCreatePromptOpen}
+            themeMode={props.themeMode}
+            accentHex={props.accent.hex}
+            onStay={() => setPostCreatePromptOpen(false)}
+            onGoToOrdering={() => {
+              setPostCreatePromptOpen(false);
+              props.onOpenOrdering?.();
+              setEditing(null);
+            }}
+          />
+        ) : null}
       </div>
     );
   }
@@ -846,6 +908,21 @@ export function CollectionsPanel(props: {
           </label>
         </ConfirmModal>
       ) : null}
+      {bulkDeleteOpen ? (
+        <ConfirmModal
+          title="Delete selected recipes?"
+          message={`Remove ${selectedIds.size} collection recipe${selectedIds.size === 1 ? "" : "s"} from Placeholdarr? Plex collections are left in place unless you delete them separately.`}
+          confirmLabel={deleting ? "Deleting…" : "Delete"}
+          cancelLabel="Cancel"
+          accentHex={accentHex}
+          themeMode={props.themeMode}
+          onCancel={() => {
+            if (deleting) return;
+            setBulkDeleteOpen(false);
+          }}
+          onConfirm={() => void handleBulkDelete()}
+        />
+      ) : null}
       <div className="mb-1 flex items-center gap-2">
         <div className="w-2 h-2 rounded-full bg-green-500" />
         <span className={`text-[12px] font-headline uppercase tracking-widest ${theme.iconMuted}`}>
@@ -929,22 +1006,24 @@ export function CollectionsPanel(props: {
             Add
           </button>
           )}
-          <button
-            type="button"
-            disabled={ioBusy || selectedIds.size === 0}
-            title={selectedIds.size === 0 ? "Select collections to export" : "Export selected collections as JSON"}
-            onClick={() => void handleExportSelected()}
-            className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[14px] font-headline uppercase tracking-wider disabled:opacity-40 disabled:cursor-not-allowed ${
-              isLight
-                ? "border-slate-200 text-slate-700 hover:bg-slate-50"
-                : "border-[#424753]/60 text-slate-200 hover:bg-[#1e2430]"
-            }`}
-          >
-            <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
-              download
-            </span>
-            Export{selectedIds.size ? ` (${selectedIds.size})` : ""}
-          </button>
+          {!props.useNextUi ? (
+            <button
+              type="button"
+              disabled={ioBusy || selectedIds.size === 0}
+              title={selectedIds.size === 0 ? "Select collections to export" : "Export selected collections as JSON"}
+              onClick={() => void handleExportSelected()}
+              className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[14px] font-headline uppercase tracking-wider disabled:opacity-40 disabled:cursor-not-allowed ${
+                isLight
+                  ? "border-slate-200 text-slate-700 hover:bg-slate-50"
+                  : "border-[#424753]/60 text-slate-200 hover:bg-[#1e2430]"
+              }`}
+            >
+              <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
+                download
+              </span>
+              Export{selectedIds.size ? ` (${selectedIds.size})` : ""}
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -1020,6 +1099,13 @@ export function CollectionsPanel(props: {
           }}
           onToggleEnabled={(recipe, enabled) => void handleToggle(recipe, enabled)}
           onOpenOrdering={props.onOpenOrdering}
+          onExportSelected={() => void handleExportSelected()}
+          onRunSelected={() => void handleRunSelected()}
+          onEnableSelected={() => void handleBulkSetEnabled(true)}
+          onDisableSelected={() => void handleBulkSetEnabled(false)}
+          onDeleteSelected={() => setBulkDeleteOpen(true)}
+          onClearSelection={() => setSelectedIds(new Set())}
+          selectionBusy={ioBusy || deleting}
         />
       ) : (
       <div className={`${theme.blockCard} w-full overflow-hidden`}>

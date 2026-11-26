@@ -1378,6 +1378,8 @@ export function App() {
   );
   const combinedSettingsDirty = hasUnsavedChanges || statusMessagesMeta.dirty;
   const [collectionsDraftDirty, setCollectionsDraftDirty] = useState(false);
+  /** Bumped to remount Collections panels so an open editor returns to its list. */
+  const [collectionsPanelResetKey, setCollectionsPanelResetKey] = useState(0);
   const [leaveConfirm, setLeaveConfirm] = useState<null | {
     path: string;
     kind: "settings" | "recipe";
@@ -1992,6 +1994,9 @@ export function App() {
       return false;
     }
     setMobileNavOpen(false);
+    if (currentTab === "collections" && path === location.pathname) {
+      setCollectionsPanelResetKey((k) => k + 1);
+    }
     navigate(path);
     return true;
   }
@@ -2316,6 +2321,7 @@ export function App() {
       if (collectionsSubPage === "next-ordering") {
         return (
           <OrderingNext
+            key={`collections-panel-${collectionsPanelResetKey}`}
             accent={{ hex: brandAccent.hex, icon: brandAccent.icon }}
             themeMode={themeMode}
             onOpenPlexSettings={() => tryNavigate("/settings/media-integrations")}
@@ -2326,6 +2332,7 @@ export function App() {
       if (collectionsSubPage === "next-discover") {
         return (
           <DiscoverBuilder
+            key={`collections-panel-${collectionsPanelResetKey}`}
             accent={{ hex: brandAccent.hex, icon: brandAccent.icon }}
             themeMode={themeMode}
             onDone={() => tryNavigate(COLLECTIONS_NEXT_RECIPES_PATH)}
@@ -2337,6 +2344,7 @@ export function App() {
       if (collectionsSubPage === "next-recipes") {
         return (
           <CollectionsPanelNext
+            key={`collections-panel-${collectionsPanelResetKey}`}
             accent={{ hex: brandAccent.hex, icon: brandAccent.icon }}
             themeMode={themeMode}
             libraryItems={allLibraryItems}
@@ -2356,6 +2364,7 @@ export function App() {
       if (collectionsSubPage === "ordering") {
         return (
           <CollectionsOrderingPanel
+            key={`collections-panel-${collectionsPanelResetKey}`}
             accent={{ hex: brandAccent.hex, icon: brandAccent.icon }}
             themeMode={themeMode}
             onOpenPlexSettings={() => tryNavigate("/settings/media-integrations")}
@@ -2366,6 +2375,7 @@ export function App() {
       if (collectionsSubPage === "discover") {
         return (
           <DiscoverSetupPanel
+            key={`collections-panel-${collectionsPanelResetKey}`}
             accent={{ hex: brandAccent.hex, icon: brandAccent.icon }}
             themeMode={themeMode}
             onDone={() => tryNavigate(COLLECTIONS_RECIPES_PATH)}
@@ -2376,6 +2386,7 @@ export function App() {
       }
       return (
         <CollectionsPanel
+            key={`collections-panel-${collectionsPanelResetKey}`}
           accent={{ hex: brandAccent.hex, icon: brandAccent.icon }}
           themeMode={themeMode}
           libraryItems={allLibraryItems}
@@ -3792,6 +3803,7 @@ export function App() {
               setLeaveConfirm(null);
               if (kind === "recipe") {
                 setCollectionsDraftDirty(false);
+                setCollectionsPanelResetKey((k) => k + 1);
               } else {
                 // Discard draft field values back to the last saved baseline so
                 // returning to Settings does not keep removals/edits that were never saved.

@@ -35,16 +35,21 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 - **Discover setup (new)**: Compact row checklist in numbered sections; clicking a row opens its arrange, item, release-date, and genre controls inline, and the dock previews it with Apply alongside (#201).
 - **Discover row preview**: New endpoint previews one Discover row exactly as Apply would create it (#201).
 - **Landing position**: Collection previews report where each would-add title lands in the sorted row (#201).
-- **Recipes list (new)**: Grouped by Plex library with Recipe / Set / Discover badges, type filter chips, and "Shows on" pills read live from Plex (#201).
+- **Recipes list (new)**: Collection-first table with Recipe / Set / Discover badges, type filter chips, Libraries column, and "Shows on" pills read live from Plex (#201).
 - **Add button (new)**: Split button; "New collection" is one click and sets, Discover, and import sit in the menu (#201).
 - **Ordering (new)**: Library tabs, numbered rows with drag or move buttons, visibility pills, inline search to add, undoable removals, and a pending-changes bar with Apply and Discard (#201).
 
 ### Changed
 
+- **Genre set TMDB**: TV auto-add uses TMDB TV genre names only; movies keep 1:1 alias mapping (e.g. Sci-Fi to Science Fiction). The set builder lists genres with no Discover match (#201).
+- **Genre set badges**: One genre picker; each value shows Both, Library, or Auto-add from Contents and TMDB mapping (#201).
+- **Set builder library first**: What through When stay locked until a Plex library is picked; switching movie and TV clears picked values. Genre list includes catalog plus TMDB names after library load (#201).
+- **Genre badges**: Both, Library, and Auto-add follow the Sonarr and TMDB alignment table (`genre_alignment.py`); TV Discover uses that table, not broad bridges (#201).
 - **Collections controlled libraries**: Recipe, Set, and Discover pickers only list Plex libraries this instance controls (placeholder destinations plus Arr root / real-file libraries). Roles show as Placeholders or Real files (#201).
 - **Preview library focus**: Catalog sample keeps All libraries plus per-library chips. The dock and Plex row mock always follow one selected library so the strip matches Visible on for that library (#201).
 - **Collection set pickers**: Genre, studio, and network values merge TMDB or curated lists with catalog so include and all modes match Discover-style pickers (#201).
-- **Collection set auto-add**: Sets share the recipe auto-add toggle and cap; with auto-add on, children use TMDB sources (studio, genre, network, decade, rating, timing) like hand-built recipes (#201).
+- **Collection set contents sources**: Titles in your library adds a catalog source per child; titles you don't have adds TMDB; both enabled combine catalog and TMDB like a hand-built recipe (#201).
+- **TV genre mapping**: TVDB genre names in set pickers bridge to TMDB TV Discover (Action, Science Fiction, and similar); Horror stays library-only for TMDB auto-add (#201).
 - **Collection set editor**: Include-only value picks with category starter examples; removed All/Exclude modes and duplicate hint copy (#201).
 - **Collection set TMDB ids**: Studio and network values resolve to TMDB ids from titles already in your library, then exact-name company search or a short curated network list. No more fuzzy guesses (#201).
 - **Collection set preview source**: Each child row shows TMDB, Library, or "Library only (not on TMDB)" when a value could not be resolved (#201).
@@ -55,8 +60,38 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 - **Discover setup**: Guided Collections page replaces the modal; pick collections per library, multi-select studios and networks, one Apply, then land on Recipes (#201).
 - **Visible On copy**: Recipe and Set editors clarify create-time defaults; later hub changes use Collections → Ordering (#201).
 - **Arrange popularity label**: Popularity sort is labeled by TMDB score; list and chart rank use Source order (#201).
+- **TMDB Discover genre match**: Multiple genres now match any of them by default, with an "All of these" option for titles that carry every genre (#201).
+- **TMDB Discover pickers**: Genres and streaming services use a searchable dropdown with a few one-click suggestions, so every TMDB genre and provider is reachable (#201).
+- **Where it appears (new builder)**: Section 7 sets Visible on at creation with checkboxes and an Ordering reminder instead of an Open Ordering button that left unsaved edits behind (#201).
+- **Prune controls**: Prune and grace days always show under Titles you don't have, greyed out until an Arr instance is picked (#201).
+- **TMDB Discover quick picks**: Five curated genre and streaming suggestions with the full list still under More (#201).
+- **Max candidates**: Source cap can go up to 1000 titles from TMDB; Contents caps still limit what lands in the collection (#201).
+- **Preview refresh**: Dock and full preview show "Updating preview…" and pulsing poster placeholders while a new preview loads (#201).
+- **Full preview grid**: Poster grids use up to ten smaller posters per row on large screens (#201).
+- **TMDB Discover default candidates**: New Discover sources (and switching a TMDB card to Discover) start at 500 candidates (#201).
+- **Titles you don't have cap**: Per-collection auto-add cap raised from 50 to 100 (#201).
+- **Prune copy**: Explains that titles stay while they still match, then get a grace period, and played or real-file titles are never pruned (#201).
+- **Contents toggles**: Clicking beside a cap field no longer flips the Titles in your library or Titles you don't have toggle (#201).
+- **My Catalog with other sources**: Catalog no longer cancels TMDB or list sources. Sources pool together; Refine narrows the whole pool. Copy in Sources and Filters spells out find vs refine (#201).
+- **Source pool count**: What and Refine headers show the pooled title count from all sources, not only the TMDB candidate list (#201).
+- **Discover setup contents**: Section 4 matches the recipe Contents block with library cap, not-in-library cap, prune, and Arr targets (#201).
+- **Where it appears**: Removed from recipe, set, and Discover builders; new creates default to Collections tab only until set in Ordering (#201).
+- **Post-create Ordering prompt**: After first save or Discover apply, choose Stay here or Go to Ordering (#201).
+- **Titles you don't have default cap**: Not-in-library cap defaults to 20, matching the library cap (#201).
 
 ### Fixed
+
+- **Recipes list (new)**: Selection bar for export, run, enable, disable, and delete when rows are checked (#201).
+- **Discover Recently Aired**: TV preset `first_air_date.desc` source sort is accepted during apply (#201).
+- **Dock filmstrip clip**: Horizontal scrollbar no longer cuts off the tops of dock posters or Sync badges (#201).
+- **Discover row collapse**: Clicking an open Discover row header collapses it again (#201).
+- **Set value picker**: Clicking outside the Add dropdown (including elsewhere in the same section) closes it (#201).
+- **Discover preset**: Removed movie and TV genre collection-set rows; build those from Collection sets in Recipes instead (#201).
+
+
+- **Min rating field**: Wider input so the placeholder is not clipped (#201).
+
+- **Leave without saving**: Confirming Leave from the sidebar while editing a recipe or set now returns to the list, even when the sidebar link is the page you are already on (#201).
 
 - **Discover setup hints**: The Discover preset badge and "this side will be skipped" hint now render (#201).
 - **Collections hubs/presets routes**: Register `/hubs`, `/presets/...`, and `/discover/...` before `/{recipe_id}` so Ordering and Discover APIs are not parsed as recipe ids (#201).

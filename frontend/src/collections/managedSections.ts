@@ -12,11 +12,16 @@ export function selectablePlexSections(
   sections: PlexSectionOption[],
   type: "movie" | "show" | null | undefined,
   selectedIds: number[] = [],
+  opts?: { showAllTypes?: boolean },
 ): PlexSectionOption[] {
   const selected = new Set(selectedIds.filter((id) => Number.isFinite(id) && id >= 1));
-  const base = managedPlexSections(sections).filter((s) => !type || s.type === type);
+  const managed = managedPlexSections(sections);
+  const base = opts?.showAllTypes ? managed : managed.filter((s) => !type || s.type === type);
   const extra = sections.filter(
-    (s) => selected.has(s.id) && (!type || s.type === type) && !base.some((b) => b.id === s.id),
+    (s) =>
+      selected.has(s.id) &&
+      (opts?.showAllTypes || !type || s.type === type) &&
+      !base.some((b) => b.id === s.id),
   );
   return [...base, ...extra];
 }

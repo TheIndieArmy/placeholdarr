@@ -14,7 +14,7 @@ const MOVIE_STUDIO_STARTERS = [
 
 const TV_NETWORK_STARTERS = ["HBO", "Netflix", "Apple TV+", "Amazon", "Disney+"];
 
-const DECADE_STARTERS = ["2010s", "2000s", "1990s"];
+const DECADE_STARTERS = ["2020s", "2010s", "2000s"];
 
 const MOVIE_RATING_STARTERS = ["PG-13", "R", "PG", "G"];
 const SHOW_RATING_STARTERS = ["TV-MA", "TV-14", "TV-PG", "TV-G"];
@@ -44,23 +44,48 @@ const PICKER_FALLBACK_MOVIE_GENRES = [
   "Western",
 ];
 
+/** Sonarr/TVDB-style names plus TMDB TV genres (matches backend picker_genre_names). */
 const PICKER_FALLBACK_TV_GENRES = [
-  "Action & Adventure",
+  "Action",
+  "Adventure",
   "Animation",
+  "Anime",
+  "Awards Show",
+  "Children",
   "Comedy",
   "Crime",
   "Documentary",
   "Drama",
   "Family",
-  "Kids",
+  "Fantasy",
+  "Food",
+  "Game Show",
+  "History",
+  "Home and Garden",
+  "Horror",
+  "Indie",
+  "Martial Arts",
+  "Mini-Series",
+  "Musical",
   "Mystery",
   "News",
+  "Podcast",
   "Reality",
+  "Romance",
   "Sci-Fi & Fantasy",
+  "Science Fiction",
   "Soap",
+  "Sport",
+  "Suspense",
   "Talk",
+  "Talk Show",
+  "Thriller",
+  "Travel",
+  "War",
   "War & Politics",
   "Western",
+  "Kids",
+  "Action & Adventure",
 ];
 
 const PICKER_FALLBACK_STUDIOS = [

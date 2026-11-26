@@ -118,6 +118,29 @@ export function PreviewDock(props: {
     props.autoAddActive && typeof p?.to_add_count === "number" ? `${p.to_add_count} would add` : null,
     (p?.missing_from_arr_count ?? 0) > 0 ? `${p?.missing_from_arr_count} missing` : null,
   ].filter(Boolean);
+
+  const previewUpdating = (
+    <div
+      className={`flex h-5 w-[8.25rem] shrink-0 items-center gap-1.5 overflow-hidden transition-opacity duration-150 ${
+        props.loading ? "opacity-100" : "pointer-events-none opacity-0"
+      }`}
+      aria-live="polite"
+      aria-hidden={!props.loading}
+    >
+      <span
+        className="h-2 w-2 shrink-0 animate-pulse rounded-full"
+        style={{ backgroundColor: props.accentHex }}
+        aria-hidden
+      />
+      <span
+        className="truncate text-[11px] font-headline uppercase tracking-wider"
+        style={{ color: props.accentHex }}
+      >
+        Updating preview…
+      </span>
+    </div>
+  );
+
   return (
     <div
       className={`fixed inset-x-0 bottom-0 z-40 border-t backdrop-blur-sm lg:left-64 ${
@@ -138,14 +161,14 @@ export function PreviewDock(props: {
       </button>
 
       <div className="mx-auto flex max-w-[90rem] flex-col gap-2 px-4 pb-3 pt-4">
+        {props.switcher ? <div className="flex min-h-8 min-w-0 items-center">{props.switcher}</div> : null}
         <div className="flex flex-wrap items-center gap-3">
-          {props.switcher ? <div className="flex min-w-0 items-center gap-1">{props.switcher}</div> : null}
-          <div className={`flex min-w-0 items-center gap-2 text-[12px] ${theme.muted}`}>
-            {props.loading ? (
-              <span className="h-2 w-2 shrink-0 animate-pulse rounded-full" style={{ backgroundColor: props.accentHex }} />
-            ) : null}
-            <span className="truncate">
-              {stats.length ? stats.join(" · ") : props.loading ? "Updating preview…" : ""}
+          {!props.switcher ? (
+            <div className="flex min-w-0 items-center gap-1">{previewUpdating}</div>
+          ) : null}
+          <div className={`flex min-w-0 flex-1 items-center gap-2 text-[12px] ${theme.muted}`}>
+            <span className={props.switcher ? "min-w-0" : "min-w-0 truncate"}>
+              {stats.length ? stats.join(" · ") : ""}
             </span>
             {delta && prefs.animate ? (
               <span key={delta.tick} className="dock-delta-fade shrink-0 font-mono">
@@ -155,7 +178,10 @@ export function PreviewDock(props: {
               </span>
             ) : null}
           </div>
-          <div className="ml-auto flex items-center gap-3">{props.actions}</div>
+          <div className="ml-auto flex items-center gap-3">
+            {props.switcher ? previewUpdating : null}
+            {props.actions}
+          </div>
           <div ref={optionsRef} className="relative flex items-center">
             <button
               type="button"
@@ -246,7 +272,11 @@ export function PreviewDock(props: {
               </>
             ) : props.loading ? (
               Array.from({ length: 10 }).map((_, i) => (
-                <div key={i} className={`shrink-0 animate-pulse rounded-md ${theme.posterFallback}`} style={{ width: 64, aspectRatio: "2 / 3" }} />
+                <div
+                  key={i}
+                  className={`shrink-0 animate-pulse rounded-md ${theme.posterFallback}`}
+                  style={{ width: 64, aspectRatio: "2 / 3" }}
+                />
               ))
             ) : p ? (
               <p className={`text-[13px] ${theme.muted}`}>Nothing in your library matches yet.</p>

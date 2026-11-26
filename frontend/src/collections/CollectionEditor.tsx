@@ -28,6 +28,8 @@ import { buildAutoAddPayload, isCollectionAutoAddReady } from "./collectionAutoA
 import { collectionArrangeSortOptions } from "./collectionArrangeOptions";
 import { defaultSortForSources, isAutoArrangeSort } from "./collectionSortDefaults";
 import { PinPicker, pinKey } from "./collectionEditorPinPicker";
+import { CollectionValueMultiSelect } from "./CollectionValueMultiSelect";
+import { PREVIEW_POSTER_GRID_CLASS, PreviewPosterSkeletons } from "./previewPosterGrid";
 import { CatalogSamplePoster, PosterTitleFallback } from "./collectionPreviewPosters";
 import { managedRoleLabel, selectablePlexSections } from "./managedSections";
 import { BuilderSection } from "./next/BuilderSection";
@@ -94,7 +96,12 @@ const SOURCE_META: Record<
   CollectionSourceType,
   { label: string; icon: string; description: string; requires: "tmdb" | "trakt" | "tautulli" | null }
 > = {
-  catalog: { label: "My Catalog", icon: "inventory_2", description: "Everything Placeholdarr tracks for this library type", requires: null },
+  catalog: {
+    label: "My Catalog",
+    icon: "inventory_2",
+    description: "Adds every tracked title to the pool alongside other sources",
+    requires: null,
+  },
   tmdb: {
     label: "TMDB",
     icon: "theaters",
@@ -214,6 +221,8 @@ function arrIncludeConstraintLabels(filters: CollectionFilters | undefined): str
   return [...new Set(labels)];
 }
 
+const TMDB_DISCOVER_DEFAULT_LIMIT = 500;
+
 function defaultSourceBlock(type: CollectionSourceType): CollectionSourceBlock {
   switch (type) {
     case "tmdb":
@@ -221,7 +230,7 @@ function defaultSourceBlock(type: CollectionSourceType): CollectionSourceBlock {
     case "tmdb_trending":
       return { type, window: "week", limit: 50 };
     case "tmdb_discover":
-      return { type, genre_ids: [], provider_ids: [], watch_region: "US", limit: 100 };
+      return { type, genre_ids: [], provider_ids: [], watch_region: "US", limit: TMDB_DISCOVER_DEFAULT_LIMIT };
     case "tmdb_url":
       return { type, tmdb_ref: "", sort_by: "popularity.desc", limit: 200 };
     case "tmdb_list":
@@ -268,7 +277,10 @@ function applyTmdbSubtype(block: CollectionSourceBlock, subtype: string): Collec
       provider_ids: block.provider_ids ?? [],
       watch_region: block.watch_region ?? "US",
       sort_by: block.sort_by ?? "popularity.desc",
-      limit: block.limit ?? 100,
+      limit:
+        block.limit == null || block.limit === 50 || block.limit === 100
+          ? TMDB_DISCOVER_DEFAULT_LIMIT
+          : block.limit,
     };
   }
   if (subtype === "page") {
@@ -411,6 +423,73 @@ function MultiChipPicker(props: {
         </button>
       ) : null}
     </div>
+  );
+}
+
+const TMDB_GENRE_SUGGESTIONS: Record<"movie" | "show", string[]> = {
+  movie: ["Comedy", "Drama", "Action", "Documentary", "Horror"],
+  show: ["Comedy", "Drama", "Action & Adventure", "Documentary", "Mystery"],
+};
+
+function tmdbProviderQuickSuggestions(options: { id: number; name: string }[]): string[] {
+  const pick = (test: (name: string) => boolean) => options.find((o) => test(o.name))?.name;
+  const names = [
+    pick((n) => /^netflix$/i.test(n)),
+    pick((n) => /^hbo max$/i.test(n)) ?? pick((n) => /^max$/i.test(n)) ?? pick((n) => /^hbo/i.test(n) && !/channel/i.test(n)),
+    pick((n) => /apple tv/i.test(n)),
+    pick((n) => /disney\s*\+|disney plus/i.test(n)),
+    pick((n) => /amazon prime video/i.test(n)),
+  ].filter((n): n is string => Boolean(n));
+  return names.slice(0, 5);
+}
+
+/** Searchable multi-select over TMDB id/name pairs, with a few one-click suggestions. */
+function TmdbIdMultiSelect(props: {
+  themeMode: ThemeMode;
+  accentHex: string;
+  options: { id: number; name: string }[];
+  selected: number[];
+  suggestions: string[];
+  onChange: (next: number[]) => void;
+  noun: string;
+  emptyHint: string;
+}) {
+  const theme = useCollectionTheme();
+  const byName = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const opt of props.options) {
+      const key = opt.name.toLowerCase();
+      if (!map.has(key)) map.set(key, opt.id);
+    }
+    return map;
+  }, [props.options]);
+  const nameById = useMemo(() => new Map(props.options.map((o) => [o.id, o.name])), [props.options]);
+  if (!props.options.length) {
+    return <span className={`text-[13px] ${theme.muted}`}>{props.emptyHint}</span>;
+  }
+  const names = props.options.map((o) => o.name);
+  const suggestions = props.suggestions.filter((s) => byName.has(s.toLowerCase()));
+  return (
+    <CollectionValueMultiSelect
+      themeMode={props.themeMode}
+      accentHex={props.accentHex}
+      options={[...new Set(names)]}
+      selected={props.selected.map((id) => nameById.get(id) ?? `#${id}`)}
+      suggestions={suggestions}
+      inset={false}
+      bulkActions={false}
+      allowCustom={false}
+      searchPlaceholder={`Search ${props.noun}…`}
+      addLabel={`More ${props.noun}`}
+      onChange={(next) => {
+        const ids: number[] = [];
+        for (const label of next) {
+          const id = label.startsWith("#") ? Number(label.slice(1)) : byName.get(label.toLowerCase());
+          if (id != null && Number.isFinite(id) && !ids.includes(id)) ids.push(id);
+        }
+        props.onChange(ids);
+      }}
+    />
   );
 }
 
@@ -1263,8 +1342,8 @@ export function CollectionEditor(props: {
     if (block.type === "catalog") {
       return (
         <p className="text-[13px] text-slate-500">
-          Starts from every {sectionType === "movie" ? "movie" : "series"} Placeholdarr tracks. Combine with filter
-          blocks below to narrow it down.
+          Adds every {sectionType === "movie" ? "movie" : "series"} Placeholdarr tracks to the pool, alongside any
+          other sources. Use Refine to narrow it down.
         </p>
       );
     }
@@ -1683,20 +1762,38 @@ export function CollectionEditor(props: {
               />
             </label>
             <div>
-              <div className={`${theme.blockTitle} mb-1.5`}>Genres</div>
-              <MultiChipPicker
-                options={(regionMeta?.genres ?? []).map((g) => ({ key: String(g.id), label: g.name }))}
-                selected={(block.genre_ids ?? []).map(String)}
+              <div className="flex flex-wrap items-center gap-2 mb-1.5">
+                <span className={theme.blockTitle}>Genres</span>
+                {(block.genre_ids ?? []).length > 1 ? (
+                  <BrandSelect
+                    triggerClassName="min-w-[10rem] shrink-0"
+                    value={block.genre_match === "all" ? "all" : "any"}
+                    options={[
+                      { value: "any", label: "Any of these" },
+                      { value: "all", label: "All of these" },
+                    ]}
+                    onChange={(value) => updateSource(index, { genre_match: value === "all" ? "all" : "any" })}
+                    ariaLabel="Genre match"
+                  />
+                ) : null}
+              </div>
+              <TmdbIdMultiSelect
+                themeMode={props.themeMode}
                 accentHex={accentHex}
+                options={regionMeta?.genres ?? []}
+                selected={block.genre_ids ?? []}
+                suggestions={TMDB_GENRE_SUGGESTIONS[mediaType === "movie" ? "movie" : "show"]}
+                noun="genres"
                 emptyHint={props.tmdbConfigured ? "Loading genres…" : "Configure a TMDB API key in Settings → Optional APIs"}
-                onToggle={(key) => {
-                  const id = Number(key);
-                  const current = block.genre_ids ?? [];
-                  updateSource(index, {
-                    genre_ids: current.includes(id) ? current.filter((g) => g !== id) : [...current, id],
-                  });
-                }}
+                onChange={(next) => updateSource(index, { genre_ids: next })}
               />
+              {(block.genre_ids ?? []).length > 1 ? (
+                <p className={`mt-1.5 text-[12px] ${theme.muted}`}>
+                  {block.genre_match === "all"
+                    ? "Only titles tagged with every selected genre. Adding more genres narrows results."
+                    : "Titles tagged with any selected genre, merged into one list in TMDB sort order."}
+                </p>
+              ) : null}
             </div>
             <div className="flex flex-wrap items-center gap-3">
               <label className={`flex items-center gap-2 ${theme.label}`}>
@@ -1724,7 +1821,7 @@ export function CollectionEditor(props: {
                   placeholder="e.g. 7"
                   min={0}
                   max={10}
-                  width={70}
+                  width={96}
                   onChange={(v) => updateSource(index, { min_vote_average: v })}
                 />
               </label>
@@ -1748,19 +1845,21 @@ export function CollectionEditor(props: {
                   ariaLabel="Watch region"
                 />
               </div>
-              <MultiChipPicker
-                options={(regionMeta?.providers ?? []).slice(0, 60).map((p) => ({ key: String(p.id), label: p.name }))}
-                selected={(block.provider_ids ?? []).map(String)}
+              <TmdbIdMultiSelect
+                themeMode={props.themeMode}
                 accentHex={accentHex}
+                options={regionMeta?.providers ?? []}
+                selected={block.provider_ids ?? []}
+                suggestions={tmdbProviderQuickSuggestions(regionMeta?.providers ?? [])}
+                noun="services"
                 emptyHint={props.tmdbConfigured ? "Loading providers…" : "Configure a TMDB API key in Settings → Optional APIs"}
-                onToggle={(key) => {
-                  const id = Number(key);
-                  const current = block.provider_ids ?? [];
-                  updateSource(index, {
-                    provider_ids: current.includes(id) ? current.filter((p) => p !== id) : [...current, id],
-                  });
-                }}
+                onChange={(next) => updateSource(index, { provider_ids: next })}
               />
+              {(block.provider_ids ?? []).length > 1 ? (
+                <p className={`mt-1.5 text-[12px] ${theme.muted}`}>
+                  Titles streaming on any selected service in this region.
+                </p>
+              ) : null}
             </div>
           </>
         ) : null}
@@ -1796,8 +1895,8 @@ export function CollectionEditor(props: {
           <NumberInput
             value={block.limit}
             min={1}
-            max={block.type === "tmdb_person" ? 1000 : 500}
-            placeholder="100"
+            max={block.type === "tmdb_person" ? 1000 : 1000}
+            placeholder="500"
             onChange={(v) => updateSource(index, { limit: v ?? undefined })}
           />
         </label>
@@ -2240,12 +2339,9 @@ export function CollectionEditor(props: {
   );
   const targetLibraries = props.sections.filter((s) => sectionIds.includes(s.id));
   const showLibraryTicks = targetLibraries.length > 1;
-  // Before any library is picked, show both movie and TV controlled libs (type locks after the first pick).
-  const pickerSections = selectablePlexSections(
-    props.sections,
-    sectionIds.length ? sectionType : null,
-    sectionIds,
-  );
+  const pickerSections = selectablePlexSections(props.sections, sectionType, sectionIds, {
+    showAllTypes: true,
+  });
 
   useEffect(() => {
     if (!sectionIds.length) {
@@ -2261,7 +2357,7 @@ export function CollectionEditor(props: {
   const missingKey = (item: CollectionMissingFromArrItem) =>
     `${item.tmdb_id ?? ""}:${item.tvdb_id ?? ""}:${item.imdb_id ?? ""}:${item.title}:${item.year ?? ""}`;
   const previewStages: { label: string; value: number | null | undefined }[] = [
-    { label: "List candidates", value: preview?.tmdb_candidates },
+    { label: "From sources", value: preview?.source_pool ?? preview?.tmdb_candidates },
     { label: "Matched in catalog", value: preview?.matched_in_catalog },
     ...(showMissingPane ? [{ label: "Missing from catalog", value: missingCount }] : []),
     { label: "After filters", value: preview?.after_filters },
@@ -2290,6 +2386,11 @@ export function CollectionEditor(props: {
                 definition: {
                   ...definition,
                   auto_add: autoAddBuilt,
+                  visible_on: props.recipe?.definition?.visible_on ?? {
+                    library: false,
+                    home: false,
+                    shared: false,
+                  },
                 },
                 run_interval_hours: followGlobalSchedule
                   ? null
@@ -2547,6 +2648,10 @@ export function CollectionEditor(props: {
   const sourcesBlock = (
         <div className="flex flex-col gap-2.5">
           <div className={theme.sectionLabel}>Sources</div>
+          <p className={`text-[13px] ${theme.muted}`}>
+            Sources find titles. Each one searches on its own terms, and everything they find is pooled together.
+            Refine then narrows the whole pool.
+          </p>
           {definition.sources.length === 0 ? (
             <p className="text-[13px] text-slate-500">
               No source yet. Add one below; nothing is selected by default.
@@ -2635,6 +2740,10 @@ export function CollectionEditor(props: {
   );
   const filtersBlock = (
         <div className="flex flex-col gap-2.5">
+          <p className={`text-[13px] ${theme.muted}`}>
+            Filters apply to everything your sources found: library titles and titles you don&apos;t have alike.
+            Source settings (such as Discover genres) only change what that one source searches for.
+          </p>
           <div className="flex items-center gap-3">
             <div className={theme.sectionLabel}>
               Filters{" "}
@@ -2959,7 +3068,12 @@ export function CollectionEditor(props: {
             </span>
             <span className={theme.heading}>Live preview</span>
             {previewLoading ? (
-              <span className="ml-auto h-2 w-2 animate-pulse rounded-full" style={{ backgroundColor: accentHex }} />
+              <span className="ml-auto flex items-center gap-2">
+                <span className="h-2 w-2 animate-pulse rounded-full" style={{ backgroundColor: accentHex }} aria-hidden />
+                <span className="text-[11px] font-headline uppercase tracking-wider" style={{ color: accentHex }}>
+                  Updating preview…
+                </span>
+              </span>
             ) : null}
           </div>
 
@@ -3251,8 +3365,11 @@ export function CollectionEditor(props: {
                           </div>
                         ) : null}
                         {missingItems.length ? (
-                        <div className="grid grid-cols-4 gap-2 sm:grid-cols-5 xl:grid-cols-6">
-                          {missingItems.map((item) => {
+                        <div className={PREVIEW_POSTER_GRID_CLASS}>
+                          {previewLoading ? (
+                            <PreviewPosterSkeletons count={30} />
+                          ) : (
+                          missingItems.map((item) => {
                             const key = missingKey(item);
                             const selected = selectedMissing.has(key);
                             const autoAddMark = Boolean(item.would_auto_add);
@@ -3300,7 +3417,7 @@ export function CollectionEditor(props: {
                                 </span>
                               </button>
                             );
-                          })}
+                          }))}
                         </div>
                         ) : arrIncludeLabels.length ? (
                           <div className={`mb-2 ${theme.muted}`}>
@@ -3376,8 +3493,11 @@ export function CollectionEditor(props: {
                             ))}
                           </div>
                         ) : null}
-                        <div className="grid grid-cols-4 gap-2 sm:grid-cols-5 xl:grid-cols-6">
-                          {preview.sample.map((item) => (
+                        <div className={PREVIEW_POSTER_GRID_CLASS}>
+                          {previewLoading ? (
+                            <PreviewPosterSkeletons count={30} />
+                          ) : (
+                          preview.sample.map((item) => (
                             <CatalogSamplePoster
                               key={item.id}
                               item={item}
@@ -3388,7 +3508,7 @@ export function CollectionEditor(props: {
                                 !(item.in_libraries ?? []).includes(sampleLibraryFilter)
                               }
                             />
-                          ))}
+                          )))}
                         </div>
                       </>
                     ) : (
@@ -3426,19 +3546,23 @@ export function CollectionEditor(props: {
   ].filter((v): v is string => Boolean(v));
 
   const fmtCount = (value: number | null | undefined) => (value == null ? "…" : String(value));
+  const sourcePoolCount = preview?.source_pool ?? preview?.tmdb_candidates ?? preview?.matched_in_catalog ?? null;
   const metricWhat = !sectionId
     ? null
-    : preview?.tmdb_candidates != null
-      ? `${preview.tmdb_candidates} from sources`
-      : preview
-        ? `${fmtCount(preview.matched_in_catalog)} in catalog`
-        : "…";
+    : sourcePoolCount != null
+      ? `${sourcePoolCount} from sources`
+      : "…";
   const metricRefine =
-    !sectionId || !preview
-      ? null
-      : `${fmtCount(preview.matched_in_catalog)} → ${fmtCount(preview.after_filters)}${
-          preview.pinned_in ? ` +${preview.pinned_in} pinned` : ""
-        }${preview.pinned_out ? ` −${preview.pinned_out} pinned` : ""}`;
+    !sectionId || !preview ? null : (
+      <span className="inline-flex max-w-full items-center gap-1.5 truncate">
+        <span style={{ color: accentHex }}>{fmtCount(sourcePoolCount)} candidates</span>
+        <span className={theme.muted}>
+          · {fmtCount(preview.matched_in_catalog)} → {fmtCount(preview.after_filters)}
+          {preview.pinned_in ? ` +${preview.pinned_in} pinned` : ""}
+          {preview.pinned_out ? ` −${preview.pinned_out} pinned` : ""}
+        </span>
+      </span>
+    );
   const metricContents =
     !sectionId || !preview
       ? null
@@ -3530,29 +3654,6 @@ export function CollectionEditor(props: {
         <div className="flex flex-col gap-4">
           {scheduleBlock}
           {seasonalBlock}
-        </div>
-      </BuilderSection>
-      <BuilderSection
-        number={7}
-        title="Where it appears"
-        themeMode={props.themeMode}
-        defaultOpen={false}
-        summary="Plex Recommended, Home, and Shared placement"
-      >
-        <div className="flex flex-col gap-2">
-          <p className={`text-[13px] ${theme.muted}`}>
-            Hub order and Recommended / Home / Shared visibility are managed live in Plex from the Ordering page.
-            Recipe sync never changes them.
-          </p>
-          {props.onOpenOrdering ? (
-            <button
-              type="button"
-              className={`${theme.cancelButton} self-start`}
-              onClick={props.onOpenOrdering}
-            >
-              Open Ordering
-            </button>
-          ) : null}
         </div>
       </BuilderSection>
     </>

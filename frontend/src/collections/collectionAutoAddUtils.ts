@@ -1,5 +1,7 @@
 import type { CollectionAutoAddConfig } from "../types/api";
 
+export const DEFAULT_AUTO_ADD_MISSING_LIMIT = 20;
+
 export type AutoAddInstanceOption = {
   quality_profile_id: number;
   root_folder_path: string;
@@ -53,8 +55,8 @@ export function buildAutoAddPayload(config: CollectionAutoAddConfig | null | und
     monitored: normalized.monitored ?? true,
     search: normalized.search ?? false,
     tags: normalized.tags?.length ? normalized.tags : ["placeholdarr-discover"],
-    missing_limit: normalized.missing_limit ?? normalized.max_per_run ?? 10,
-    max_per_run: normalized.missing_limit ?? normalized.max_per_run ?? 10,
+    missing_limit: normalized.missing_limit ?? normalized.max_per_run ?? DEFAULT_AUTO_ADD_MISSING_LIMIT,
+    max_per_run: normalized.missing_limit ?? normalized.max_per_run ?? DEFAULT_AUTO_ADD_MISSING_LIMIT,
     prune: normalized.prune ?? { enabled: false, grace_days: 14 },
   };
 }
