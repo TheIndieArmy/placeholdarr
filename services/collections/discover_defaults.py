@@ -128,37 +128,89 @@ def merge_picker_values(*lists: list[str]) -> list[str]:
 
 
 def tmdb_genre_id_for_label(section_type: str, label: str) -> int | None:
-    """Map a display genre name to TMDB genre id (None when unknown or TMDB is off)."""
+    """Map a label to a TMDB genre id for Discover.
+
+    Movies: official TMDB name (case-insensitive) or a 1:1 alias (e.g. Sci-Fi -> Science Fiction).
+    TV: Sonarr/TMDB alignment table only (no broad bridges).
+    """
     from services import tmdb_client
+    from services.collections.genre_alignment import resolve_tmdb_tv_genre_name
+    from services.collections.genre_mapping import resolve_tmdb_movie_genre_name
 
     text = str(label or "").strip()
     if not text or not tmdb_client.tmdb_configured():
         return None
     try:
         kind = "movie" if section_type == "movie" else "tv"
-        for row in tmdb_client.fetch_genres(kind):
-            if str(row.get("name") or "").strip().casefold() == text.casefold():
-                return int(row["id"])
+        rows = tmdb_client.fetch_genres(kind)
+        name_to_id = {
+            str(row.get("name") or "").strip().casefold(): int(row["id"])
+            for row in rows
+            if row.get("id") is not None and str(row.get("name") or "").strip()
+        }
+        if section_type == "show":
+            tmdb_name = resolve_tmdb_tv_genre_name(text)
+            if not tmdb_name:
+                return None
+            return name_to_id.get(tmdb_name.casefold())
+        direct = name_to_id.get(text.casefold())
+        if direct is not None:
+            return direct
+        bridged = resolve_tmdb_movie_genre_name(text)
+        if bridged:
+            return name_to_id.get(bridged.casefold())
     except (tmdb_client.TmdbError, TypeError, ValueError):
         return None
     return None
 
 
-def picker_genre_names(section_type: str) -> list[str]:
-    """TMDB genre names for movie or TV (empty when TMDB is not configured)."""
-    from services import tmdb_client
+def partition_genres_for_tmdb_discover(
+    section_type: str,
+    labels: list[str],
+) -> dict[str, list[str]]:
+    """Split labels into TMDB Discover vs library-only (alignment table on TV)."""
+    from services.collections.genre_alignment import genre_labels_badges
 
-    if not tmdb_client.tmdb_configured():
-        return []
-    try:
-        kind = "movie" if section_type == "movie" else "tv"
-        return [
-            str(g.get("name") or "").strip()
-            for g in tmdb_client.fetch_genres(kind)
-            if str(g.get("name") or "").strip()
-        ]
-    except tmdb_client.TmdbError:
-        return []
+    with_tmdb: list[str] = []
+    without_tmdb: list[str] = []
+    badges = genre_labels_badges(section_type, labels)
+    seen: set[str] = set()
+    for raw in labels:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        key = text.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        badge = badges.get(text, "library")
+        if badge in ("both", "auto_add") and tmdb_genre_id_for_label(section_type, text) is not None:
+            with_tmdb.append(text)
+        else:
+            without_tmdb.append(text)
+    return {"with_tmdb": with_tmdb, "without_tmdb": without_tmdb, "badges": badges}
+
+
+def picker_genre_names(section_type: str) -> list[str]:
+    """Genre names for pickers: Sonarr/TVDB plus alignment-table TMDB names on TV."""
+    from services import tmdb_client
+    from services.collections.genre_alignment import TV_TMDB_PICKER_NAMES
+    from services.collections.tvdb_genres import tvdb_genre_names
+
+    names: list[str] = []
+    if section_type == "show":
+        names.extend(tvdb_genre_names())
+        names.extend(TV_TMDB_PICKER_NAMES)
+    if section_type == "movie" and tmdb_client.tmdb_configured():
+        try:
+            names.extend(
+                str(g.get("name") or "").strip()
+                for g in tmdb_client.fetch_genres("movie")
+                if str(g.get("name") or "").strip()
+            )
+        except tmdb_client.TmdbError:
+            pass
+    return merge_picker_values(names)
 
 
 def discover_picker_studios() -> list[str]:

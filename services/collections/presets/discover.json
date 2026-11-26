@@ -7,15 +7,13 @@
       "Discover · Trending",
       "Discover · Popular Movies",
       "Discover · Recently Released Movies",
-      "Discover · Upcoming Movies",
-      "Discover · Movie Genres"
+      "Discover · Upcoming Movies"
     ],
     "show": [
       "Discover · Trending",
       "Discover · Popular Series",
       "Discover · Recently Aired",
-      "Discover · Upcoming Series",
-      "Discover · Series Genres"
+      "Discover · Upcoming Series"
     ]
   },
   "recipes": [
@@ -30,7 +28,7 @@
         "filters": [],
         "limit": 20,
         "sort": "source_order",
-        "visible_on": { "library": true, "home": false, "shared": false },
+        "visible_on": { "library": false, "home": false, "shared": false },
         "pins": { "include": [], "exclude": [] }
       }
     },
@@ -45,7 +43,7 @@
         "filters": [],
         "limit": 20,
         "sort": "source_order",
-        "visible_on": { "library": true, "home": false, "shared": false },
+        "visible_on": { "library": false, "home": false, "shared": false },
         "pins": { "include": [], "exclude": [] }
       }
     },
@@ -67,7 +65,7 @@
         "limit": 20,
         "sort": "release_date",
         "release_basis": "theater",
-        "visible_on": { "library": true, "home": false, "shared": false },
+        "visible_on": { "library": false, "home": false, "shared": false },
         "pins": { "include": [], "exclude": [] }
       }
     },
@@ -83,32 +81,7 @@
         "limit": 20,
         "sort": "release_date",
         "release_basis": "theater",
-        "visible_on": { "library": true, "home": false, "shared": false },
-        "pins": { "include": [], "exclude": [] }
-      }
-    },
-    {
-      "name": "Discover · Movie Genres",
-      "description": "One Plex collection per genre (starter sets or your pick list).",
-      "enabled": true,
-      "plex_section_type": "movie",
-      "collection_title": "Genres",
-      "definition": {
-        "mode": "collection_set",
-        "collection_set": {
-          "category": "genre",
-          "selection_mode": "include",
-          "values": [],
-          "title_pattern": "{value}",
-          "sort": "random",
-          "limit": 20,
-          "min_items": 5
-        },
-        "sources": [{ "type": "catalog" }],
-        "filters": [],
-        "limit": 20,
-        "sort": "random",
-        "visible_on": { "library": true, "home": false, "shared": false },
+        "visible_on": { "library": false, "home": false, "shared": false },
         "pins": { "include": [], "exclude": [] }
       }
     },
@@ -123,7 +96,7 @@
         "filters": [],
         "limit": 20,
         "sort": "source_order",
-        "visible_on": { "library": true, "home": false, "shared": false },
+        "visible_on": { "library": false, "home": false, "shared": false },
         "pins": { "include": [], "exclude": [] }
       }
     },
@@ -138,7 +111,7 @@
         "filters": [],
         "limit": 20,
         "sort": "source_order",
-        "visible_on": { "library": true, "home": false, "shared": false },
+        "visible_on": { "library": false, "home": false, "shared": false },
         "pins": { "include": [], "exclude": [] }
       }
     },
@@ -160,7 +133,7 @@
         "limit": 20,
         "sort": "latest_aired",
         "release_basis": "latest_episode",
-        "visible_on": { "library": true, "home": false, "shared": false },
+        "visible_on": { "library": false, "home": false, "shared": false },
         "pins": { "include": [], "exclude": [] }
       }
     },
@@ -176,32 +149,7 @@
         "limit": 20,
         "sort": "release_date",
         "release_basis": "premiered",
-        "visible_on": { "library": true, "home": false, "shared": false },
-        "pins": { "include": [], "exclude": [] }
-      }
-    },
-    {
-      "name": "Discover · Series Genres",
-      "description": "One Plex collection per genre (starter sets or your pick list).",
-      "enabled": true,
-      "plex_section_type": "show",
-      "collection_title": "Genres",
-      "definition": {
-        "mode": "collection_set",
-        "collection_set": {
-          "category": "genre",
-          "selection_mode": "include",
-          "values": [],
-          "title_pattern": "{value}",
-          "sort": "random",
-          "limit": 20,
-          "min_items": 5
-        },
-        "sources": [{ "type": "catalog" }],
-        "filters": [],
-        "limit": 20,
-        "sort": "random",
-        "visible_on": { "library": true, "home": false, "shared": false },
+        "visible_on": { "library": false, "home": false, "shared": false },
         "pins": { "include": [], "exclude": [] }
       }
     }

@@ -109,6 +109,31 @@ def decade_label(year: int) -> str:
     return f"{start}s"
 
 
+def decade_sort_key(label: str) -> int:
+    """Numeric start year for ordering labels like 1990s (newest-first uses reverse=True)."""
+    raw = str(label or "").strip().lower().rstrip("s")
+    try:
+        return int(raw)
+    except ValueError:
+        return 0
+
+
+def sort_decade_labels(labels) -> list[str]:
+    """Unique decade labels, newest first (2020s before 2010s)."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in labels:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        key = s.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(s)
+    return sorted(out, key=decade_sort_key, reverse=True)
+
+
 def decade_bounds(label: str) -> tuple[int, int]:
     """Parse '1990s' → (1990, 1999)."""
     raw = str(label or "").strip().lower().rstrip("s")
@@ -328,7 +353,7 @@ def discover_category_values(
             )
         with session_scope() as session:
             years = [int(row[0]) for row in session.execute(sql) if row[0] is not None]
-        labels = sorted({decade_label(y) for y in years}, key=lambda s: int(s.rstrip("s")))
+        labels = sort_decade_labels(decade_label(y) for y in years)
         return [{"id": lab, "label": lab} for lab in labels]
 
     if category == "tag":
@@ -609,6 +634,47 @@ def _pull_new_tmdb_definition(
     return None
 
 
+def _category_filter_rule(
+    category: str,
+    value_id: str,
+    value_label: str,
+    *,
+    section_type: str,
+    release_basis: str | None,
+) -> dict[str, Any]:
+    if category == "genre":
+        return {"field": "genre", "op": "includes_any", "values": [value_label]}
+    if category == "studio":
+        return {"field": "studio_network", "op": "contains", "value": value_label}
+    if category == "network":
+        return {"field": "studio_network", "op": "contains", "value": value_label}
+    if category == "content_rating":
+        return {"field": "certification", "op": "in", "values": [value_label]}
+    if category == "decade":
+        start, end = decade_bounds(value_id)
+        return {"field": "year", "op": "between", "value": start, "value_to": end, "basis": "premiered"}
+    if category == "release_timing":
+        basis = release_basis or default_release_basis(section_type)
+        return _release_timing_filter(value_id, basis)
+    raise CollectionSetValidationError(f"unknown collection_set category: {category!r}")
+
+
+def _catalog_child_definition(
+    rule: dict[str, Any],
+    *,
+    limit: int | None,
+    sort: str,
+) -> dict[str, Any]:
+    return {
+        "sources": [{"type": "catalog"}],
+        "filters": [rule],
+        "limit": limit,
+        "sort": sort or "title",
+        "sort_provider": None,
+        "pins": {"include": [], "exclude": []},
+    }
+
+
 def category_filter_or_source(
     category: str,
     value_id: str,
@@ -619,7 +685,8 @@ def category_filter_or_source(
     limit: int | None,
     sort: str,
     release_basis: str | None = None,
-    pull_new: bool = False,
+    use_catalog: bool = True,
+    use_tmdb: bool = False,
     missing_limit: int = 0,
 ) -> dict[str, Any]:
     """Build a child recipe definition for one category value."""
@@ -646,7 +713,18 @@ def category_filter_or_source(
             "pins": {"include": [], "exclude": []},
         }
 
-    if pull_new and category != "tag":
+    if not use_catalog and not use_tmdb:
+        raise CollectionSetValidationError(
+            "each child needs titles in your library and/or titles you don't have enabled"
+        )
+
+    rule = _category_filter_rule(
+        category, value_id, value_label, section_type=section_type, release_basis=release_basis
+    )
+    catalog_def = _catalog_child_definition(rule, limit=limit, sort=sort) if use_catalog else None
+
+    tmdb_def = None
+    if use_tmdb:
         tmdb_def = _pull_new_tmdb_definition(
             category,
             value_id,
@@ -657,34 +735,17 @@ def category_filter_or_source(
             release_basis=release_basis,
             missing_limit=missing_limit,
         )
-        if tmdb_def is not None:
-            return tmdb_def
 
-    if category == "genre":
-        rule = {"field": "genre", "op": "includes_any", "values": [value_label]}
-    elif category == "studio":
-        rule = {"field": "studio_network", "op": "contains", "value": value_label}
-    elif category == "network":
-        rule = {"field": "studio_network", "op": "contains", "value": value_label}
-    elif category == "content_rating":
-        rule = {"field": "certification", "op": "in", "values": [value_label]}
-    elif category == "decade":
-        start, end = decade_bounds(value_id)
-        rule = {"field": "year", "op": "between", "value": start, "value_to": end, "basis": "premiered"}
-    elif category == "release_timing":
-        basis = release_basis or default_release_basis(section_type)
-        rule = _release_timing_filter(value_id, basis)
-    else:
-        raise CollectionSetValidationError(f"unknown collection_set category: {category!r}")
-
-    return {
-        "sources": [{"type": "catalog"}],
-        "filters": [rule],
-        "limit": limit,
-        "sort": sort or "title",
-        "sort_provider": None,
-        "pins": {"include": [], "exclude": []},
-    }
+    if catalog_def and tmdb_def:
+        merged = dict(tmdb_def)
+        merged["sources"] = catalog_def["sources"] + tmdb_def["sources"]
+        merged["filters"] = list(catalog_def["filters"])
+        return merged
+    if tmdb_def:
+        return tmdb_def
+    if catalog_def:
+        return catalog_def
+    return _catalog_child_definition(rule, limit=limit, sort=sort)
 
 
 # Back-compat alias.
@@ -698,13 +759,15 @@ def expand_collection_set(
     auto_add: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Return [{value_id, value_label, title, definition}, ...]."""
-    pull_new = bool(auto_add and auto_add.get("enabled"))
+    include_library = bool(config.get("include_library", True))
+    use_tmdb = bool(auto_add and auto_add.get("enabled"))
+    use_catalog = include_library
     missing_limit = 0
-    if pull_new and isinstance(auto_add, dict):
+    if use_tmdb and isinstance(auto_add, dict):
         try:
-            missing_limit = int(auto_add.get("missing_limit") or auto_add.get("max_per_run") or 10)
+            missing_limit = int(auto_add.get("missing_limit") or auto_add.get("max_per_run") or 20)
         except (TypeError, ValueError):
-            missing_limit = 10
+            missing_limit = 20
     category = str(config.get("category") or config.get("dimension") or "")
     discovered = discover_category_values(
         section_type,
@@ -729,10 +792,11 @@ def expand_collection_set(
             limit=config.get("limit"),
             sort=config.get("sort") or "title",
             release_basis=config.get("release_basis"),
-            pull_new=pull_new,
+            use_catalog=use_catalog,
+            use_tmdb=use_tmdb,
             missing_limit=missing_limit,
         )
-        definition["include_library"] = bool(config.get("include_library", True))
+        definition["include_library"] = include_library
         out.append(
             {
                 "value_id": item["id"],
@@ -740,20 +804,26 @@ def expand_collection_set(
                 "value": item["label"],
                 "title": title,
                 "definition": definition,
-                "source": _child_source(definition, pull_new=pull_new, category=category),
+                "source": _child_source(definition, use_tmdb=use_tmdb, category=category),
             }
         )
     return out
 
 
-def _child_source(definition: dict[str, Any], *, pull_new: bool, category: str) -> str:
+def _child_source(definition: dict[str, Any], *, use_tmdb: bool, category: str) -> str:
     """``tmdb``, ``library``, ``library_fallback`` (TMDB wanted but value unresolved), or ``arr_tag``."""
     types = {str(s.get("type") or "") for s in definition.get("sources") or []}
     if types == {"arr_tag"}:
         return "arr_tag"
-    if types and types <= {"catalog"}:
-        return "library_fallback" if pull_new and category != "tag" else "library"
-    return "tmdb"
+    has_catalog = "catalog" in types
+    has_external = bool(types - {"catalog"})
+    if has_external:
+        return "tmdb"
+    if use_tmdb and category != "tag":
+        return "library_fallback"
+    if has_catalog:
+        return "library"
+    return "library"
 
 
 def previous_managed_titles(

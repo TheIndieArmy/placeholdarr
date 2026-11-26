@@ -120,7 +120,7 @@ def run_recipe_auto_add(
 
     media_type = "movie" if section_type == "movie" else "show"
     cap = int(auto_add.get("missing_limit") or auto_add.get("max_per_run") or 5)
-    cap = max(1, min(cap, 50))
+    cap = max(1, min(cap, 100))
     keys = list(auto_add.get("instance_keys") or [])
     tag_labels = [str(t).strip() for t in (auto_add.get("tags") or []) if str(t).strip()]
     instance_options = auto_add.get("instance_options") if isinstance(auto_add.get("instance_options"), dict) else {}

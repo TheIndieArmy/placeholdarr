@@ -91,18 +91,7 @@ MOVIE_RELEASE_BASES = ("theater", "digital", "physical")
 YEAR_BASES = ("premiered", "aired_during")
 # Radarr nested rating providers (Sonarr is a single flat value/votes).
 MOVIE_RATING_PROVIDERS = ("imdb", "tmdb", "trakt", "metacritic", "rottenTomatoes")
-TMDB_SOURCE_SORTS = (
-    "popularity.desc",
-    "popularity.asc",
-    "vote_average.desc",
-    "vote_average.asc",
-    "vote_count.desc",
-    "vote_count.asc",
-    "primary_release_date.desc",
-    "primary_release_date.asc",
-    "title.asc",
-    "title.desc",
-)
+TMDB_SOURCE_SORTS = tmdb_client.TMDB_DISCOVER_SORTS
 DEFAULT_SOURCE_LIMIT = 100
 MAX_COLLECTION_ITEMS = 500
 MISSING_FROM_ARR_CAP = 200
@@ -207,11 +196,11 @@ def _normalize_auto_add(raw: Any, *, section_type: str | None = None) -> dict[st
         return None
     try:
         missing_limit = int(
-            raw.get("missing_limit") if raw.get("missing_limit") is not None else raw.get("max_per_run") or 10
+            raw.get("missing_limit") if raw.get("missing_limit") is not None else raw.get("max_per_run") or 20
         )
     except (TypeError, ValueError):
-        missing_limit = 10
-    missing_limit = max(1, min(missing_limit, 50))
+        missing_limit = 20
+    missing_limit = max(1, min(missing_limit, 100))
     prune_raw = raw.get("prune") if isinstance(raw.get("prune"), dict) else {}
     from core.config import settings as app_settings
 
@@ -504,6 +493,7 @@ def _fetch_source_items(source: dict[str, Any], media_type: str) -> list[dict[st
             return tmdb_client.fetch_discover(
                 media_type,
                 genre_ids=[int(g) for g in (source.get("genre_ids") or [])],
+                genre_match=str(source.get("genre_match") or "any"),
                 year_from=source.get("year_from"),
                 year_to=source.get("year_to"),
                 provider_ids=[int(p) for p in (source.get("provider_ids") or [])],
@@ -539,6 +529,7 @@ def _fetch_source_items(source: dict[str, Any], media_type: str) -> list[dict[st
         return tmdb_client.fetch_discover(
             media_type,
             genre_ids=[int(g) for g in (source.get("genre_ids") or [])],
+            genre_match=str(source.get("genre_match") or "any"),
             company_ids=[int(c) for c in (source.get("company_ids") or [])],
             network_ids=[int(n) for n in (source.get("network_ids") or [])],
             year_from=source.get("year_from"),
@@ -625,18 +616,18 @@ def _fetch_source_items(source: dict[str, Any], media_type: str) -> list[dict[st
 def _gather_source_candidates(sources: list[dict[str, Any]], media_type: str) -> Optional[list[dict[str, Any]]]:
     """Union all external source blocks (TMDB / MDBList / Trakt) into one candidate list.
 
-    Returns None when the catalog itself is the candidate pool (a catalog block
-    present, or no external sources at all). Candidates carry tmdb/imdb/tvdb ids
-    so catalog matching can fall back when a TMDB id is missing.
+    Returns None when there are no external sources. A catalog block does not
+    discard these candidates: they still supply missing titles and sort data,
+    while `_catalog_id_filter` widens catalog rows to every tracked title.
+    Candidates carry tmdb/imdb/tvdb ids so catalog matching can fall back when a
+    TMDB id is missing.
     """
     candidates: list[dict[str, Any]] = []
     seen: set[str] = set()
     has_external_source = False
-    has_catalog_source = False
 
     for source in sources:
         if source.get("type") == "catalog":
-            has_catalog_source = True
             continue
         has_external_source = True
         items = _fetch_source_items(source, media_type)
@@ -655,10 +646,16 @@ def _gather_source_candidates(sources: list[dict[str, Any]], media_type: str) ->
 
     if not has_external_source:
         return None
-    if has_catalog_source:
-        # Catalog block alongside external blocks widens the pool to the whole catalog.
-        return None
     return candidates
+
+
+def _catalog_id_filter(
+    sources: list[dict[str, Any]], candidates: Optional[list[dict[str, Any]]]
+) -> Optional[dict[str, set]]:
+    """Catalog rows to load: every tracked title with a catalog source, else only source matches."""
+    if candidates is None or any(source.get("type") == "catalog" for source in sources):
+        return None
+    return _candidate_id_sets(candidates)
 
 
 def _candidate_id_sets(candidates: list[dict[str, Any]]) -> dict[str, set]:
@@ -2260,7 +2257,7 @@ def _evaluate(
     cap_split = bool(auto_add and collection_key)
 
     candidates = _gather_source_candidates(normalized["sources"], media_type)
-    id_sets = _candidate_id_sets(candidates) if candidates is not None else None
+    id_sets = _catalog_id_filter(normalized["sources"], candidates)
 
     rows = _load_catalog_rows(section_type, id_sets)
     matched_count = len(_dedupe_rows(rows, section_type))
@@ -2298,7 +2295,7 @@ def _evaluate(
     held_count = 0
     to_add_count = 0
     to_add_items: list[dict[str, Any]] = []
-    missing_limit = int(auto_add.get("missing_limit") or 10) if cap_split else 0
+    missing_limit = int(auto_add.get("missing_limit") or 20) if cap_split else 0
     result_extra_preview: dict[str, Any] = {}
 
     if cap_split:
@@ -2425,8 +2422,15 @@ def _evaluate(
                 limit = min(int(explicit_limit), MAX_COLLECTION_ITEMS)
                 rows, pinned_in = _apply_limit_with_pins(rows, normalized["pins"], section_type, limit)
 
+    # Pooled titles from all sources before Refine: catalog matches + external titles not in catalog.
+    if candidates is None:
+        source_pool = matched_count
+    else:
+        source_pool = matched_count + int(missing_prefilter or 0)
+
     result: dict[str, Any] = {
         "tmdb_candidates": len(candidates) if candidates is not None else None,
+        "source_pool": source_pool,
         "matched_in_catalog": matched_count,
         "after_filters": filtered_count,
         "pinned_in": pinned_in,
@@ -2568,6 +2572,7 @@ def preview_definition(
     unresolved_total = sum(int(lib["unresolved"] or 0) for lib in libraries)
     return {
         "tmdb_candidates": primary["tmdb_candidates"],
+        "source_pool": primary.get("source_pool"),
         "matched_in_catalog": primary["matched_in_catalog"],
         "after_filters": primary["after_filters"],
         "pinned_in": primary["pinned_in"],
@@ -2803,7 +2808,7 @@ def explain_definition_item(
         in_selection = False
     else:
         candidates = _gather_source_candidates(normalized["sources"], media_type)
-        id_sets = _candidate_id_sets(candidates) if candidates is not None else None
+        id_sets = _catalog_id_filter(normalized["sources"], candidates)
         rows = _load_catalog_rows(section_type, id_sets)
         full_air_dates = (
             _load_air_date_lookup([int(r.id) for r in rows])
@@ -3001,6 +3006,7 @@ def preview_collection_set_definition(
         "set_collection_count": sum(1 for c in collections if not c.get("skipped")),
         "set_collection_count_total": len(collections),
         "tmdb_candidates": None,
+        "source_pool": catalog_total,
         "matched_in_catalog": catalog_total,
         "after_filters": catalog_total,
         "pinned_in": 0,
@@ -3201,6 +3207,7 @@ def run_collection_set_recipe(
         "status": "ok",
         "mode": "collection_set",
         "tmdb_candidates": None,
+        "source_pool": selected_total,
         "matched_in_catalog": selected_total,
         "after_filters": selected_total,
         "pinned_in": 0,
@@ -3341,6 +3348,7 @@ def run_recipe(recipe_id: int) -> dict[str, Any]:
             summary = {
                 "status": "ok",
                 "tmdb_candidates": primary["tmdb_candidates"],
+                "source_pool": primary.get("source_pool"),
                 "matched_in_catalog": primary["matched_in_catalog"],
                 "after_filters": primary["after_filters"],
                 "pinned_in": primary["pinned_in"],

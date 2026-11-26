@@ -23,7 +23,7 @@ TMDB_BASE_URL = "https://api.themoviedb.org/3"
 TMDB_HTTP_TIMEOUT_SECONDS = 20
 
 # Discover/list pagination guardrail: TMDB pages hold 20 items.
-MAX_PAGES_PER_SOURCE = 25
+MAX_PAGES_PER_SOURCE = 50
 
 _CACHE_TTL_SECONDS = 12 * 3600
 _META_CACHE_TTL_SECONDS = 24 * 3600
@@ -64,7 +64,7 @@ _TMDB_RESOURCE_RE = re.compile(
 )
 
 # Discover sorts the TMDB website exposes on keyword/company movie+TV tabs.
-_TMDB_DISCOVER_SORTS = frozenset(
+TMDB_DISCOVER_SORTS = frozenset(
     {
         "popularity.asc",
         "popularity.desc",
@@ -130,7 +130,7 @@ def parse_tmdb_resource_id(value: str, expected: str) -> str:
 
 def normalize_tmdb_sort_by(sort_by: Optional[str], media_type: str = "movie") -> str:
     raw = str(sort_by or "").strip()
-    if raw in _TMDB_DISCOVER_SORTS:
+    if raw in TMDB_DISCOVER_SORTS:
         value = raw
     else:
         value = DEFAULT_DISCOVER_SORT
@@ -315,6 +315,7 @@ def fetch_discover(
     media_type: str,
     *,
     genre_ids: Optional[list[int]] = None,
+    genre_match: str = "any",
     company_ids: Optional[list[int]] = None,
     network_ids: Optional[list[int]] = None,
     year_from: Optional[int] = None,
@@ -333,7 +334,9 @@ def fetch_discover(
 ) -> list[dict[str, Any]]:
     params: dict[str, Any] = {"sort_by": sort_by}
     if genre_ids:
-        params["with_genres"] = ",".join(str(g) for g in genre_ids)
+        # TMDB: "|" matches any listed genre, "," requires every genre on the title.
+        joiner = "," if str(genre_match or "").strip().lower() == "all" else "|"
+        params["with_genres"] = joiner.join(str(g) for g in genre_ids)
     if company_ids:
         params["with_companies"] = "|".join(str(c) for c in company_ids)
     if network_ids:

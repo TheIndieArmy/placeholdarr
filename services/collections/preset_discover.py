@@ -209,6 +209,63 @@ def apply_auto_add_overlay(
     return validate_definition(out)
 
 
+def _contents_for_section_type(
+    contents: dict[str, Any] | None, section_type: str
+) -> tuple[bool | None, int | None]:
+    if not contents or not isinstance(contents, dict):
+        return None, None
+    block = contents.get(section_type)
+    if not isinstance(block, dict):
+        return None, None
+    include_library = block.get("include_library")
+    include = None if include_library is None else bool(include_library)
+    raw_limit = block.get("library_limit")
+    if raw_limit is None:
+        limit = None
+    else:
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError):
+            limit = None
+        if limit is not None:
+            limit = max(1, min(limit, 500))
+    return include, limit
+
+
+def apply_visible_on_overlay(
+    definition: dict[str, Any],
+    visible_on: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if not visible_on or not isinstance(visible_on, dict):
+        return definition
+    out = copy.deepcopy(definition)
+    out["visible_on"] = {
+        "library": bool(visible_on.get("library")),
+        "home": bool(visible_on.get("home")),
+        "shared": bool(visible_on.get("shared")),
+    }
+    return validate_definition(out)
+
+
+def apply_contents_overlay(
+    definition: dict[str, Any],
+    contents: dict[str, Any] | None,
+    *,
+    section_type: str,
+) -> dict[str, Any]:
+    include_library, library_limit = _contents_for_section_type(contents, section_type)
+    if include_library is None and library_limit is None:
+        return definition
+    out = copy.deepcopy(definition)
+    if include_library is not None:
+        out["include_library"] = include_library
+    if library_limit is not None:
+        out["limit"] = library_limit
+    elif include_library is False:
+        out["limit"] = None
+    return validate_definition(out)
+
+
 def apply_discover_preset(
     *,
     movie_section_id: int | None = None,
@@ -216,6 +273,8 @@ def apply_discover_preset(
     shelf_ids: list[str] | None = None,
     set_values: dict[str, list[str]] | None = None,
     auto_add: dict[str, Any] | None = None,
+    contents: dict[str, Any] | None = None,
+    visible_on: dict[str, Any] | None = None,
     apply_row_order: bool = True,
     shelf_layout: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -247,6 +306,7 @@ def apply_discover_preset(
         section_ids = [section_id]
         prepared = prepare_import_recipe(patched_raw, section_ids=section_ids, section_type=section_type)
         definition = apply_auto_add_overlay(prepared["definition"], auto_add, section_type=section_type)
+        definition = apply_contents_overlay(definition, contents, section_type=section_type)
         layout_entry = (shelf_layout or {}).get(sid) if shelf_layout else None
         layout_sort: str | None = None
         layout_limit: int | None = None
@@ -272,6 +332,7 @@ def apply_discover_preset(
             limit=layout_limit,
             release_basis=layout_release_basis if sid in RELEASE_BASIS_SHELF_IDS else None,
         )
+        definition = apply_visible_on_overlay(definition, visible_on)
         with session_scope() as session:
             row = CollectionRecipe(
                 name=prepared["name"],
@@ -434,6 +495,7 @@ def prepare_discover_shelf_definition(
     set_values: dict[str, list[str]] | None = None,
     shelf_layout: dict[str, Any] | None = None,
     auto_add: dict[str, Any] | None = None,
+    contents: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Build the same validated definition apply would persist for one shelf (no DB write)."""
     raw = _find_preset_recipe(shelf_id)
@@ -444,6 +506,7 @@ def prepare_discover_shelf_definition(
     section_ids = [int(section_id)]
     prepared = prepare_import_recipe(patched_raw, section_ids=section_ids, section_type=section_type)
     definition = apply_auto_add_overlay(prepared["definition"], auto_add, section_type=section_type)
+    definition = apply_contents_overlay(definition, contents, section_type=section_type)
     layout_entry = shelf_layout if isinstance(shelf_layout, dict) else None
     layout_sort: str | None = None
     layout_limit: int | None = None
@@ -479,6 +542,7 @@ def shelf_preview(
     set_values: dict[str, list[str]] | None = None,
     shelf_layout: dict[str, Any] | None = None,
     auto_add: dict[str, Any] | None = None,
+    contents: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from services.collections.engine import preview_definition
 
@@ -488,6 +552,7 @@ def shelf_preview(
         set_values=set_values,
         shelf_layout=shelf_layout,
         auto_add=auto_add,
+        contents=contents,
     )
     return preview_definition(
         definition,
