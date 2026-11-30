@@ -97,8 +97,13 @@ export function useDiscoverShelfPreview(args: {
   autoAdd: CollectionAutoAddConfig | null;
   autoAddReady: boolean;
   contents?: Record<string, { include_library: boolean; library_limit: number | null }> | null;
+  /** Bust preview cache when global Discover TMDB locale changes. */
+  discoverLocaleKey?: string;
 }): PreviewState {
-  const autoAdd = args.autoAddReady && args.autoAdd ? { [args.sectionType]: args.autoAdd } : undefined;
+  const autoAdd =
+    args.autoAdd?.enabled && args.autoAdd
+      ? { [args.sectionType]: args.autoAdd }
+      : undefined;
   const setValues = args.isSet && args.shelfId && args.setValues?.length ? { [args.shelfId]: args.setValues } : undefined;
   const key = JSON.stringify({
     shelfId: args.shelfId,
@@ -107,6 +112,7 @@ export function useDiscoverShelfPreview(args: {
     setValues: setValues ?? null,
     autoAdd: autoAdd ?? null,
     contents: args.contents ?? null,
+    discoverLocaleKey: args.discoverLocaleKey ?? "",
   });
   return useDebouncedPreview(key, Boolean(args.shelfId) && args.sectionId !== "", () =>
     previewDiscoverShelf({

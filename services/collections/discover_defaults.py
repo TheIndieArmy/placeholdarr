@@ -52,6 +52,13 @@ DISCOVER_GENRE_PRESETS_SHOW: dict[str, tuple[str, ...]] = {
     "all_time_greats": ("Drama", "Crime", "Mystery", "War & Politics", "Western"),
 }
 
+DISCOVER_NETWORK_PRESETS_SHOW: dict[str, tuple[str, ...]] = {
+    "popular": MAJOR_TV_NETWORKS[:5],
+    "latest": ("Apple TV+", "Max", "Peacock", "Paramount+", "FX"),
+    "upcoming": ("Netflix", "HBO", "Disney+", "Amazon", "Hulu"),
+    "all_time_greats": ("HBO", "BBC One", "AMC", "FX", "Showtime"),
+}
+
 DISCOVER_STUDIO_PRESETS_MOVIE: dict[str, tuple[str, ...]] = {
     "popular": MAJOR_MOVIE_STUDIOS[:3],
     "latest": ("A24", "Neon", "Annapurna Pictures", "Legendary Pictures", "Blumhouse Productions"),
@@ -228,3 +235,7 @@ def discover_genre_presets(section_type: str) -> dict[str, list[str]]:
 
 def discover_studio_presets() -> dict[str, list[str]]:
     return {key: list(names) for key, names in DISCOVER_STUDIO_PRESETS_MOVIE.items()}
+
+
+def discover_network_presets() -> dict[str, list[str]]:
+    return {key: list(names) for key, names in DISCOVER_NETWORK_PRESETS_SHOW.items()}

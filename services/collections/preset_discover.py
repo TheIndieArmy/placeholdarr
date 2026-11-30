@@ -19,6 +19,7 @@ from services.collections.discover_defaults import (
     discover_genre_presets,
     discover_picker_networks,
     discover_picker_studios,
+    discover_network_presets,
     discover_studio_presets,
 )
 from services.collections.engine import SORT_OPTIONS, RecipeValidationError, run_recipe, validate_definition
@@ -34,14 +35,7 @@ VISIBLE_RECOMMENDED = {"library": True, "home": False, "shared": False}
 
 _SHELF_ID_RE = re.compile(r"[^a-z0-9]+")
 
-RELEASE_BASIS_SHELF_IDS = frozenset(
-    {
-        "movie:recently-released",
-        "movie:upcoming-movies",
-        "show:recently-aired",
-        "show:upcoming-series",
-    }
-)
+RELEASE_BASIS_SHELF_IDS: frozenset[str] = frozenset()
 
 
 def preferred_movie_release_basis() -> str:
@@ -59,8 +53,6 @@ def default_release_basis_for_shelf(sid: str) -> str | None:
         return None
     if sid.startswith("movie:"):
         return preferred_movie_release_basis()
-    if sid == "show:recently-aired":
-        return "latest_episode"
     if sid == "show:upcoming-series":
         return "premiered"
     return sets_mod.default_release_basis("show")
@@ -156,6 +148,53 @@ def _validate_apply_request(
     return selected
 
 
+def _patch_release_window_filter_bases(definition: dict[str, Any], basis: str) -> None:
+    """Keep release_window filter rules in sync with the shelf release_basis control."""
+    filters = definition.get("filters")
+    if not isinstance(filters, list):
+        return
+    text = str(basis).strip().lower()
+    if not text:
+        return
+    for rule in filters:
+        if not isinstance(rule, dict):
+            continue
+        if rule.get("field") != "release_window":
+            continue
+        if rule.get("basis") is None:
+            continue
+        rule["basis"] = text
+
+
+def _inject_discover_locale_sources(definition: dict[str, Any], shelf_id: str) -> None:
+    """Apply TMDB discover params (region, language, release date floors)."""
+    from datetime import date
+
+    region = tmdb_client.discover_default_region()
+    original_language = tmdb_client.discover_default_original_language()
+    sources = definition.get("sources")
+    if not isinstance(sources, list):
+        return
+    today = date.today().isoformat()
+    for index, raw in enumerate(sources):
+        if not isinstance(raw, dict):
+            continue
+        patched = dict(raw)
+        source_type = str(patched.get("type") or "")
+        if source_type != "tmdb_discover":
+            sources[index] = patched
+            continue
+        if not str(patched.get("region") or "").strip() and region:
+            patched["region"] = region
+        if patched.get("original_language") is None and original_language:
+            patched["original_language"] = original_language
+        if shelf_id == "movie:upcoming-movies" and not str(patched.get("primary_release_date_gte") or "").strip():
+            patched["primary_release_date_gte"] = today
+        if shelf_id == "show:upcoming-series" and not str(patched.get("first_air_date_gte") or "").strip():
+            patched["first_air_date_gte"] = today
+        sources[index] = patched
+
+
 def apply_collection_layout_overlay(
     definition: dict[str, Any],
     *,
@@ -169,6 +208,7 @@ def apply_collection_layout_overlay(
     out = copy.deepcopy(definition)
     if release_basis:
         out["release_basis"] = str(release_basis).strip().lower()
+        _patch_release_window_filter_bases(out, out["release_basis"])
     if sort:
         out["sort"] = sort
         set_block = out.get("collection_set")
@@ -259,6 +299,11 @@ def apply_contents_overlay(
     out = copy.deepcopy(definition)
     if include_library is not None:
         out["include_library"] = include_library
+        set_block = out.get("collection_set")
+        if isinstance(set_block, dict):
+            patched_set = dict(set_block)
+            patched_set["include_library"] = include_library
+            out["collection_set"] = patched_set
     if library_limit is not None:
         out["limit"] = library_limit
     elif include_library is False:
@@ -332,6 +377,7 @@ def apply_discover_preset(
             limit=layout_limit,
             release_basis=layout_release_basis if sid in RELEASE_BASIS_SHELF_IDS else None,
         )
+        _inject_discover_locale_sources(definition, sid)
         definition = apply_visible_on_overlay(definition, visible_on)
         with session_scope() as session:
             row = CollectionRecipe(
@@ -455,6 +501,7 @@ def preset_preview() -> dict[str, Any]:
             "show": discover_genre_presets("show"),
         },
         "studio_presets": discover_studio_presets(),
+        "network_presets": discover_network_presets(),
         "default_genre_preset": "popular",
         "picker_options": {
             "studios": discover_picker_studios(),
@@ -463,7 +510,49 @@ def preset_preview() -> dict[str, Any]:
         "default_studio_values": list(MAJOR_MOVIE_STUDIOS),
         "default_network_values": list(MAJOR_TV_NETWORKS),
         "default_movie_release_basis": preferred_movie_release_basis(),
+        "discover_region": tmdb_client.discover_default_region() or "ALL",
+        "discover_original_language": tmdb_client.discover_default_original_language() or "",
+        "discover_region_options": _DISCOVER_REGION_OPTIONS_FOR_PREVIEW(),
+        "discover_language_options": _DISCOVER_LANGUAGE_OPTIONS_FOR_PREVIEW(),
     }
+
+
+def _DISCOVER_REGION_OPTIONS_FOR_PREVIEW() -> list[dict[str, str]]:
+    options = [{"value": "ALL", "label": "All regions"}]
+    if tmdb_client.tmdb_configured():
+        try:
+            for row in tmdb_client.fetch_regions():
+                code = str(row.get("code") or "").strip().upper()
+                name = str(row.get("name") or code).strip()
+                if not code:
+                    continue
+                options.append({"value": code, "label": f"{name} ({code})"})
+        except tmdb_client.TmdbError:
+            pass
+    seen = {o["value"] for o in options}
+    for row in (
+        {"value": "US", "label": "United States (US)"},
+        {"value": "CA", "label": "Canada (CA)"},
+        {"value": "GB", "label": "United Kingdom (GB)"},
+    ):
+        if row["value"] not in seen:
+            options.append(row)
+    return options
+
+
+def _DISCOVER_LANGUAGE_OPTIONS_FOR_PREVIEW() -> list[dict[str, str]]:
+    return [
+        {"value": "", "label": "All languages"},
+        {"value": "en", "label": "English (en)"},
+        {"value": "de", "label": "German (de)"},
+        {"value": "fr", "label": "French (fr)"},
+        {"value": "es", "label": "Spanish (es)"},
+        {"value": "it", "label": "Italian (it)"},
+        {"value": "pt", "label": "Portuguese (pt)"},
+        {"value": "ja", "label": "Japanese (ja)"},
+        {"value": "ko", "label": "Korean (ko)"},
+        {"value": "zh", "label": "Chinese (zh)"},
+    ]
 
 
 def seed_studio_network_defaults(category: str) -> list[str]:
@@ -532,6 +621,7 @@ def prepare_discover_shelf_definition(
         limit=layout_limit,
         release_basis=layout_release_basis if shelf_id in RELEASE_BASIS_SHELF_IDS else None,
     )
+    _inject_discover_locale_sources(definition, shelf_id)
     return section_type, definition
 
 

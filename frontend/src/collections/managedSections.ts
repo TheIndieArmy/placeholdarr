@@ -32,3 +32,18 @@ export function managedRoleLabel(role: PlexSectionOption["managed_role"]): strin
   if (role === "both") return "Placeholders + real files";
   return null;
 }
+
+/** Plex libraries suited for Discover (placeholder destinations only; not Arr real-file roots). */
+export function discoverDestinationSections(
+  sections: PlexSectionOption[],
+  type: "movie" | "show",
+  selectedIds: number[] = [],
+): PlexSectionOption[] {
+  const managed = selectablePlexSections(sections, type, selectedIds);
+  const placeholders = managed.filter((s) => s.managed_role === "placeholder" || s.managed_role === "both");
+  if (placeholders.length) return placeholders;
+  // API may omit managed_role on older payloads: prefer names that look like placeholders.
+  const byName = managed.filter((s) => /placeholder/i.test(s.title));
+  if (byName.length) return byName;
+  return managed.filter((s) => selectedIds.includes(s.id));
+}

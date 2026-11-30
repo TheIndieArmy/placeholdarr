@@ -1192,6 +1192,19 @@ export interface CollectionMissingFromArrItem {
   landing_index?: number | null;
 }
 
+/** One slot on a Discover TMDB list in fetch order (in library or not yet). */
+export interface CollectionSourceLineupItem {
+  title: string;
+  year: number | null;
+  tmdb_id?: number | null;
+  tvdb_id?: number | null;
+  imdb_id?: string | null;
+  poster: string | null;
+  file_state?: CollectionPreviewSampleItem["file_state"];
+  lineup_kind?: "library" | "discover";
+  would_auto_add?: boolean;
+}
+
 export interface CollectionPreviewResponse {
   mode?: "collection_set" | string;
   set_category?: string;
@@ -1236,6 +1249,8 @@ export interface CollectionPreviewResponse {
   missing_from_arr_filter_gaps?: string[];
   missing_from_arr_preview?: CollectionMissingFromArrItem[];
   missing_from_arr_preview_count?: number;
+  source_lineup?: CollectionSourceLineupItem[];
+  source_lineup_count?: number;
   owned_selected?: number | null;
   held_count?: number;
   to_add_count?: number;

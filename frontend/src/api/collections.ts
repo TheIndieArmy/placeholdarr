@@ -180,15 +180,27 @@ export type DiscoverPresetPreview = {
   tmdb_configured?: boolean;
   genre_presets?: Record<"movie" | "show", Record<DiscoverGenrePresetKey, string[]>>;
   studio_presets?: Record<DiscoverGenrePresetKey, string[]>;
+  network_presets?: Record<DiscoverGenrePresetKey, string[]>;
   default_genre_preset?: DiscoverGenrePresetKey;
   picker_options?: { studios?: string[]; networks?: string[] };
   default_studio_values?: string[];
   default_network_values?: string[];
   default_movie_release_basis?: string;
+  discover_region?: string;
+  discover_original_language?: string;
+  discover_region_options?: { value: string; label: string }[];
+  discover_language_options?: { value: string; label: string }[];
 };
 
 export function getDiscoverPresetPreview(): Promise<DiscoverPresetPreview> {
   return fetchJson("/api/collections/presets/discover");
+}
+
+export function saveDiscoverLocale(body: {
+  region: string;
+  original_language: string;
+}): Promise<{ ok: boolean; discover_region?: string; discover_original_language?: string }> {
+  return postJson("/api/collections/presets/discover/locale", body);
 }
 
 export function previewDiscoverShelf(payload: {

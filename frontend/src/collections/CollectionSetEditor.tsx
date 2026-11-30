@@ -6,7 +6,6 @@ import { BrandSelect } from "../BrandSelect";
 import {
   checkCollectionTitleConflicts,
   getCollectionBuilderMeta,
-  postGenreTmdbDiscover,
   previewCollectionDefinition,
   type CollectionTitleConflict,
   type RecipeWritePayload,
@@ -17,7 +16,6 @@ import type {
   CollectionDefinition,
   CollectionPreviewResponse,
   CollectionRecipe,
-  CollectionAutoAddConfig,
   CollectionSetConfig,
   CollectionSortOption,
   CollectionVisibleOn,
@@ -31,8 +29,6 @@ import {
 } from "../settings/TaskScheduleEditor";
 import { ToggleSwitch } from "../ToggleSwitch";
 import { getCollectionTheme } from "./collectionTheme";
-import { CollectionShelfContentsSection } from "./CollectionShelfContentsSection";
-import { buildAutoAddPayload, isCollectionAutoAddReady } from "./collectionAutoAddUtils";
 import { pickerOptionsForCategory, starterValuesForCategory } from "./collectionSetStarterValues";
 import { CollectionValueMultiSelect, mergeUniqueSorted } from "./CollectionValueMultiSelect";
 import { mergeUniqueDecades } from "./decadeLabels";
@@ -68,8 +64,7 @@ const CATEGORY_OPTIONS: {
   {
     value: "genre",
     label: "Genre",
-    description:
-      "One collection per genre. After you pick a library, the list includes Sonarr/Radarr catalog genres plus TMDB genre names for Discover.",
+    description: "One collection per genre from titles already in your library.",
     defaultPattern: "Genre · {value}",
   },
   {
@@ -157,15 +152,15 @@ function setDefinition(
   config: CollectionSetConfig,
   adoptExisting = false,
   persistedVisibleOn: CollectionVisibleOn | null | undefined = null,
-  autoAdd?: CollectionAutoAddConfig | null,
 ): CollectionDefinition {
   return {
     mode: "collection_set",
-    collection_set: config,
+    collection_set: { ...config, include_library: true },
     sources: [{ type: "catalog" }],
     filters: [],
     limit: config.limit ?? null,
     sort: config.sort ?? "title",
+    include_library: true,
     pins: { include: [], exclude: [] },
     ...(adoptExisting ? { adopt_existing: true } : {}),
     visible_on: {
@@ -173,7 +168,6 @@ function setDefinition(
       home: Boolean(persistedVisibleOn?.home),
       shared: Boolean(persistedVisibleOn?.shared),
     },
-    ...(buildAutoAddPayload(autoAdd) ? { auto_add: buildAutoAddPayload(autoAdd) } : {}),
   };
 }
 
@@ -188,23 +182,6 @@ const SOURCE_LABELS: Record<"tmdb" | "library" | "library_fallback" | "arr_tag",
   library_fallback: "Library only (not on TMDB)",
   arr_tag: "Arr tag",
 };
-
-function formatGenreNoticeList(names: string[], maxVisible = 10): string {
-  if (names.length <= maxVisible) {
-    return names.join(", ");
-  }
-  return `${names.slice(0, maxVisible).join(", ")}, +${names.length - maxVisible} more`;
-}
-
-function autoAddScopeHint(category: SetCategory): string {
-  if (category === "tag") {
-    return "Tag children always use your Arr tag list. Auto-add sends missing titles matched from that source only.";
-  }
-  if (category === "genre") {
-    return "Titles in your library uses your catalog genre tags. Titles you don't have uses TMDB only for genres that map to TMDB Discover; anything else is library-only for that shelf.";
-  }
-  return "Titles in your library adds a catalog source with this category's filter. Titles you don't have adds TMDB (when configured) for auto-add. With both on, each child uses catalog and TMDB together like a hand-built recipe.";
-}
 
 function SetNumberInput(props: {
   value: number | null | undefined;
@@ -292,9 +269,6 @@ export function CollectionSetEditor(props: {
     () => props.recipe?.definition?.visible_on ?? DEFAULT_VISIBLE_ON,
     [props.recipe?.definition?.visible_on],
   );
-  const [autoAdd, setAutoAdd] = useState<CollectionAutoAddConfig | null | undefined>(
-    () => props.recipe?.definition?.auto_add ?? null,
-  );
   const [nameCheck, setNameCheck] = useState<
     | { status: "idle" }
     | { status: "loading" }
@@ -328,7 +302,6 @@ export function CollectionSetEditor(props: {
         activeWindow,
         adoptExisting,
         persistedVisibleOn,
-        autoAdd,
         setConfig: {
           category: setConfig.category,
           selection_mode: setConfig.selection_mode,
@@ -350,7 +323,6 @@ export function CollectionSetEditor(props: {
       activeWindow,
       adoptExisting,
       persistedVisibleOn,
-      autoAdd,
       setConfig,
     ],
   );
@@ -385,12 +357,12 @@ export function CollectionSetEditor(props: {
     }
     return minItemsVersusCapsConflict({
       minItems: setConfig.min_items,
-      includeLibrary: setConfig.include_library !== false,
+      includeLibrary: true,
       libraryLimit: setConfig.limit ?? null,
-      autoAddEnabled: Boolean(autoAdd?.enabled),
-      missingLimit: autoAdd?.missing_limit ?? autoAdd?.max_per_run,
+      autoAddEnabled: false,
+      missingLimit: undefined,
     });
-  }, [autoAdd, setConfig.category, setConfig.include_library, setConfig.limit, setConfig.min_items]);
+  }, [setConfig.category, setConfig.limit, setConfig.min_items]);
 
   const runCheckNames = async () => {
     if (!sectionId || sectionIds.length === 0 || !sectionType) return;
@@ -412,7 +384,7 @@ export function CollectionSetEditor(props: {
         plex_section_ids: sectionIds,
         plex_section_type: sectionType,
         collection_title: pattern,
-        definition: setDefinition(config, adoptExisting, persistedVisibleOn, autoAdd),
+        definition: setDefinition(config, adoptExisting, persistedVisibleOn),
         recipe_id: props.recipe?.id ?? null,
       });
       const blocking = (result.conflicts || []).filter((c) => c.reason !== "ours");
@@ -574,7 +546,7 @@ export function CollectionSetEditor(props: {
         plex_section_id: sectionId,
         plex_section_ids: sectionIds,
         plex_section_type: sectionType,
-        definition: setDefinition(setConfig, adoptExisting, persistedVisibleOn, autoAdd),
+        definition: setDefinition(setConfig, adoptExisting, persistedVisibleOn),
       });
       setPreview(result);
     } catch (err) {
@@ -583,7 +555,7 @@ export function CollectionSetEditor(props: {
     } finally {
       setPreviewLoading(false);
     }
-  }, [sectionId, sectionIds, sectionType, setConfig, adoptExisting, persistedVisibleOn, autoAdd]);
+  }, [sectionId, sectionIds, sectionType, setConfig, adoptExisting, persistedVisibleOn]);
 
   const setPreviewRequestKey = useMemo(
     () =>
@@ -593,7 +565,6 @@ export function CollectionSetEditor(props: {
         sectionType,
         adoptExisting,
         visibleOn: persistedVisibleOn,
-        autoAdd: buildAutoAddPayload(autoAdd),
         setConfig: {
           category: setConfig.category,
           selection_mode: setConfig.selection_mode,
@@ -613,7 +584,6 @@ export function CollectionSetEditor(props: {
       sectionType,
       adoptExisting,
       persistedVisibleOn,
-      autoAdd,
       setConfig.category,
       setConfig.selection_mode,
       setConfig.values,
@@ -665,8 +635,7 @@ export function CollectionSetEditor(props: {
     sectionIds.length > 0 &&
     setConfig.title_pattern.includes("{value}") &&
     setConfig.values.length > 0 &&
-    (setConfig.category !== "tag" || Boolean(setConfig.instance_key)) &&
-    isCollectionAutoAddReady(autoAdd);
+    (setConfig.category !== "tag" || Boolean(setConfig.instance_key));
 
   const catalogValueStrings = useMemo(
     () => catalogOptions.map((o) => o.id),
@@ -693,7 +662,7 @@ export function CollectionSetEditor(props: {
       plex_section_ids: sectionIds,
       plex_section_type: sectionType,
       collection_title: pattern,
-      definition: setDefinition(config, adoptExisting, persistedVisibleOn, autoAdd),
+      definition: setDefinition(config, adoptExisting, persistedVisibleOn),
       run_interval_hours: followGlobalSchedule
         ? null
         : runSchedule.mode === "interval"
@@ -706,28 +675,6 @@ export function CollectionSetEditor(props: {
 
   const categoryMeta = CATEGORY_OPTIONS.find((d) => d.value === setConfig.category) ?? CATEGORY_OPTIONS[0];
 
-  const childAutoAddActive = Boolean(autoAdd?.enabled) && isCollectionAutoAddReady(autoAdd);
-
-  const [genreTmdbConfigured, setGenreTmdbConfigured] = useState(false);
-  const [genreBadges, setGenreBadges] = useState<Record<string, string> | null>(null);
-
-  const genreBadgeLabel = (kind: string): string => {
-    if (kind === "both") return "Both";
-    if (kind === "auto_add") return "Auto-add";
-    return "Library";
-  };
-
-  const lookupGenreBadge = useCallback(
-    (value: string): string => {
-      if (!genreBadges) return "Library";
-      const direct = genreBadges[value];
-      if (direct) return genreBadgeLabel(direct);
-      const key = Object.keys(genreBadges).find((k) => k.toLowerCase() === value.toLowerCase());
-      return key ? genreBadgeLabel(genreBadges[key]) : "Library";
-    },
-    [genreBadges],
-  );
-
   useEffect(() => {
     if (!sectionType) {
       sectionTypeRef.current = null;
@@ -736,7 +683,6 @@ export function CollectionSetEditor(props: {
     const prev = sectionTypeRef.current;
     if (prev !== null && prev !== sectionType) {
       setSetConfig((s) => ({ ...s, values: [], instance_key: null }));
-      setGenreBadges(null);
     } else if (!props.recipe && prev === null) {
       setSetConfig((s) => ({
         ...s,
@@ -746,60 +692,11 @@ export function CollectionSetEditor(props: {
     sectionTypeRef.current = sectionType;
   }, [props.recipe, sectionType]);
 
-  useEffect(() => {
-    if (setConfig.category !== "genre" || !sectionType || !hasLibrary || !catalogValueStrings.length) {
-      setGenreBadges(null);
-      return;
-    }
-    let cancelled = false;
-    void postGenreTmdbDiscover({ media_type: sectionType, labels: catalogValueStrings })
-      .then((data) => {
-        if (cancelled) return;
-        setGenreTmdbConfigured(data.configured);
-        setGenreBadges(data.badges ?? {});
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setGenreBadges(null);
-          setGenreTmdbConfigured(Boolean(builderMeta?.tmdb_configured));
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    builderMeta?.tmdb_configured,
-    catalogValueStrings,
-    hasLibrary,
-    sectionType,
-    setConfig.category,
-  ]);
-
-  const genreBadgeForValue = useCallback((value: string) => lookupGenreBadge(value), [lookupGenreBadge]);
-
-  const genreDiscoverNotice = useMemo(() => {
-    if (setConfig.category !== "genre" || !autoAdd?.enabled) {
-      return null;
-    }
-    if (!genreTmdbConfigured) {
-      return "Connect TMDB in settings to use titles you don't have for genre sets.";
-    }
-    if (!genreBadges) {
-      return null;
-    }
-    const without = setConfig.values.filter((v) => lookupGenreBadge(v) === "Library");
-    if (!without.length) {
-      return null;
-    }
-    const list = formatGenreNoticeList(without);
-    return `No TMDB auto-add for: ${list}. TMDB does not align with these genres.`;
-  }, [autoAdd?.enabled, genreBadges, genreTmdbConfigured, lookupGenreBadge, setConfig.category, setConfig.values]);
-
   const childPreview = useRecipePreview(
     selectedChild?.definition ?? null,
     sectionIds,
     sectionType ?? "movie",
-    autoAdd,
+    null,
   );
 
   const setSheetBody = (
@@ -839,7 +736,7 @@ export function CollectionSetEditor(props: {
               collectionTitle={selectedChild.title}
               recipeId={props.recipe?.id ?? null}
               items={filmstripForLibrary(
-                buildFilmstrip(childPreview.preview, dockPrefs.ghosts && childAutoAddActive),
+                buildFilmstrip(childPreview.preview, false),
                 focusLibraryId || sectionId || null,
               )}
               promotedOnCreate={Boolean(persistedVisibleOn?.library)}
@@ -857,8 +754,8 @@ export function CollectionSetEditor(props: {
               loading={childPreview.loading}
               error={childPreview.error}
               title={selectedChild.title}
-              autoAddConfigured={Boolean(autoAdd?.enabled)}
-              autoAddActive={childAutoAddActive}
+              autoAddConfigured={false}
+              autoAddActive={false}
               layout={dockPrefs.plexMock ? "default" : "sheet"}
               libraryFilter={catalogLibraryFilter}
               onLibraryFilterChange={setCatalogLibraryFilter}
@@ -1211,52 +1108,17 @@ export function CollectionSetEditor(props: {
           ) : !hasLibrary ? (
             <p className={`text-[13px] ${theme.muted}`}>{libraryTypeLockedHint}</p>
           ) : (
-            <div className="flex flex-col gap-1.5">
-              {setConfig.category === "genre" ? (
-                <p className={`text-[12px] ${theme.muted}`}>
-                  Badges follow the Sonarr and TMDB genre table:{" "}
-                  <span className="font-headline uppercase tracking-wide text-[10px]">Both</span> (aligned row),{" "}
-                  <span className="font-headline uppercase tracking-wide text-[10px]">Library</span> (Sonarr only),{" "}
-                  <span className="font-headline uppercase tracking-wide text-[10px]">Auto-add</span> (TMDB only).
-                </p>
-              ) : null}
-              <CollectionValueMultiSelect
-                themeMode={props.themeMode}
-                accentHex={accentHex}
-                options={catalogValueStrings}
-                selected={setConfig.values}
-                onChange={(next) => setSetConfig((prev) => ({ ...prev, values: next }))}
-                searchPlaceholder={`Search ${categoryMeta.label.toLowerCase()}s…`}
-                addLabel={`Add ${categoryMeta.label.toLowerCase()}`}
-                emptyOptionsMessage="No matches. Type a name and add it if it is not in the list yet."
-                valueBadge={
-                  setConfig.category === "genre" && genreBadges ? genreBadgeForValue : undefined
-                }
-              />
-            </div>
+            <CollectionValueMultiSelect
+              themeMode={props.themeMode}
+              accentHex={accentHex}
+              options={catalogValueStrings}
+              selected={setConfig.values}
+              onChange={(next) => setSetConfig((prev) => ({ ...prev, values: next }))}
+              searchPlaceholder={`Search ${categoryMeta.label.toLowerCase()}s…`}
+              addLabel={`Add ${categoryMeta.label.toLowerCase()}`}
+              emptyOptionsMessage="No matches. Type a name and add it if it is not in the list yet."
+            />
           )
-  );
-  const contentsBlock = (
-        <CollectionShelfContentsSection
-          layout="panel"
-          themeMode={props.themeMode}
-          accentHex={accentHex}
-          mediaType={sectionType ?? "movie"}
-          arrTargetsReady={hasLibrary}
-          includeLibrary={setConfig.include_library !== false}
-          libraryLimit={setConfig.limit ?? null}
-          onIncludeLibraryChange={(next) => setSetConfig((prev) => ({ ...prev, include_library: next }))}
-          onLibraryLimitChange={(next) => setSetConfig((prev) => ({ ...prev, limit: next }))}
-          autoAdd={autoAdd}
-          onAutoAddChange={setAutoAdd}
-          scopeHint={autoAddScopeHint(setConfig.category)}
-          genreDiscoverNotice={genreDiscoverNotice}
-          disabledReason={
-            setConfig.category === "tag"
-              ? "Tag sets use Arr tags only. This option does not apply."
-              : undefined
-          }
-        />
   );
   const arrangeBlock = (
         <div className="flex flex-col gap-5">
@@ -1272,6 +1134,17 @@ export function CollectionSetEditor(props: {
                     setSetConfig((prev) => ({ ...prev, sort: value as CollectionSortOption }))
                   }
                   ariaLabel="Sort by"
+                />
+              </label>
+              <label className={`flex flex-wrap items-center gap-2 ${theme.label}`}>
+                Max per collection
+                <SetNumberInput
+                  fieldClassName={theme.field}
+                  value={setConfig.limit ?? null}
+                  min={1}
+                  max={500}
+                  placeholder="No limit"
+                  onChange={(v) => setSetConfig((prev) => ({ ...prev, limit: v }))}
                 />
               </label>
               <label className={`flex flex-wrap items-center gap-2 ${theme.label}`}>
@@ -1375,24 +1248,13 @@ export function CollectionSetEditor(props: {
       <div className={`${theme.blockCard} space-y-3 overflow-visible p-4`}>
         <div className={theme.blockHeader}>
           <span className="material-symbols-outlined mt-0.5 shrink-0" style={{ fontSize: 16, color: accentHex }} aria-hidden>
-            view_agenda
-          </span>
-          <div className="min-w-0 flex-1 space-y-1">
-            <div className={theme.blockTitle}>What&apos;s in each collection</div>
-            <div className={theme.blockSubtitle}>Library titles and titles added from TMDB</div>
-          </div>
-        </div>
-        {contentsBlock}
-      </div>
-
-      <div className={`${theme.blockCard} space-y-3 overflow-visible p-4`}>
-        <div className={theme.blockHeader}>
-          <span className="material-symbols-outlined mt-0.5 shrink-0" style={{ fontSize: 16, color: accentHex }} aria-hidden>
             display_settings
           </span>
           <div className="min-w-0 flex-1 space-y-1">
             <div className={theme.blockTitle}>Arrange</div>
-            <div className={theme.blockSubtitle}>Sort and minimum size for each child collection</div>
+            <div className={theme.blockSubtitle}>
+              Titles already in your library. Use Discover setup for titles you do not have yet.
+            </div>
           </div>
         </div>
         {arrangeBlock}
@@ -1453,7 +1315,7 @@ export function CollectionSetEditor(props: {
                         }`}
                         title={
                           row.source === "library_fallback"
-                            ? "Not found on TMDB, so this collection only uses titles in your library."
+                            ? "No matching titles in your library yet for this value."
                             : undefined
                         }
                       >
@@ -1511,11 +1373,9 @@ export function CollectionSetEditor(props: {
     !setConfig.title_pattern.includes("{value}") ? "Title pattern needs {value}" : null,
     !setConfig.values.length ? `Pick at least one ${categoryMeta.label.toLowerCase()}` : null,
     setConfig.category === "tag" && !setConfig.instance_key ? "Pick a Radarr/Sonarr instance" : null,
-    !isCollectionAutoAddReady(autoAdd) ? "Finish Radarr/Sonarr targets" : null,
   ].filter((v): v is string => Boolean(v));
   const builtCount = preview?.set_collection_count;
   const totalCount = preview?.set_collection_count_total ?? builtCount;
-  const missingCap = autoAdd?.missing_limit ?? autoAdd?.max_per_run;
 
   const nextConfig = (
     <>
@@ -1568,28 +1428,6 @@ export function CollectionSetEditor(props: {
       </BuilderSection>
       <BuilderSection
         number={4}
-        title="Contents"
-        themeMode={props.themeMode}
-        locked={!hasLibrary}
-        lockedHint={libraryTypeLockedHint}
-        metric={
-          preview && sectionIds.length
-            ? `${preview.selected ?? 0} titles${
-                childAutoAddActive && preview.would_add_total ? ` + ${preview.would_add_total} to add` : ""
-              }`
-            : null
-        }
-        summary={[
-          setConfig.include_library !== false
-            ? `Library titles${setConfig.limit ? ` (max ${setConfig.limit})` : ""}`
-            : "No library titles",
-          autoAdd?.enabled ? `Titles you don't have${missingCap ? ` (max ${missingCap})` : ""}` : "Library only",
-        ].join(" · ")}
-      >
-        {contentsBlock}
-      </BuilderSection>
-      <BuilderSection
-        number={5}
         title="Arrange"
         themeMode={props.themeMode}
         locked={!hasLibrary}
@@ -1602,17 +1440,18 @@ export function CollectionSetEditor(props: {
         summary={`${
           collectionArrangeSortOptions(sectionType ?? "movie")
             .find((o) => o.value === (setConfig.sort ?? "title"))?.label ?? ""
-        } · min ${setConfig.min_items ?? 1} per collection`}
+        } · min ${setConfig.min_items ?? 1}${
+          setConfig.limit ? ` · max ${setConfig.limit}` : ""
+        } per collection`}
       >
         {arrangeBlock}
       </BuilderSection>
       <BuilderSection
-        number={6}
+        number={5}
         title="When"
         themeMode={props.themeMode}
         locked={!hasLibrary}
         lockedHint={libraryTypeLockedHint}
-        defaultOpen={false}
         summary={[
           followGlobalSchedule ? "Collections sync schedule" : "Custom schedule",
           activeWindow ? `Seasonal ${activeWindow.start} to ${activeWindow.end}` : null,
@@ -1664,7 +1503,7 @@ export function CollectionSetEditor(props: {
                 ? "No collections match yet. Pick some values."
                 : null
           }
-          autoAddActive={childAutoAddActive}
+          autoAddActive={false}
           switcher={
             <ChildSwitcher
               themeMode={props.themeMode}

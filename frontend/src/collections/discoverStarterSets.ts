@@ -12,15 +12,17 @@ export const STARTER_PRESET_CHOICES: { key: DiscoverStarterPresetKey; label: str
 export const MOVIE_SHELF_ORDER = [
   "movie:trending",
   "movie:popular-movies",
-  "movie:recently-released",
   "movie:upcoming-movies",
+  "movie:genres",
+  "movie:studios",
 ] as const;
 
 export const SHOW_SHELF_ORDER = [
   "show:trending",
   "show:popular-series",
-  "show:recently-aired",
   "show:upcoming-series",
+  "show:genres",
+  "show:networks",
 ] as const;
 
 export function resolvePresetNames(preset: string[], options: string[]): string[] {

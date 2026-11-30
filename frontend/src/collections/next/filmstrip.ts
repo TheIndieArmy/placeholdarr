@@ -1,4 +1,4 @@
-import type { CollectionPreviewResponse, CollectionPreviewSampleItem } from "../../types/api";
+import type { CollectionPreviewResponse, CollectionPreviewSampleItem, CollectionSourceLineupItem } from "../../types/api";
 
 export type FilmstripItem = {
   key: string;
@@ -10,13 +10,36 @@ export type FilmstripItem = {
   inLibraries?: number[];
   /** Not in your library yet; auto-add sends it on the next sync. */
   ghost: boolean;
+  /** On the source list but outside the auto-add budget (Discover lineup only). */
+  pendingOnList?: boolean;
 };
+
+function lineupToFilmstrip(lineup: CollectionSourceLineupItem[]): FilmstripItem[] {
+  return lineup.map((item, order) => {
+    const inLibrary = item.lineup_kind !== "discover";
+    const wouldAdd = Boolean(item.would_auto_add);
+    const ghost = !inLibrary && wouldAdd;
+    return {
+      key: `lineup:${order}:${item.tmdb_id ?? ""}:${item.tvdb_id ?? ""}:${item.imdb_id ?? ""}:${item.title}`,
+      title: item.title,
+      year: item.year,
+      poster: item.poster ?? null,
+      fileState: inLibrary ? item.file_state : "missing",
+      ghost,
+      pendingOnList: !inLibrary && !wouldAdd,
+    };
+  });
+}
 
 /** Final row order: library sample, with would-add titles slotted where they land after the next sync. */
 export function buildFilmstrip(
   preview: CollectionPreviewResponse | null | undefined,
   includeGhosts: boolean,
 ): FilmstripItem[] {
+  const lineup = preview?.source_lineup;
+  if (lineup?.length) {
+    return lineupToFilmstrip(lineup);
+  }
   const sample = preview?.sample ?? [];
   const library: FilmstripItem[] = sample.map((item) => ({
     key: `lib:${item.id}`,

@@ -9,7 +9,12 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+- **Collection Sets**: Library-only shelves. Auto-add and Discover titles moved to Discover setup (#201).
+- **Discover setup**: Restored genre, studio, and network Discover sets with pickers; apply uses Discover titles only (#201).
+
 ### Added
+
+- **Discover locale API**: Discover setup saves region and original language via `POST /api/collections/presets/discover/locale` (#201).
 
 - **Discover preset**: One-click Seerr-style Plex Recommended collections for movies and TV, with preset apply and optional row order (#201).
 - **Collection Sets studio/network**: Movie studio and TV network categories with curated include lists and catalog discovery (#201).
@@ -41,6 +46,9 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ### Changed
 
+- **Discover TMDB filters**: Region and original language are edited in Discover setup and apply to TMDB discover and upcoming fetches (#201).
+- **Discover preset shelves**: Trending, popular, upcoming, genre, studio, and network rows; Recently Released Movies and Recently Aired are removed (#201).
+- **Discover lineup preview**: Rows without library titles can preview in TMDB fetch order when sort is Source order (#201).
 - **Genre set TMDB**: TV auto-add uses TMDB TV genre names only; movies keep 1:1 alias mapping (e.g. Sci-Fi to Science Fiction). The set builder lists genres with no Discover match (#201).
 - **Genre set badges**: One genre picker; each value shows Both, Library, or Auto-add from Contents and TMDB mapping (#201).
 - **Set builder library first**: What through When stay locked until a Plex library is picked; switching movie and TV clears picked values. Genre list includes catalog plus TMDB names after library load (#201).

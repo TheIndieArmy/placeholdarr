@@ -750,6 +750,9 @@ const SETTINGS_UI_HIDDEN_FIELD_KEYS = new Set<string>([
   "WATCHLIST_LAST_ERROR",
   // Retired: replaced by 10s RSS loop + reconcile hours.
   "WATCHLIST_SYNC_SCHEDULE",
+  // Edited in Discover setup only.
+  "DISCOVER_REGION",
+  "DISCOVER_ORIGINAL_LANGUAGE",
 ]);
 
 const POSTER_BADGE_POSITION_OPTIONS = [

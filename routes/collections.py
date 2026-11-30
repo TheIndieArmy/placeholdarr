@@ -937,6 +937,11 @@ class DiscoverShelfPreviewPayload(BaseModel):
     contents: dict[str, Any] | None = None
 
 
+class DiscoverLocalePayload(BaseModel):
+    region: str = Field(..., min_length=1, max_length=8)
+    original_language: str = Field(default="", max_length=8)
+
+
 class HubOrderPayload(BaseModel):
     plex_section_id: int = Field(..., ge=1)
     recipe_ids: list[int] | None = None
@@ -957,6 +962,20 @@ async def discover_preset_preview():
     from services.collections.preset_discover import preset_preview
 
     return await asyncio.to_thread(preset_preview)
+
+
+@router.post("/api/collections/presets/discover/locale")
+async def discover_locale_save(body: DiscoverLocalePayload):
+    from services.collections.discover_locale import save_discover_locale
+
+    try:
+        return await asyncio.to_thread(
+            save_discover_locale,
+            region=body.region,
+            original_language=body.original_language,
+        )
+    except RecipeValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/api/collections/presets/discover/apply")
@@ -982,6 +1001,7 @@ async def discover_preset_apply(body: DiscoverApplyPayload):
 
 @router.post("/api/collections/presets/discover/shelf-preview")
 async def discover_shelf_preview(body: DiscoverShelfPreviewPayload):
+    from services.collections.collection_sets import CollectionSetValidationError
     from services.collections.preset_discover import shelf_preview
 
     try:
@@ -994,7 +1014,7 @@ async def discover_shelf_preview(body: DiscoverShelfPreviewPayload):
             auto_add=body.auto_add,
             contents=body.contents,
         )
-    except RecipeValidationError as exc:
+    except (RecipeValidationError, CollectionSetValidationError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 

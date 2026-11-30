@@ -2,6 +2,22 @@ import type { CollectionAutoAddConfig } from "../types/api";
 
 export const DEFAULT_AUTO_ADD_MISSING_LIMIT = 20;
 
+export function defaultDiscoverAutoAddConfig(): CollectionAutoAddConfig {
+  return {
+    enabled: true,
+    instance_keys: [],
+    instance_options: {},
+    quality_profile_id: 0,
+    root_folder_path: "",
+    monitored: true,
+    search: false,
+    tags: ["placeholdarr-discover"],
+    missing_limit: DEFAULT_AUTO_ADD_MISSING_LIMIT,
+    max_per_run: DEFAULT_AUTO_ADD_MISSING_LIMIT,
+    prune: { enabled: false, grace_days: 14 },
+  };
+}
+
 export type AutoAddInstanceOption = {
   quality_profile_id: number;
   root_folder_path: string;

@@ -311,6 +311,11 @@ def validate_definition(definition: dict[str, Any]) -> dict[str, Any]:
             limit = min(int(limit), MAX_COLLECTION_ITEMS)
             set_cfg["limit"] = limit
         include_library = bool(set_cfg.get("include_library", True))
+        if include_library:
+            set_cfg["include_library"] = True
+            stored_auto_add = None
+        else:
+            stored_auto_add = _stored_auto_add(definition.get("auto_add"))
         sources = [{"type": "catalog"}]
         return {
             "mode": "collection_set",
@@ -324,7 +329,7 @@ def validate_definition(definition: dict[str, Any]) -> dict[str, Any]:
             "pins": {"include": [], "exclude": []},
             "adopt_existing": bool(definition.get("adopt_existing")),
             "visible_on": _normalize_visible_on(definition.get("visible_on")),
-            "auto_add": _stored_auto_add(definition.get("auto_add")),
+            "auto_add": stored_auto_add,
         }
 
     sources = definition.get("sources") or []
@@ -488,7 +493,11 @@ def _fetch_source_items(source: dict[str, Any], media_type: str) -> list[dict[st
         if subtype == "popular":
             return tmdb_client.fetch_popular(media_type, limit)
         if subtype == "upcoming":
-            return tmdb_client.fetch_upcoming(media_type, limit)
+            return tmdb_client.fetch_upcoming(
+                media_type,
+                limit,
+                region=str(source.get("region") or "").strip() or None,
+            )
         if subtype == "discover":
             return tmdb_client.fetch_discover(
                 media_type,
@@ -498,6 +507,8 @@ def _fetch_source_items(source: dict[str, Any], media_type: str) -> list[dict[st
                 year_to=source.get("year_to"),
                 provider_ids=[int(p) for p in (source.get("provider_ids") or [])],
                 watch_region=source.get("watch_region"),
+                region=str(source.get("region") or "").strip() or None,
+                original_language=str(source.get("original_language") or "").strip() or None,
                 min_vote_average=source.get("min_vote_average"),
                 sort_by=source_sort,
                 limit=limit,
@@ -524,7 +535,11 @@ def _fetch_source_items(source: dict[str, Any], media_type: str) -> list[dict[st
     if source_type == "tmdb_popular":
         return tmdb_client.fetch_popular(media_type, limit)
     if source_type == "tmdb_upcoming":
-        return tmdb_client.fetch_upcoming(media_type, limit)
+        return tmdb_client.fetch_upcoming(
+            media_type,
+            limit,
+            region=str(source.get("region") or "").strip() or None,
+        )
     if source_type == "tmdb_discover":
         return tmdb_client.fetch_discover(
             media_type,
@@ -542,6 +557,8 @@ def _fetch_source_items(source: dict[str, Any], media_type: str) -> list[dict[st
             certification_country=source.get("certification_country"),
             provider_ids=[int(p) for p in (source.get("provider_ids") or [])],
             watch_region=source.get("watch_region"),
+            region=str(source.get("region") or "").strip() or None,
+            original_language=str(source.get("original_language") or "").strip() or None,
             min_vote_average=source.get("min_vote_average"),
             sort_by=source_sort,
             limit=limit,
@@ -792,6 +809,98 @@ def _catalog_id_sets(rows: list[Any], section_type: str) -> dict[str, set]:
     return {"tmdb": tmdb, "imdb": imdb, "tvdb": tvdb}
 
 
+def _is_discover_source_definition(definition: dict[str, Any], *, candidates: Optional[list[dict[str, Any]]]) -> bool:
+    """TMDB fetch order drives the row when arrange is source order and library is off."""
+    if candidates is None:
+        return False
+    if bool(definition.get("include_library", True)):
+        return False
+    sort = str(definition.get("sort") or "").strip().lower()
+    return sort in ("", "source_order")
+
+
+def _row_id_sets_for_match(row: Any, section_type: str) -> dict[str, set]:
+    if section_type == "movie":
+        return {
+            "tmdb": {int(row.tmdbid)} if getattr(row, "tmdbid", None) else set(),
+            "imdb": {str(row.imdbid)} if getattr(row, "imdbid", None) else set(),
+            "tvdb": set(),
+        }
+    return {
+        "tmdb": {int(row.sonarr_tmdbid)} if getattr(row, "sonarr_tmdbid", None) else set(),
+        "imdb": {str(row.imdbid)} if getattr(row, "imdbid", None) else set(),
+        "tvdb": {int(row.tvdbid)} if getattr(row, "tvdbid", None) else set(),
+    }
+
+
+def _row_for_candidate(candidate: dict[str, Any], rows: list[Any], section_type: str) -> Any | None:
+    for row in rows:
+        if _candidate_matches_ids(candidate, _row_id_sets_for_match(row, section_type)):
+            return row
+    return None
+
+
+def _rows_in_candidate_source_order(
+    candidates: list[dict[str, Any]],
+    catalog_rows: list[Any],
+    section_type: str,
+    limit: int | None,
+    pins: dict[str, Any],
+) -> tuple[list[Any], int]:
+    """Pick catalog rows that appear on the external list, in TMDB fetch order."""
+    ordered: list[Any] = []
+    seen: set[Any] = set()
+    cap = min(int(limit), MAX_COLLECTION_ITEMS) if limit is not None else MAX_COLLECTION_ITEMS
+    for candidate in candidates:
+        if len(ordered) >= cap:
+            break
+        row = _row_for_candidate(candidate, catalog_rows, section_type)
+        if row is None:
+            continue
+        ident = _row_identity(row, section_type)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        ordered.append(row)
+    return _apply_limit_with_pins(ordered, pins, section_type, cap)
+
+
+def _build_source_lineup(
+    candidates: list[dict[str, Any]],
+    catalog_rows: list[Any],
+    section_type: str,
+    *,
+    limit: int | None,
+    file_state: dict[Any, tuple[bool, bool]],
+    to_add_keys: set[str],
+) -> list[dict[str, Any]]:
+    cap = min(int(limit), MAX_COLLECTION_ITEMS) if limit is not None else len(candidates)
+    lineup: list[dict[str, Any]] = []
+    for candidate in candidates[:cap]:
+        row = _row_for_candidate(candidate, catalog_rows, section_type)
+        if row is not None:
+            item = _row_summary(row, section_type, file_state)
+            item["lineup_kind"] = "library"
+            item["would_auto_add"] = False
+            lineup.append(item)
+            continue
+        key = _missing_identity_key(candidate)
+        lineup.append(
+            {
+                "title": candidate.get("title") or "Untitled",
+                "year": candidate.get("year"),
+                "tmdb_id": candidate.get("tmdb_id"),
+                "tvdb_id": candidate.get("tvdb_id"),
+                "imdb_id": candidate.get("imdb_id"),
+                "poster": _candidate_poster_url(candidate),
+                "file_state": "missing",
+                "lineup_kind": "discover",
+                "would_auto_add": bool(key and key in to_add_keys),
+            }
+        )
+    return lineup
+
+
 def _candidate_in_catalog(candidate: dict[str, Any], catalog_ids: dict[str, set]) -> bool:
     tmdb = candidate.get("tmdb_id")
     if tmdb and int(tmdb) in catalog_ids.get("tmdb", set()):
@@ -830,6 +939,7 @@ def _missing_from_arr_items(
     cap: int = MISSING_FROM_ARR_CAP,
     sort: Optional[str] = None,
     sort_provider: Optional[str] = None,
+    release_basis: Optional[str] = None,
     preserve_source_order: bool = False,
 ) -> tuple[list[dict[str, Any]], int, int, list[str]]:
     """Source candidates not in the catalog, after recipe filters that can run off-list.
@@ -851,7 +961,13 @@ def _missing_from_arr_items(
     prefilter = len(raw)
     kept = [c for c in raw if tree is None or _candidate_node_passes(c, tree, section_type, genre_map or {})]
     if not preserve_source_order:
-        kept = _sort_candidates(kept, sort, sort_provider)
+        kept = _sort_candidates(
+            kept,
+            sort,
+            sort_provider,
+            section_type=section_type,
+            release_basis=release_basis,
+        )
     items = [
         {
             "title": candidate.get("title") or "Untitled",
@@ -1018,6 +1134,22 @@ def _row_year_span(
     if start_dt is None:
         return premiere, premiere
     return start, None
+
+
+def _candidate_basis_release_dt(
+    candidate: dict[str, Any],
+    section_type: str,
+    basis: str,
+) -> Optional[datetime]:
+    text = str(basis or "").strip().lower()
+    if section_type == "movie" and text in MOVIE_RELEASE_BASES:
+        keyed = str(candidate.get(f"{text}_date") or "").strip()
+        if len(keyed) >= 10:
+            return _candidate_release_dt({**candidate, "date": keyed[:10]})
+        if text == "theater":
+            return _candidate_release_dt(candidate)
+        return None
+    return _candidate_release_dt(candidate)
 
 
 def _candidate_release_dt(candidate: dict[str, Any]) -> Optional[datetime]:
@@ -1203,9 +1335,7 @@ def _candidate_passes_filter(
 
     if field == "release_window":
         basis = str(rule.get("basis") or "premiered")
-        if basis not in {"premiered", "theater"}:
-            return True
-        release = _candidate_release_dt(candidate)
+        release = _candidate_basis_release_dt(candidate, section_type, basis)
         now = datetime.now(timezone.utc)
         if op in ("has_released", "not_yet_released"):
             if release is None:
@@ -1894,6 +2024,9 @@ def _sort_candidates(
     candidates: list[dict[str, Any]],
     sort: Optional[str],
     sort_provider: Optional[str] = None,
+    *,
+    section_type: str = "movie",
+    release_basis: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """Apply the recipe Arrange sort to missing-from-ARR candidates (stable)."""
     if not sort or sort == "source_order":
@@ -1906,7 +2039,12 @@ def _sort_candidates(
         if sort == "title":
             return (_title_sort_key(candidate.get("title")), index)
         if sort in ("release_date", "latest_aired"):
-            dt = _candidate_release_dt(candidate) or epoch
+            basis = (
+                release_basis
+                if release_basis in ("latest_episode", "latest_season", "premiered")
+                else (release_basis if sort == "release_date" else "latest_episode")
+            )
+            dt = _candidate_basis_release_dt(candidate, section_type, str(basis or "theater")) or epoch
             return (-dt.timestamp(), index)
         if sort == "rating":
             score = _candidate_rating_score(candidate, sort_provider)
@@ -1997,7 +2135,14 @@ def _landing_indexes(
             return _row_release_date(r, section_type) or epoch
 
         row_key = lambda r: -row_dt(r).timestamp()
-        item_key = lambda it: -(_candidate_release_dt(it) or epoch).timestamp()
+        item_key = lambda it: -(
+            _candidate_basis_release_dt(
+                it,
+                section_type,
+                str(release_basis or ("latest_episode" if sort == "latest_aired" else "theater")),
+            )
+            or epoch
+        ).timestamp()
     elif sort == "rating":
         provider = sort_provider if section_type == "movie" else None
         if section_type == "movie" and not provider:
@@ -2209,15 +2354,26 @@ def _row_catalog_signature(row: Any, section_type: str) -> tuple[int | None, int
 
 def _definition_is_upcoming(definition: dict[str, Any]) -> bool:
     for src in definition.get("sources") or []:
-        if isinstance(src, dict) and str(src.get("type") or "") == "tmdb_upcoming":
+        if not isinstance(src, dict):
+            continue
+        if str(src.get("type") or "") == "tmdb_upcoming":
             return True
+        if str(src.get("type") or "") == "tmdb_discover" and (
+            str(src.get("primary_release_date_gte") or "").strip()
+            or str(src.get("first_air_date_gte") or "").strip()
+        ):
+            from datetime import date
+
+            today = date.today().isoformat()
+            if str(src.get("primary_release_date_gte") or "").strip() >= today:
+                return True
+            if str(src.get("first_air_date_gte") or "").strip() >= today:
+                return True
 
     def walk(node: Any) -> bool:
         if isinstance(node, dict):
-            if (
-                str(node.get("field") or "") == "release_window"
-                and str(node.get("op") or "").strip().lower() == "upcoming"
-            ):
+            op = str(node.get("op") or "").strip().lower()
+            if str(node.get("field") or "") == "release_window" and op in ("upcoming", "not_yet_released"):
                 return True
             for child in node.get("children") or []:
                 if walk(child):
@@ -2230,9 +2386,57 @@ def _definition_is_upcoming(definition: dict[str, Any]) -> bool:
     return walk(definition.get("filters"))
 
 
-def _candidate_unreleased(candidate: dict[str, Any]) -> bool:
+def _needs_movie_release_enrichment(definition: dict[str, Any], section_type: str) -> bool:
+    if section_type != "movie":
+        return False
+    basis = str(definition.get("release_basis") or "").strip().lower()
+    if basis in MOVIE_RELEASE_BASES:
+        return True
+
+    def walk(node: Any) -> bool:
+        if isinstance(node, dict):
+            if str(node.get("field") or "") == "release_window":
+                rule_basis = str(node.get("basis") or "").strip().lower()
+                if rule_basis in MOVIE_RELEASE_BASES:
+                    return True
+            for child in node.get("children") or []:
+                if walk(child):
+                    return True
+        elif isinstance(node, list):
+            return any(walk(item) for item in node)
+        return False
+
+    return walk(definition.get("filters"))
+
+
+def _maybe_enrich_movie_candidates(
+    candidates: Optional[list[dict[str, Any]]],
+    definition: dict[str, Any],
+    section_type: str,
+) -> Optional[list[dict[str, Any]]]:
+    if candidates is None or not _needs_movie_release_enrichment(definition, section_type):
+        return candidates
+    from services import tmdb_client
+
+    if not tmdb_client.tmdb_configured():
+        return candidates
+    return tmdb_client.enrich_movie_candidates_with_release_types(candidates)
+
+
+def _candidate_unreleased(
+    candidate: dict[str, Any],
+    *,
+    section_type: str = "movie",
+    release_basis: Optional[str] = None,
+) -> bool:
     from datetime import date
 
+    basis = str(release_basis or "theater").strip().lower()
+    if section_type == "movie" and basis in MOVIE_RELEASE_BASES:
+        dt = _candidate_basis_release_dt(candidate, section_type, basis)
+        if dt is None:
+            return False
+        return dt.date() > date.today()
     raw = str(candidate.get("date") or "").strip()
     if len(raw) < 10:
         return False
@@ -2257,6 +2461,8 @@ def _evaluate(
     cap_split = bool(auto_add and collection_key)
 
     candidates = _gather_source_candidates(normalized["sources"], media_type)
+    candidates = _maybe_enrich_movie_candidates(candidates, normalized, section_type)
+    discover_mode = _is_discover_source_definition(normalized, candidates=candidates)
     id_sets = _catalog_id_filter(normalized["sources"], candidates)
 
     rows = _load_catalog_rows(section_type, id_sets)
@@ -2272,8 +2478,9 @@ def _evaluate(
         genre_map=_tmdb_genre_map(media_type),
         sort=normalized["sort"],
         sort_provider=normalized.get("sort_provider"),
+        release_basis=normalized.get("release_basis"),
         cap=missing_cap,
-        preserve_source_order=False,
+        preserve_source_order=discover_mode,
     )
 
     air_dates = (
@@ -2290,6 +2497,7 @@ def _evaluate(
 
     rows, pinned_out = _apply_exclude_pins(rows, normalized["pins"], section_type)
     rows = _merge_include_pins(rows, normalized["pins"], section_type)
+    catalog_rows = rows
 
     owned_selected = None
     held_count = 0
@@ -2298,69 +2506,94 @@ def _evaluate(
     missing_limit = int(auto_add.get("missing_limit") or 20) if cap_split else 0
     result_extra_preview: dict[str, Any] = {}
 
+    to_add_keys: set[str] = set()
     if cap_split:
         from services.collections.auto_add import held_placeholders
 
         held_sigs = held_placeholders(collection_key=collection_key or "", media_type=media_type)
-        owned_rows = [r for r in rows if _row_catalog_signature(r, section_type) not in held_sigs]
-        held_rows = [r for r in rows if _row_catalog_signature(r, section_type) in held_sigs]
         include_library = bool(normalized.get("include_library", True))
         library_limit = normalized["limit"]
-        if not include_library:
-            library_cap = 0
-        elif library_limit is None:
-            library_cap = MAX_COLLECTION_ITEMS
-        else:
-            library_cap = min(int(library_limit), MAX_COLLECTION_ITEMS)
+        list_cap = (
+            min(int(library_limit), MAX_COLLECTION_ITEMS)
+            if library_limit is not None
+            else MAX_COLLECTION_ITEMS
+        )
         held_cap = min(missing_limit, MAX_COLLECTION_ITEMS)
 
-        cand_idx = _candidate_index(candidates)
-        cand_rank = _candidate_source_rank(candidates)
-        owned_rows = _sort_rows(
-            owned_rows,
-            normalized["sort"],
-            section_type,
-            cand_idx,
-            air_dates,
-            normalized.get("sort_provider"),
-            normalized.get("release_basis"),
-            cand_rank,
-        )
-        held_rows = _sort_rows(
-            held_rows,
-            normalized["sort"],
-            section_type,
-            cand_idx,
-            air_dates,
-            normalized.get("sort_provider"),
-            normalized.get("release_basis"),
-            cand_rank,
-        )
-        owned_rows, pinned_in_owned = _apply_limit_with_pins(
-            owned_rows, normalized["pins"], section_type, library_cap
-        )
-        held_rows, pinned_in_held = _apply_limit_with_pins(
-            held_rows, normalized["pins"], section_type, held_cap
-        )
-        pinned_in = pinned_in_owned + pinned_in_held
-        held_count = len(held_rows)
-        owned_selected = len(owned_rows)
-        rows = _sort_rows(
-            owned_rows + held_rows,
-            normalized["sort"],
-            section_type,
-            cand_idx,
-            air_dates,
-            normalized.get("sort_provider"),
-            normalized.get("release_basis"),
-            cand_rank,
-        )
+        if discover_mode and candidates is not None:
+            rows, pinned_in = _rows_in_candidate_source_order(
+                candidates,
+                rows,
+                section_type,
+                list_cap,
+                normalized["pins"],
+            )
+            held_count = sum(
+                1 for row in rows if _row_catalog_signature(row, section_type) in held_sigs
+            )
+            owned_selected = len(rows) - held_count
+        else:
+            owned_rows = [r for r in rows if _row_catalog_signature(r, section_type) not in held_sigs]
+            held_rows = [r for r in rows if _row_catalog_signature(r, section_type) in held_sigs]
+            if not include_library:
+                library_cap = 0
+            elif library_limit is None:
+                library_cap = MAX_COLLECTION_ITEMS
+            else:
+                library_cap = min(int(library_limit), MAX_COLLECTION_ITEMS)
+
+            cand_idx = _candidate_index(candidates)
+            cand_rank = _candidate_source_rank(candidates)
+            owned_rows = _sort_rows(
+                owned_rows,
+                normalized["sort"],
+                section_type,
+                cand_idx,
+                air_dates,
+                normalized.get("sort_provider"),
+                normalized.get("release_basis"),
+                cand_rank,
+            )
+            held_rows = _sort_rows(
+                held_rows,
+                normalized["sort"],
+                section_type,
+                cand_idx,
+                air_dates,
+                normalized.get("sort_provider"),
+                normalized.get("release_basis"),
+                cand_rank,
+            )
+            owned_rows, pinned_in_owned = _apply_limit_with_pins(
+                owned_rows, normalized["pins"], section_type, library_cap
+            )
+            held_rows, pinned_in_held = _apply_limit_with_pins(
+                held_rows, normalized["pins"], section_type, held_cap
+            )
+            pinned_in = pinned_in_owned + pinned_in_held
+            held_count = len(held_rows)
+            owned_selected = len(owned_rows)
+            rows = _sort_rows(
+                owned_rows + held_rows,
+                normalized["sort"],
+                section_type,
+                cand_idx,
+                air_dates,
+                normalized.get("sort_provider"),
+                normalized.get("release_basis"),
+                cand_rank,
+            )
 
         upcoming = _definition_is_upcoming(normalized)
         eligible_missing = [
             it
             for it in missing_items
-            if upcoming or not _candidate_unreleased(it)
+            if upcoming
+            or not _candidate_unreleased(
+                it,
+                section_type=section_type,
+                release_basis=normalized.get("release_basis"),
+            )
         ]
         add_budget = max(0, missing_limit - held_count)
         to_add_items = eligible_missing[:add_budget]
@@ -2370,9 +2603,24 @@ def _evaluate(
             for it in to_add_items
             if (key := _missing_identity_key(it))
         }
-        if missing_preview_detail:
+        if missing_preview_detail and discover_mode and candidates is not None:
+            lineup = _build_source_lineup(
+                candidates,
+                catalog_rows,
+                section_type,
+                limit=normalized["limit"],
+                file_state=file_state,
+                to_add_keys=to_add_keys,
+            )
+            result_extra_preview = {
+                "source_lineup": lineup,
+                "source_lineup_count": len(lineup),
+            }
+        elif missing_preview_detail:
             preview_rows: list[dict[str, Any]] = []
             preview_source = eligible_missing[:missing_cap]
+            cand_idx = _candidate_index(candidates)
+            cand_rank = _candidate_source_rank(candidates)
             landing = _landing_indexes(
                 rows,
                 preview_source,
@@ -2409,7 +2657,15 @@ def _evaluate(
             cand_rank,
         )
         include_library = bool(normalized.get("include_library", True))
-        if not include_library:
+        if discover_mode and candidates is not None:
+            rows, pinned_in = _rows_in_candidate_source_order(
+                candidates,
+                rows,
+                section_type,
+                normalized["limit"],
+                normalized["pins"],
+            )
+        elif not include_library:
             rows, pinned_in = [], 0
         else:
             explicit_limit = normalized["limit"]
@@ -2452,6 +2708,17 @@ def _evaluate(
         "missing_limit": missing_limit if cap_split else None,
         **result_extra_preview,
     }
+    if discover_mode and candidates is not None and "source_lineup" not in result:
+        preview_keys = to_add_keys if cap_split else set(_missing_identity_keys(missing_items))
+        result["source_lineup"] = _build_source_lineup(
+            candidates,
+            catalog_rows,
+            section_type,
+            limit=normalized["limit"],
+            file_state=file_state,
+            to_add_keys=preview_keys,
+        )
+        result["source_lineup_count"] = len(result["source_lineup"])
 
     if resolve:
         try:
@@ -2520,6 +2787,9 @@ def preview_definition(
             extra_section_ids=extra_section_ids,
         )
     section_ids = normalize_section_ids(section_id, extra_section_ids)
+    media_type = _media_type_for_section(section_type)
+    preview_candidates = _gather_source_candidates(normalized["sources"], media_type)
+    discover_preview = _is_discover_source_definition(normalized, candidates=preview_candidates)
     auto_add_effective = _effective_auto_add(normalized, section_type)
     preview_key = "preview:single" if auto_add_effective else None
     primary = _evaluate(
@@ -2529,7 +2799,7 @@ def preview_definition(
         resolve=True,
         collection_key=preview_key,
         auto_add=auto_add_effective,
-        missing_preview_detail=bool(auto_add_effective),
+        missing_preview_detail=bool(auto_add_effective) or discover_preview,
     )
     sample_rows = primary["rows"][:sample_size]
     file_state = primary.get("file_state") or {}
@@ -2593,6 +2863,8 @@ def preview_definition(
         "would_add_total": int(primary.get("to_add_count") or 0),
         "missing_from_arr_preview": primary.get("missing_from_arr_preview") or [],
         "missing_from_arr_preview_count": int(primary.get("missing_from_arr_preview_count") or 0),
+        "source_lineup": primary.get("source_lineup") or [],
+        "source_lineup_count": int(primary.get("source_lineup_count") or 0),
     }
 
 
@@ -2910,15 +3182,19 @@ def preview_collection_set_definition(
 
     for child in children:
         # Catalog selection is library-agnostic; membership is checked per section.
+        child_def = child["definition"]
+        child_media = _media_type_for_section(section_type)
+        child_candidates = _gather_source_candidates(child_def.get("sources") or [], child_media)
+        child_discover = _is_discover_source_definition(child_def, candidates=child_candidates)
         child_preview_key = f"preview:{child['title']}" if auto_add_effective else None
         outcome = _evaluate(
-            child["definition"],
+            child_def,
             section_ids[0],
             section_type,
             resolve=False,
             collection_key=child_preview_key,
             auto_add=auto_add_effective,
-            missing_preview_detail=bool(auto_add_effective),
+            missing_preview_detail=bool(auto_add_effective) or child_discover,
         )
         rows = outcome.get("rows") or []
         catalog_count = int(outcome["selected"] or 0)

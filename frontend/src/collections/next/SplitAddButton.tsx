@@ -6,8 +6,8 @@ import { getCollectionTheme } from "../collectionTheme";
 type AddKind = "recipe" | "set" | "discover" | "import";
 
 const MENU: { kind: Exclude<AddKind, "recipe">; label: string; description: string; icon: string }[] = [
-  { kind: "set", label: "Collection set", description: "One collection per genre, studio, network, or tag.", icon: "category" },
-  { kind: "discover", label: "Discover setup", description: "Trending, popular, upcoming, and genre rows.", icon: "explore" },
+  { kind: "set", label: "Collection set", description: "Library shelves by genre, decade, tag, and more.", icon: "category" },
+  { kind: "discover", label: "Discover setup", description: "Trending rows plus Discover sets with auto-add.", icon: "explore" },
   { kind: "import", label: "Import from JSON", description: "Restore or copy recipes from an export.", icon: "upload" },
 ];
 

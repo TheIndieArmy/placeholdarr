@@ -133,6 +133,36 @@ _POSTER_LANGUAGE_OPTIONS = [
     {"value": "hi", "label": "Hindi (hi)"},
 ]
 
+_DISCOVER_LANGUAGE_OPTIONS = [{"value": "", "label": "All languages"}] + _POSTER_LANGUAGE_OPTIONS
+
+_DISCOVER_REGION_OPTIONS = [
+    {"value": "ALL", "label": "All regions"},
+    {"value": "US", "label": "United States (US)"},
+    {"value": "CA", "label": "Canada (CA)"},
+    {"value": "GB", "label": "United Kingdom (GB)"},
+    {"value": "AU", "label": "Australia (AU)"},
+    {"value": "DE", "label": "Germany (DE)"},
+    {"value": "FR", "label": "France (FR)"},
+    {"value": "ES", "label": "Spain (ES)"},
+    {"value": "IT", "label": "Italy (IT)"},
+    {"value": "NL", "label": "Netherlands (NL)"},
+    {"value": "SE", "label": "Sweden (SE)"},
+    {"value": "NO", "label": "Norway (NO)"},
+    {"value": "DK", "label": "Denmark (DK)"},
+    {"value": "FI", "label": "Finland (FI)"},
+    {"value": "PL", "label": "Poland (PL)"},
+    {"value": "BR", "label": "Brazil (BR)"},
+    {"value": "MX", "label": "Mexico (MX)"},
+    {"value": "JP", "label": "Japan (JP)"},
+    {"value": "KR", "label": "South Korea (KR)"},
+    {"value": "IN", "label": "India (IN)"},
+    {"value": "NZ", "label": "New Zealand (NZ)"},
+    {"value": "IE", "label": "Ireland (IE)"},
+    {"value": "BE", "label": "Belgium (BE)"},
+    {"value": "AT", "label": "Austria (AT)"},
+    {"value": "CH", "label": "Switzerland (CH)"},
+]
+
 # Keys removed from SETTINGS_SCHEMA but still accepted on save (no-op) for older clients / partial payloads.
 REMOVED_SETTINGS_KEYS_IGNORED_ON_SAVE = frozenset(
     {
@@ -1327,6 +1357,31 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
                 "type": "string",
                 "restart_required": False,
                 "default": "",
+            },
+        ),
+        # Persisted from Discover setup only (hidden in Settings UI).
+        (
+            "DISCOVER_REGION",
+            {
+                "section": "Watchlist",
+                "label": "Discover TMDB region",
+                "description": "ISO region for TMDB discover requests.",
+                "type": "choice",
+                "default": "US",
+                "options": list(_DISCOVER_REGION_OPTIONS),
+                "restart_required": False,
+            },
+        ),
+        (
+            "DISCOVER_ORIGINAL_LANGUAGE",
+            {
+                "section": "Watchlist",
+                "label": "Discover original language",
+                "description": "Optional ISO 639-1 filter for TMDB discover.",
+                "type": "choice",
+                "default": "",
+                "options": list(_DISCOVER_LANGUAGE_OPTIONS),
+                "restart_required": False,
             },
         ),
         (

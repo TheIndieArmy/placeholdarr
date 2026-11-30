@@ -471,6 +471,25 @@ def _tmdb_fetch_sort(sort: str, section_type: str, category: str) -> str:
     return "popularity.desc"
 
 
+def _enrich_discover_source_blocks(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    from services import tmdb_client
+
+    region = tmdb_client.discover_default_region()
+    original_language = tmdb_client.discover_default_original_language()
+    out: list[dict[str, Any]] = []
+    for raw in sources:
+        if not isinstance(raw, dict) or str(raw.get("type") or "") != "tmdb_discover":
+            out.append(raw)
+            continue
+        patched = dict(raw)
+        if region and not str(patched.get("region") or "").strip():
+            patched["region"] = region
+        if original_language and patched.get("original_language") is None:
+            patched["original_language"] = original_language
+        out.append(patched)
+    return out
+
+
 def _tmdb_child_definition(
     sources: list[dict[str, Any]],
     *,
@@ -479,7 +498,7 @@ def _tmdb_child_definition(
     release_basis: str | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
-        "sources": sources,
+        "sources": _enrich_discover_source_blocks(sources),
         "filters": [],
         "limit": limit,
         "sort": sort or "title",
@@ -601,10 +620,28 @@ def _pull_new_tmdb_definition(
     if category == "release_timing":
         basis = release_basis or default_release_basis(section_type)
         if value_id == "upcoming":
+            from services import tmdb_client
+
+            today = date.today().isoformat()
+            src_up: dict[str, Any] = {
+                "type": "tmdb_discover",
+                "sort_by": "popularity.desc",
+                "limit": src_limit,
+            }
+            reg = tmdb_client.discover_default_region()
+            if reg:
+                src_up["region"] = reg
+            ol = tmdb_client.discover_default_original_language()
+            if ol:
+                src_up["original_language"] = ol
+            if section_type == "movie":
+                src_up["primary_release_date_gte"] = today
+            else:
+                src_up["first_air_date_gte"] = today
             return _tmdb_child_definition(
-                [{"type": "tmdb_upcoming", "limit": src_limit}],
+                [src_up],
                 limit=limit,
-                sort=sort or "release_date",
+                sort=sort or "source_order",
                 release_basis=basis,
             )
         days = RELEASE_TIMING_DAYS.get(value_id)
@@ -760,7 +797,8 @@ def expand_collection_set(
 ) -> list[dict[str, Any]]:
     """Return [{value_id, value_label, title, definition}, ...]."""
     include_library = bool(config.get("include_library", True))
-    use_tmdb = bool(auto_add and auto_add.get("enabled"))
+    # Discover-style sets (library off) always pull TMDB lists; auto_add only controls Arr sync.
+    use_tmdb = bool(auto_add and auto_add.get("enabled")) or not include_library
     use_catalog = include_library
     missing_limit = 0
     if use_tmdb and isinstance(auto_add, dict):

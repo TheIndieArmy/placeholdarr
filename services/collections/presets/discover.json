@@ -6,20 +6,22 @@
     "movie": [
       "Discover · Trending",
       "Discover · Popular Movies",
-      "Discover · Recently Released Movies",
-      "Discover · Upcoming Movies"
+      "Discover · Upcoming Movies",
+      "Discover · Movie Genres",
+      "Discover · Movie Studios"
     ],
     "show": [
       "Discover · Trending",
       "Discover · Popular Series",
-      "Discover · Recently Aired",
-      "Discover · Upcoming Series"
+      "Discover · Upcoming Series",
+      "Discover · Series Genres",
+      "Discover · TV Networks"
     ]
   },
   "recipes": [
     {
       "name": "Discover · Trending",
-      "description": "Movies getting the most attention on TMDB this week.",
+      "description": "Movies getting the most attention this week.",
       "enabled": true,
       "plex_section_type": "movie",
       "collection_title": "Trending",
@@ -28,43 +30,29 @@
         "filters": [],
         "limit": 20,
         "sort": "source_order",
+        "include_library": false,
         "visible_on": { "library": false, "home": false, "shared": false },
         "pins": { "include": [], "exclude": [] }
       }
     },
     {
       "name": "Discover · Popular Movies",
-      "description": "All-time favorites and widely followed movies on TMDB.",
+      "description": "Widely followed movies.",
       "enabled": true,
       "plex_section_type": "movie",
       "collection_title": "Popular Movies",
       "definition": {
-        "sources": [{ "type": "tmdb_popular", "limit": 40 }],
-        "filters": [],
-        "limit": 20,
-        "sort": "source_order",
-        "visible_on": { "library": false, "home": false, "shared": false },
-        "pins": { "include": [], "exclude": [] }
-      }
-    },
-    {
-      "name": "Discover · Recently Released Movies",
-      "description": "Movies already out in theaters or on digital, newest release dates first.",
-      "enabled": true,
-      "plex_section_type": "movie",
-      "collection_title": "Recently Released",
-      "definition": {
         "sources": [
           {
             "type": "tmdb_discover",
-            "sort_by": "primary_release_date.desc",
+            "sort_by": "popularity.desc",
             "limit": 40
           }
         ],
         "filters": [],
         "limit": 20,
-        "sort": "release_date",
-        "release_basis": "theater",
+        "sort": "source_order",
+        "include_library": false,
         "visible_on": { "library": false, "home": false, "shared": false },
         "pins": { "include": [], "exclude": [] }
       }
@@ -76,18 +64,78 @@
       "plex_section_type": "movie",
       "collection_title": "Upcoming Movies",
       "definition": {
-        "sources": [{ "type": "tmdb_upcoming", "limit": 40 }],
+        "sources": [
+          {
+            "type": "tmdb_discover",
+            "sort_by": "popularity.desc",
+            "limit": 40
+          }
+        ],
         "filters": [],
         "limit": 20,
-        "sort": "release_date",
-        "release_basis": "theater",
+        "sort": "source_order",
+        "include_library": false,
+        "visible_on": { "library": false, "home": false, "shared": false },
+        "pins": { "include": [], "exclude": [] }
+      }
+    },
+    {
+      "name": "Discover · Movie Genres",
+      "description": "One Plex collection per genre you pick.",
+      "enabled": true,
+      "plex_section_type": "movie",
+      "collection_title": "Genres",
+      "definition": {
+        "mode": "collection_set",
+        "include_library": false,
+        "collection_set": {
+          "category": "genre",
+          "selection_mode": "include",
+          "values": [],
+          "title_pattern": "{value}",
+          "sort": "popularity",
+          "limit": 20,
+          "min_items": 1,
+          "include_library": false
+        },
+        "sources": [{ "type": "catalog" }],
+        "filters": [],
+        "limit": 20,
+        "sort": "popularity",
+        "visible_on": { "library": false, "home": false, "shared": false },
+        "pins": { "include": [], "exclude": [] }
+      }
+    },
+    {
+      "name": "Discover · Movie Studios",
+      "description": "One Plex collection per studio you pick.",
+      "enabled": true,
+      "plex_section_type": "movie",
+      "collection_title": "Studios",
+      "definition": {
+        "mode": "collection_set",
+        "include_library": false,
+        "collection_set": {
+          "category": "studio",
+          "selection_mode": "include",
+          "values": [],
+          "title_pattern": "{value}",
+          "sort": "popularity",
+          "limit": 20,
+          "min_items": 1,
+          "include_library": false
+        },
+        "sources": [{ "type": "catalog" }],
+        "filters": [],
+        "limit": 20,
+        "sort": "popularity",
         "visible_on": { "library": false, "home": false, "shared": false },
         "pins": { "include": [], "exclude": [] }
       }
     },
     {
       "name": "Discover · Trending",
-      "description": "Series getting the most attention on TMDB this week.",
+      "description": "Series getting the most attention this week.",
       "enabled": true,
       "plex_section_type": "show",
       "collection_title": "Trending",
@@ -96,43 +144,29 @@
         "filters": [],
         "limit": 20,
         "sort": "source_order",
+        "include_library": false,
         "visible_on": { "library": false, "home": false, "shared": false },
         "pins": { "include": [], "exclude": [] }
       }
     },
     {
       "name": "Discover · Popular Series",
-      "description": "All-time favorites and widely followed series on TMDB.",
+      "description": "Widely followed series.",
       "enabled": true,
       "plex_section_type": "show",
       "collection_title": "Popular Series",
       "definition": {
-        "sources": [{ "type": "tmdb_popular", "limit": 40 }],
-        "filters": [],
-        "limit": 20,
-        "sort": "source_order",
-        "visible_on": { "library": false, "home": false, "shared": false },
-        "pins": { "include": [], "exclude": [] }
-      }
-    },
-    {
-      "name": "Discover · Recently Aired",
-      "description": "Shows with new seasons or episodes that started airing recently.",
-      "enabled": true,
-      "plex_section_type": "show",
-      "collection_title": "Recently Aired",
-      "definition": {
         "sources": [
           {
             "type": "tmdb_discover",
-            "sort_by": "first_air_date.desc",
+            "sort_by": "popularity.desc",
             "limit": 40
           }
         ],
         "filters": [],
         "limit": 20,
-        "sort": "latest_aired",
-        "release_basis": "latest_episode",
+        "sort": "source_order",
+        "include_library": false,
         "visible_on": { "library": false, "home": false, "shared": false },
         "pins": { "include": [], "exclude": [] }
       }
@@ -144,11 +178,71 @@
       "plex_section_type": "show",
       "collection_title": "Upcoming Series",
       "definition": {
-        "sources": [{ "type": "tmdb_upcoming", "limit": 40 }],
+        "sources": [
+          {
+            "type": "tmdb_discover",
+            "sort_by": "popularity.desc",
+            "limit": 40
+          }
+        ],
         "filters": [],
         "limit": 20,
-        "sort": "release_date",
-        "release_basis": "premiered",
+        "sort": "source_order",
+        "include_library": false,
+        "visible_on": { "library": false, "home": false, "shared": false },
+        "pins": { "include": [], "exclude": [] }
+      }
+    },
+    {
+      "name": "Discover · Series Genres",
+      "description": "One Plex collection per genre you pick.",
+      "enabled": true,
+      "plex_section_type": "show",
+      "collection_title": "Genres",
+      "definition": {
+        "mode": "collection_set",
+        "include_library": false,
+        "collection_set": {
+          "category": "genre",
+          "selection_mode": "include",
+          "values": [],
+          "title_pattern": "{value}",
+          "sort": "popularity",
+          "limit": 20,
+          "min_items": 1,
+          "include_library": false
+        },
+        "sources": [{ "type": "catalog" }],
+        "filters": [],
+        "limit": 20,
+        "sort": "popularity",
+        "visible_on": { "library": false, "home": false, "shared": false },
+        "pins": { "include": [], "exclude": [] }
+      }
+    },
+    {
+      "name": "Discover · TV Networks",
+      "description": "One Plex collection per network you pick.",
+      "enabled": true,
+      "plex_section_type": "show",
+      "collection_title": "Networks",
+      "definition": {
+        "mode": "collection_set",
+        "include_library": false,
+        "collection_set": {
+          "category": "network",
+          "selection_mode": "include",
+          "values": [],
+          "title_pattern": "{value}",
+          "sort": "popularity",
+          "limit": 20,
+          "min_items": 1,
+          "include_library": false
+        },
+        "sources": [{ "type": "catalog" }],
+        "filters": [],
+        "limit": 20,
+        "sort": "popularity",
         "visible_on": { "library": false, "home": false, "shared": false },
         "pins": { "include": [], "exclude": [] }
       }

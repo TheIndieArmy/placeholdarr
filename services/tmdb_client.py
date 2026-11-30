@@ -304,10 +304,74 @@ def fetch_popular(media_type: str, limit: int = 100) -> list[dict[str, Any]]:
     return _fetch_paged(f"/{kind}/popular", {}, media_type, limit)
 
 
-def fetch_upcoming(media_type: str, limit: int = 100) -> list[dict[str, Any]]:
+def discover_default_region() -> str:
+    """ISO 3166-1 region for TMDB discover rows."""
+    reg = str(getattr(settings, "DISCOVER_REGION", "US") or "US").strip().upper()
+    if reg in {"", "ALL"}:
+        return ""
+    return reg
+
+
+def discover_default_original_language() -> str | None:
+    """ISO 639-1 for with_original_language. None = omit param."""
+    raw = str(getattr(settings, "DISCOVER_ORIGINAL_LANGUAGE", "") or "").strip().lower()
+    if not raw or raw == "all":
+        return None
+    return raw
+
+
+def _discover_paired_movie_dates(
+    *,
+    gte: Optional[str],
+    lte: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    """TMDB requires both bounds when either is set."""
+    from datetime import date, timedelta
+
+    gte_s = str(gte or "").strip() or None
+    lte_s = str(lte or "").strip() or None
+    if not gte_s and not lte_s:
+        return None, None
+    if gte_s and lte_s:
+        return gte_s, lte_s
+    if lte_s and not gte_s:
+        return "1900-01-01", lte_s
+    future = (date.today() + timedelta(days=int(365 * 1.5))).isoformat()
+    return gte_s, future
+
+
+def _discover_paired_tv_dates(
+    *,
+    gte: Optional[str],
+    lte: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    from datetime import date, timedelta
+
+    gte_s = str(gte or "").strip() or None
+    lte_s = str(lte or "").strip() or None
+    if not gte_s and not lte_s:
+        return None, None
+    if gte_s and lte_s:
+        return gte_s, lte_s
+    if lte_s and not gte_s:
+        return "1900-01-01", lte_s
+    future = (date.today() + timedelta(days=int(365 * 1.5))).isoformat()
+    return gte_s, future
+
+
+def fetch_upcoming(
+    media_type: str,
+    limit: int = 100,
+    *,
+    region: Optional[str] = None,
+) -> list[dict[str, Any]]:
     """Upcoming movies / currently-airing TV."""
     if media_type == "movie":
-        return _fetch_paged("/movie/upcoming", {}, media_type, limit)
+        params: dict[str, Any] = {}
+        reg = (region or discover_default_region()).upper()
+        if reg:
+            params["region"] = reg
+        return _fetch_paged("/movie/upcoming", params, media_type, limit)
     return _fetch_paged("/tv/on_the_air", {}, media_type, limit)
 
 
@@ -328,6 +392,8 @@ def fetch_discover(
     certification_country: Optional[str] = None,
     provider_ids: Optional[list[int]] = None,
     watch_region: Optional[str] = None,
+    region: Optional[str] = None,
+    original_language: Optional[str] = None,
     min_vote_average: Optional[float] = None,
     sort_by: str = "popularity.desc",
     limit: int = 100,
@@ -350,24 +416,43 @@ def fetch_discover(
     if certification:
         params["certification"] = certification
         params["certification_country"] = (certification_country or "US").upper()
+    lang = str(original_language or "").strip().lower()
+    if not lang:
+        lang = discover_default_original_language() or ""
+    if lang and lang != "all":
+        params["with_original_language"] = lang
+
     if media_type == "movie":
         if year_from:
             params["primary_release_date.gte"] = f"{int(year_from)}-01-01"
         if year_to:
             params["primary_release_date.lte"] = f"{int(year_to)}-12-31"
-        if primary_release_date_gte:
-            params["primary_release_date.gte"] = primary_release_date_gte
-        if primary_release_date_lte:
-            params["primary_release_date.lte"] = primary_release_date_lte
+        if primary_release_date_gte or primary_release_date_lte:
+            gte, lte = _discover_paired_movie_dates(
+                gte=primary_release_date_gte,
+                lte=primary_release_date_lte,
+            )
+            if gte:
+                params["primary_release_date.gte"] = gte
+            if lte:
+                params["primary_release_date.lte"] = lte
+        reg = str(region if region is not None else discover_default_region()).strip().upper()
+        if reg:
+            params["region"] = reg
         return _fetch_paged("/discover/movie", params, "movie", limit)
     if year_from:
         params["first_air_date.gte"] = f"{int(year_from)}-01-01"
     if year_to:
         params["first_air_date.lte"] = f"{int(year_to)}-12-31"
-    if first_air_date_gte:
-        params["first_air_date.gte"] = first_air_date_gte
-    if first_air_date_lte:
-        params["first_air_date.lte"] = first_air_date_lte
+    if first_air_date_gte or first_air_date_lte:
+        gte, lte = _discover_paired_tv_dates(gte=first_air_date_gte, lte=first_air_date_lte)
+        if gte:
+            params["first_air_date.gte"] = gte
+        if lte:
+            params["first_air_date.lte"] = lte
+    reg = str(region if region is not None else discover_default_region()).strip().upper()
+    if reg:
+        params["region"] = reg
     return _fetch_paged("/discover/tv", params, "tv", limit)
 
 
@@ -840,3 +925,84 @@ def fetch_tv_season_images(
     data = _request(f"/tv/{tid}/season/{sn}/images", params)
     _cache_set(cache_key, data)
     return data
+
+
+_TMDB_RELEASE_TYPE_BY_BASIS: dict[str, tuple[int, ...]] = {
+    "theater": (2, 3),
+    "digital": (4,),
+    "physical": (5,),
+}
+
+
+def _earliest_iso_date(dates: list[str]) -> str | None:
+    best: str | None = None
+    for raw in dates:
+        text = str(raw or "").strip()
+        if len(text) < 10:
+            continue
+        if best is None or text < best:
+            best = text[:10]
+    return best
+
+
+def fetch_movie_release_bases(tmdb_id: int, *, region: str = "US") -> dict[str, str | None]:
+    """Theatrical, digital, and physical release dates (YYYY-MM-DD) for one movie."""
+    tid = int(tmdb_id)
+    reg = (region or discover_default_region()).upper()
+    cache_key = _cache_key(f"/movie/{tid}/release_dates", {"_region": reg})
+    cached = _cache_get(cache_key, _META_CACHE_TTL_SECONDS)
+    if cached is not None:
+        return cached
+
+    data = _request(f"/movie/{tid}/release_dates", {})
+    by_type: dict[str, list[str]] = {key: [] for key in _TMDB_RELEASE_TYPE_BY_BASIS}
+    results = data.get("results") if isinstance(data, dict) else []
+    region_rows = [row for row in results if str(row.get("iso_3166_1") or "").upper() == reg]
+    if not region_rows:
+        region_rows = list(results) if isinstance(results, list) else []
+
+    for row in region_rows:
+        for entry in row.get("release_dates") or []:
+            try:
+                type_id = int(entry.get("type"))
+            except (TypeError, ValueError):
+                continue
+            raw_date = str(entry.get("release_date") or "")
+            if len(raw_date) < 10:
+                continue
+            iso = raw_date[:10]
+            for basis, types in _TMDB_RELEASE_TYPE_BY_BASIS.items():
+                if type_id in types:
+                    by_type[basis].append(iso)
+
+    out = {basis: _earliest_iso_date(dates) for basis, dates in by_type.items()}
+    _cache_set(cache_key, out)
+    return out
+
+
+def enrich_movie_candidates_with_release_types(
+    candidates: list[dict[str, Any]],
+    *,
+    region: str | None = None,
+    max_fetch: int = 50,
+) -> list[dict[str, Any]]:
+    """Attach theater/digital/physical dates so release_basis filters and sorts work on TMDB rows."""
+    if not candidates or not tmdb_configured():
+        return candidates
+    reg = (region or discover_default_region()).upper()
+    enriched: list[dict[str, Any]] = []
+    for index, raw in enumerate(candidates):
+        item = dict(raw)
+        tid = item.get("tmdb_id")
+        if tid and index < max_fetch:
+            try:
+                bases = fetch_movie_release_bases(int(tid), region=reg)
+            except TmdbError:
+                bases = {}
+            for basis, iso in bases.items():
+                if iso:
+                    item[f"{basis}_date"] = iso
+            if bases.get("theater"):
+                item["date"] = bases["theater"]
+        enriched.append(item)
+    return enriched

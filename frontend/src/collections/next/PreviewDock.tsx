@@ -16,7 +16,11 @@ export function FilmstripPoster(props: { item: FilmstripItem; animate: boolean; 
     <div
       title={`${item.title}${item.year ? ` (${item.year})` : ""}${item.ghost ? " · Added on next sync" : ""}`}
       className={`relative shrink-0 overflow-hidden rounded-md ${theme.posterFallback} ${
-        item.ghost ? "opacity-55 outline outline-2 outline-dashed outline-offset-[-2px] outline-amber-400" : fileStateOutline(item.fileState)
+        item.ghost
+          ? "opacity-55 outline outline-2 outline-dashed outline-offset-[-2px] outline-amber-400"
+          : item.pendingOnList
+            ? "opacity-45 outline outline-1 outline-dashed outline-offset-[-1px] outline-slate-500/80"
+            : fileStateOutline(item.fileState)
       } ${props.animate ? "dock-poster-in" : ""}`}
       style={{ width: props.width, aspectRatio: "2 / 3" }}
     >

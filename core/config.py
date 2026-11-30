@@ -277,6 +277,10 @@ class Settings(BaseSettings):
 
     # Collections (rule-based Plex collection builder)
     TMDB_API_KEY: Optional[str] = None
+    # TMDB discover bias (region + original language on /discover/* sources); edited in Discover setup.
+    DISCOVER_REGION: str = "US"
+    # ISO 639-1 (e.g. en). Empty or "all" = do not send with_original_language to TMDB.
+    DISCOVER_ORIGINAL_LANGUAGE: str = ""
     # Trakt API Client ID (public list access only; no OAuth/account linking).
     TRAKT_CLIENT_ID: Optional[str] = None
     # Optional outbound Tautulli API for Collections "most played" sources.
