@@ -11,6 +11,8 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ### Fixed
 
+- **Import grace DetachedInstanceError**: Countdown ticks no longer fail after updating status because the worker reads `job.id` on a session the handler already released (#204).
+- **Series-added DetachedInstanceError**: Episode IDs are captured before the poster-language session close so Sonarr SeriesAdd no longer retries on detached Episode rows (#204).
 - **Large collection create**: First-time Plex collection create (and membership adds) send rating keys in chunks of 150 so oversized `uri` query strings no longer 400 (#202).
 - **Season/series density pack imports**: Episodes with no linked placeholders skip the import-grace countdown and coalesce one density rematerialize per series instead of per-episode finalize (#199).
 

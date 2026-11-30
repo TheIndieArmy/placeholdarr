@@ -369,6 +369,12 @@ def process_series_add_event(payload: dict[str, Any], instance: str | None = Non
             for sn, srow in season_rows_by_number.items()
             if getattr(srow, "id", None)
         }
+        # Capture before close: episode rows are not expunged; reading ep.id after
+        # session.close() raises DetachedInstanceError (#204).
+        missing_episode_ids = [
+            int(ep.id) for ep in missing_placeholder_episode_rows if getattr(ep, "id", None)
+        ]
+        episode_ids = [int(ep.id) for ep in touched_episode_rows if getattr(ep, "id", None)]
         session.expunge(series_row)
         for srow in list(season_rows_by_number.values()):
             try:
@@ -391,9 +397,6 @@ def process_series_add_event(payload: dict[str, Any], instance: str | None = Non
             sn: session.merge(srow) for sn, srow in season_rows_by_number.items()
         }
 
-        missing_episode_ids = [
-            int(ep.id) for ep in missing_placeholder_episode_rows if getattr(ep, "id", None)
-        ]
         if missing_episode_ids:
             stale_rows = (
                 session.query(Placeholder)
@@ -417,7 +420,6 @@ def process_series_add_event(payload: dict[str, Any], instance: str | None = Non
                 session.add(row)
 
         session.flush()
-        episode_ids = [int(ep.id) for ep in touched_episode_rows if getattr(ep, "id", None)]
         stats["episodes_touched"] = len(episode_ids)
         session.commit()
 

@@ -1209,9 +1209,19 @@ def _process_claimed_job(session, job: Job):
         return
 
     if job.job_type == IMPORT_GRACE_JOB_TYPE:
-        logger.debug(f"Processing import_grace job: job_id={getattr(job, 'id', '?')}, payload={getattr(job, 'payload', '?')}", extra={'emoji_type': 'debug'})
+        # Capture before handler: process_import_grace_job releases the claim
+        # session for Arr HTTP; later job.id access would DetachedInstanceError (#204).
+        job_id = int(job.id) if getattr(job, "id", None) is not None else None
+        job_payload = job.payload if isinstance(job.payload, dict) else job.payload
+        logger.debug(
+            f"Processing import_grace job: job_id={job_id}, payload={job_payload}",
+            extra={'emoji_type': 'debug'},
+        )
         result = process_import_grace_job(session, job)
-        logger.debug(f"import_grace job result: job_id={getattr(job, 'id', '?')}, result={result}", extra={'emoji_type': 'debug'})
+        logger.debug(
+            f"import_grace job result: job_id={job_id}, result={result}",
+            extra={'emoji_type': 'debug'},
+        )
         if result.get('defer'):
             raise JobDeferredError(
                 str(result.get('skipped') or 'deferred'),
@@ -1219,17 +1229,25 @@ def _process_claimed_job(session, job: Job):
             )
         if not result.get('ok', False):
             reason = str(result.get('reason') or 'import_grace_failed')
-            logger.warning(f"import_grace job failed: job_id={getattr(job, 'id', '?')}, reason={reason}", extra={'emoji_type': 'warning'})
+            logger.warning(
+                f"import_grace job failed: job_id={job_id}, reason={reason}",
+                extra={'emoji_type': 'warning'},
+            )
             raise ValueError(reason)
-        logger.info(f"import_grace job completed: job_id={getattr(job, 'id', '?')}, phase={result.get('phase')}", extra={'emoji_type': 'success'})
+        logger.info(
+            f"import_grace job completed: job_id={job_id}, phase={result.get('phase')}",
+            extra={'emoji_type': 'success'},
+        )
         return
 
     if job.job_type == DENSITY_IMPORT_FINALIZE_JOB_TYPE:
+        # Same session-release pattern as import_grace; capture id before handler (#204).
+        job_id = int(job.id) if getattr(job, "id", None) is not None else None
         result = process_density_import_finalize_job(session, job)
         if not result.get("ok", False):
             raise ValueError(str(result.get("reason") or "density_import_finalize_failed"))
         logger.info(
-            f"density_import_finalize job completed: job_id={getattr(job, 'id', '?')} "
+            f"density_import_finalize job completed: job_id={job_id} "
             f"series_id={result.get('series_id')} episodes={result.get('episode_count')}",
             extra={"emoji_type": "success"},
         )
