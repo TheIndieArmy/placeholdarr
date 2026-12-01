@@ -85,6 +85,24 @@ def test_entity_reconcile_sourced_movie_skips_arr():
     assert targets.arr_label == "Catalog"
 
 
+def test_apply_sourced_identity_clears_pin_never_flags():
+    from services.catalog_identity import apply_sourced_instance_identity
+
+    fields = {
+        "title": "X",
+        "force_placeholder": True,
+        "force_placeholder_despite_sibling": True,
+        "block_placeholder": True,
+        "placeholder_policy_source": "manual",
+    }
+    apply_sourced_instance_identity(fields)
+    assert fields["instance_key"] == CATALOG_SOURCED_INSTANCE_KEY
+    assert fields["force_placeholder"] is False
+    assert fields["force_placeholder_despite_sibling"] is False
+    assert fields["block_placeholder"] is False
+    assert fields["placeholder_policy_source"] is None
+
+
 def test_ensure_arr_remote_poster_skips_reserved():
     from services import poster_language
 

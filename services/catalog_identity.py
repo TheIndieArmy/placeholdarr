@@ -58,8 +58,15 @@ def sourced_instance_identity() -> tuple[str, str]:
 
 
 def apply_sourced_instance_identity(fields: dict[str, Any]) -> dict[str, Any]:
-    """Force reserved identity on a create/update kwargs dict (mutates and returns ``fields``)."""
+    """Force reserved identity on a create/update kwargs dict (mutates and returns ``fields``).
+
+    Also clears Arr-only Pin/Never flags. Sourced titles use Keep / Hide from sources.
+    """
     iid, key = sourced_instance_identity()
     fields["instance_id"] = iid
     fields["instance_key"] = key
+    fields["force_placeholder"] = False
+    fields["force_placeholder_despite_sibling"] = False
+    fields["block_placeholder"] = False
+    fields["placeholder_policy_source"] = None
     return fields

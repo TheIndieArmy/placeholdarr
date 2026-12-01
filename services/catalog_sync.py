@@ -639,6 +639,19 @@ def _ensure_sourced_stub(
         if poster_url and existing.remote_poster != poster_url:
             existing.remote_poster = poster_url
             changed = True
+        # Pin/Never are Arr-only; clear any exploration leftovers on sourced rows.
+        if bool(getattr(existing, "force_placeholder", False)):
+            existing.force_placeholder = False
+            changed = True
+        if bool(getattr(existing, "force_placeholder_despite_sibling", False)):
+            existing.force_placeholder_despite_sibling = False
+            changed = True
+        if bool(getattr(existing, "block_placeholder", False)):
+            existing.block_placeholder = False
+            changed = True
+        if getattr(existing, "placeholder_policy_source", None) is not None:
+            existing.placeholder_policy_source = None
+            changed = True
         changed = _apply_release_fields(existing) or changed
         changed = _apply_enrichment_fields(existing, base_enrich) or changed
         if changed:

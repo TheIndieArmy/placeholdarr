@@ -5053,6 +5053,7 @@ async def movie_placeholder_policy_set(movie_id: int, request: Request):
     payload = await request.json()
 
     def _work():
+        from services.catalog_identity import is_reserved_instance_key
         from services.source_of_truth.entity_reconcile import enqueue_entity_reconcile
         from services.source_of_truth.placeholder_policy import (
             apply_movie_placeholder_policy_fast,
@@ -5068,6 +5069,17 @@ async def movie_placeholder_policy_set(movie_id: int, request: Request):
             movie = session.query(Movie).filter(Movie.id == int(movie_id), Movie.is_deleted == False).first()  # noqa: E712
             if not movie:
                 return JSONResponse({"ok": False, "message": "Movie not found"}, status_code=404)
+            if is_reserved_instance_key(getattr(movie, "instance_key", None)):
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "message": (
+                            "Pin and Never are only for Radarr titles. "
+                            "Use Keep or Hide from sources for catalog stubs."
+                        ),
+                    },
+                    status_code=400,
+                )
             if bool(movie.is_deleted) and policy != "auto":
                 return JSONResponse(
                     {"ok": False, "message": "Cannot set placeholder policy for a removed title."},
@@ -5116,7 +5128,24 @@ async def movie_arr_policy_tags_clear(movie_id: int, request: Request):
     remove_pinned = bool(payload.get("remove_pinned"))
 
     def _work():
+        from services.catalog_identity import is_reserved_instance_key
         from services.source_of_truth.tag_placeholder_policy import clear_arr_policy_tags_for_movie
+
+        session = get_session()
+        try:
+            movie = session.query(Movie).filter(Movie.id == int(movie_id), Movie.is_deleted == False).first()  # noqa: E712
+            if not movie:
+                return JSONResponse({"ok": False, "message": "Movie not found"}, status_code=404)
+            if is_reserved_instance_key(getattr(movie, "instance_key", None)):
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "message": "Arr Never/Pinned tags do not apply to catalog sourced titles.",
+                    },
+                    status_code=400,
+                )
+        finally:
+            session.close()
 
         out = clear_arr_policy_tags_for_movie(
             int(movie_id),

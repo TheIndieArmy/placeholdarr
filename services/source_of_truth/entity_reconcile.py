@@ -1132,52 +1132,54 @@ def process_entity_reconcile_job(session, job: Job) -> dict[str, Any]:
     entity_lock_held = False
     try:
         # Never means placeholders stay gone; do not Arr-refresh / rematerialize the title.
-        try:
-            from services.source_of_truth.placeholder_policy import policy_from_entity
+        # Pin/Never are Arr-only; catalog_sourced refresh ignores stray Never flags.
+        if not targets.skip_arr:
+            try:
+                from services.source_of_truth.placeholder_policy import policy_from_entity
 
-            if entity_type == "movie":
-                ent = session.query(Movie).filter(Movie.id == int(entity_id)).first()
-                if ent is not None and policy_from_entity(ent) == "never":
-                    _log_reconcile_info(
-                        entity_type,
-                        title,
-                        "Skipped: title is Never",
-                        job_id=int(job.id),
+                if entity_type == "movie":
+                    ent = session.query(Movie).filter(Movie.id == int(entity_id)).first()
+                    if ent is not None and policy_from_entity(ent) == "never":
+                        _log_reconcile_info(
+                            entity_type,
+                            title,
+                            "Skipped: title is Never",
+                            job_id=int(job.id),
+                        )
+                        return {"ok": True, "skipped": "never_policy"}
+                elif entity_type == "series":
+                    ent = session.query(Series).filter(Series.id == int(entity_id)).first()
+                    if ent is not None and policy_from_entity(ent) == "never":
+                        _log_reconcile_info(
+                            entity_type,
+                            title,
+                            "Skipped: series is Never",
+                            job_id=int(job.id),
+                        )
+                        return {"ok": True, "skipped": "never_policy"}
+                elif entity_type == "episode":
+                    from services.source_of_truth.placeholder_policy import (
+                        episode_effective_policy,
+                        load_series_for_episode,
                     )
-                    return {"ok": True, "skipped": "never_policy"}
-            elif entity_type == "series":
-                ent = session.query(Series).filter(Series.id == int(entity_id)).first()
-                if ent is not None and policy_from_entity(ent) == "never":
-                    _log_reconcile_info(
-                        entity_type,
-                        title,
-                        "Skipped: series is Never",
-                        job_id=int(job.id),
-                    )
-                    return {"ok": True, "skipped": "never_policy"}
-            elif entity_type == "episode":
-                from services.source_of_truth.placeholder_policy import (
-                    episode_effective_policy,
-                    load_series_for_episode,
+
+                    ep = session.query(Episode).filter(Episode.id == int(entity_id)).first()
+                    series = None
+                    if ep is not None:
+                        _season, series = load_series_for_episode(session, ep)
+                    if ep is not None and episode_effective_policy(series=series, episode=ep)[0] == "never":
+                        _log_reconcile_info(
+                            entity_type,
+                            title,
+                            "Skipped: episode is Never",
+                            job_id=int(job.id),
+                        )
+                        return {"ok": True, "skipped": "never_policy"}
+            except Exception as never_exc:
+                logger.debug(
+                    f"entity_reconcile never-policy precheck skipped: {never_exc}",
+                    extra={"emoji_type": "debug"},
                 )
-
-                ep = session.query(Episode).filter(Episode.id == int(entity_id)).first()
-                series = None
-                if ep is not None:
-                    _season, series = load_series_for_episode(session, ep)
-                if ep is not None and episode_effective_policy(series=series, episode=ep)[0] == "never":
-                    _log_reconcile_info(
-                        entity_type,
-                        title,
-                        "Skipped: episode is Never",
-                        job_id=int(job.id),
-                    )
-                    return {"ok": True, "skipped": "never_policy"}
-        except Exception as never_exc:
-            logger.debug(
-                f"entity_reconcile never-policy precheck skipped: {never_exc}",
-                extra={"emoji_type": "debug"},
-            )
 
         from services.source_of_truth.sync_coordinator import (
             is_full_sync_active,
