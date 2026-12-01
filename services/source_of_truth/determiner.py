@@ -317,14 +317,25 @@ def _resolve_movie_determination(
     has_placeholder = bool(getattr(movie, 'has_placeholder', False))
     has_file = bool(getattr(movie, 'has_file', False))
     is_deleted = bool(getattr(movie, 'is_deleted', False))
+    effective_lookahead = lookahead_days
+    # Catalog lists may ignore Coming Soon lookahead for sourced stubs.
+    try:
+        from services.catalog_identity import is_reserved_instance_key
+        from services.catalog_sync import sourced_movie_ignores_lookahead
+
+        if is_reserved_instance_key(getattr(movie, "instance_key", None)):
+            if sourced_movie_ignores_lookahead(session, tmdbid=getattr(movie, "tmdbid", None)):
+                effective_lookahead = -1
+    except Exception:
+        effective_lookahead = lookahead_days
     base = _compute_determination(
         has_placeholder,
         has_file,
         is_deleted,
         target_date=_preferred_movie_release_date(movie),
         release_status=getattr(movie, 'radarr_release_status', None),
-        lookahead_days=lookahead_days,
-        placeholders_enabled=placeholders_enabled,
+        lookahead_days=effective_lookahead,
+        placeholders_enabled=True if effective_lookahead < 0 else placeholders_enabled,
         now_date=now_date,
     )
     if _movie_placeholder_path_drifts(movie):

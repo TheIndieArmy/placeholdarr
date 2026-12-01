@@ -41,6 +41,15 @@ class CatalogSyncBody(BaseModel):
     source_id: int | None = None
 
 
+class CatalogPreviewBody(BaseModel):
+    source_type: str = "tmdb_trending"
+    media_type: str = "movie"
+    cap_n: int = 50
+    config: dict[str, Any] = Field(default_factory=dict)
+    source_id: int | None = None
+    limit: int | None = None
+
+
 @router.get("/meta")
 def catalog_sources_meta():
     ready = svc.readiness()
@@ -99,6 +108,15 @@ def catalog_sources_run(body: CatalogSyncBody | None = None):
             "message": "Catalog sync started",
         }
     )
+
+
+@router.post("/preview")
+def catalog_sources_preview(body: CatalogPreviewBody):
+    try:
+        result = svc.preview_list(body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse(content=result)
 
 
 @router.post("/dismiss")

@@ -15,6 +15,32 @@ def test_is_unreleased_future_date():
     assert _is_unreleased({"date": "2000-01-01", "year": 2000}) is False
 
 
+def test_not_stubbed_reason_respects_lookahead_and_ignore():
+    from datetime import date
+
+    from services.catalog_sync import not_stubbed_reason_for_item
+
+    today = date(2026, 3, 28)
+    past = {"date": "2020-01-01", "year": 2020}
+    inside = {"date": "2026-04-10", "year": 2026}  # 13 days ahead
+    outside = {"date": "2026-12-16", "year": 2026}  # far future
+    no_year = {"date": None, "year": None}
+
+    with patch("services.catalog_sync._calendar_lookahead_days", return_value=30):
+        assert not_stubbed_reason_for_item(past, today=today) is None
+        assert not_stubbed_reason_for_item(inside, today=today) is None
+        assert not_stubbed_reason_for_item(outside, today=today) == "outside_lookahead"
+        assert not_stubbed_reason_for_item(outside, ignore_lookahead=True, today=today) is None
+        assert not_stubbed_reason_for_item(no_year, today=today) == "no_year"
+
+    with patch("services.catalog_sync._calendar_lookahead_days", return_value=0):
+        assert not_stubbed_reason_for_item(inside, today=today) == "outside_lookahead"
+        assert not_stubbed_reason_for_item(inside, ignore_lookahead=True, today=today) is None
+
+    with patch("services.catalog_sync._calendar_lookahead_days", return_value=-1):
+        assert not_stubbed_reason_for_item(outside, today=today) is None
+
+
 def test_fetch_trusted_rejects_sharp_drop():
     """Sharply smaller fetch must not advance prune (lock sentence 9)."""
     from services.catalog_sync import _sync_one_source
@@ -87,3 +113,31 @@ def test_prune_days_clamped():
     assert _prune_days({"prune_days": 7}) == 7
     assert _prune_days({"prune_days": 0}) == 1
     assert _prune_days({"prune_days": 999}) == 90
+
+
+def test_preview_catalog_list_dry_run_no_db_writes():
+    from services import catalog_sync as cs
+
+    fake_items = [
+        {"tmdb_id": 10, "title": "A", "year": 2020, "poster_path": "/a.jpg", "date": "2020-01-01"},
+        {"tmdb_id": 11, "title": "B", "year": 2021, "poster_path": "/b.jpg", "date": "2021-01-01"},
+    ]
+    session = MagicMock()
+    session.query.return_value.filter.return_value.all.return_value = []
+    session.query.return_value.filter.return_value.distinct.return_value.all.return_value = []
+
+    with (
+        patch.object(cs, "fetch_tmdb_items_for_params", return_value=fake_items),
+        patch.object(cs, "get_session", return_value=session),
+        patch.object(cs, "_poster_url", side_effect=lambda p: f"https://img{p}"),
+        patch.object(cs, "_dismissed_ids", return_value=set()),
+        patch.object(cs, "_arr_owns_tmdb_ids", return_value={10}),
+    ):
+        out = cs.preview_catalog_list(source_type="tmdb_trending", cap_n=50, limit=12)
+
+    assert out["ok"] is True
+    assert out["count"] == 2
+    assert out["items"][0]["stub_state"] == "arr"
+    assert out["items"][1]["stub_state"] == "pending"
+    session.commit.assert_not_called()
+    session.add.assert_not_called()

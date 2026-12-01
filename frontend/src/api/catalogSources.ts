@@ -1,5 +1,17 @@
 import { fetchJson } from "./client";
 
+export type CatalogPreviewItem = {
+  rank: number;
+  tmdb_id: number | null;
+  canonical_id?: string;
+  title: string | null;
+  year: number | null;
+  poster_url: string | null;
+  not_stubbed_reason?: string | null;
+  stub_state: string;
+  missing_since?: string | null;
+};
+
 export type CatalogSourceRow = {
   id: number;
   name: string;
@@ -12,6 +24,9 @@ export type CatalogSourceRow = {
   last_run_summary: Record<string, unknown> | null;
   created_at: string | null;
   updated_at: string | null;
+  /** First ~12 memberships for list-row filmstrip (empty until sync). */
+  preview_items?: CatalogPreviewItem[];
+  preview_source?: "membership" | "none" | "tmdb";
 };
 
 export type CatalogSourceTotals = {
@@ -161,5 +176,28 @@ export function undoDismissCatalogTitle(canonicalId: string, mediaType = "movie"
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ media_type: mediaType, canonical_id: canonicalId }),
+  });
+}
+
+export function previewCatalogSource(body: {
+  source_type: string;
+  media_type?: string;
+  cap_n?: number;
+  config?: Record<string, unknown>;
+  source_id?: number | null;
+  limit?: number;
+}) {
+  return fetchJson<{
+    ok: boolean;
+    error?: string | null;
+    items: CatalogPreviewItem[];
+    count: number;
+    cap_n?: number;
+    source?: string;
+    source_id?: number | null;
+  }>("/api/catalog-sources/preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
   });
 }

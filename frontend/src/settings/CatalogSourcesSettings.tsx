@@ -2,24 +2,27 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   createCatalogSource,
   deleteCatalogSource,
-  dismissCatalogTitle,
-  getCatalogSourceMembers,
   getCatalogSourcesMeta,
   listCatalogSources,
+  previewCatalogSource,
   removeAllCatalogSourcedStubs,
   runCatalogSourcesSync,
-  undoDismissCatalogTitle,
   updateCatalogSource,
   type CatalogLocaleOption,
-  type CatalogMemberRow,
+  type CatalogPreviewItem,
   type CatalogSourceRow,
   type CatalogSourceTotals,
   type CatalogSourceTypeOption,
 } from "../api/catalogSources";
 import { getCollectionArrAddOptions } from "../api/collections";
-import { BrandCheckbox } from "../BrandCheckbox";
-import { BrandSelect } from "../BrandSelect";
 import type { CollectionArrAddInstanceOptions } from "../types/api";
+import {
+  CatalogSourceEditor,
+  defaultArrTagForName,
+  listArrComplete,
+  parseListConfig,
+} from "./CatalogSourceEditor";
+import { CatalogListRowFilmstrip } from "./CatalogListRowFilmstrip";
 
 export const CATALOG_SOURCES_ARR_JSON_KEYS = [
   "CATALOG_RADARR_ADD_TARGET_JSON",
@@ -32,32 +35,8 @@ export const CATALOG_SOURCES_CUSTOM_PANEL_KEYS = new Set<string>([
   "CATALOG_PRUNE_HYSTERESIS_DAYS",
 ]);
 
-type ListConfig = {
-  region: string;
-  original_language: string;
-  arr_instance_key: string;
-  quality_profile_id: number;
-  root_folder_path: string;
-  arr_tag: string;
-  prune_days: number;
-};
-
 function normalizePath(path: string): string {
   return path.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-}
-
-function slugifyListName(name: string): string {
-  const slug = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 48);
-  return slug || "list";
-}
-
-function defaultArrTagForName(name: string): string {
-  return `placeholdarr-${slugifyListName(name)}`;
 }
 
 function destLooksLikeRealLibrary(dest: string, values: Record<string, unknown>): boolean {
@@ -77,40 +56,6 @@ function destLooksLikeRealLibrary(dest: string, values: Record<string, unknown>)
     return false;
   }
   return false;
-}
-
-function parseListConfig(
-  raw: Record<string, unknown> | undefined | null,
-  fallbackName = "",
-): ListConfig {
-  const cfg = raw && typeof raw === "object" ? raw : {};
-  const qpRaw = cfg.quality_profile_id;
-  const qp =
-    qpRaw === null || qpRaw === undefined || qpRaw === "" || qpRaw === 0 || qpRaw === "0"
-      ? 0
-      : Number(qpRaw);
-  let prune = 7;
-  try {
-    prune = Number(cfg.prune_days ?? 7);
-  } catch {
-    prune = 7;
-  }
-  if (!Number.isFinite(prune)) prune = 7;
-  prune = Math.max(1, Math.min(90, Math.trunc(prune)));
-  const tag = String(cfg.arr_tag ?? "").trim() || defaultArrTagForName(fallbackName);
-  return {
-    region: String(cfg.region ?? "ALL").trim().toUpperCase() || "ALL",
-    original_language: String(cfg.original_language ?? "").trim().toLowerCase(),
-    arr_instance_key: String(cfg.arr_instance_key ?? "").trim(),
-    quality_profile_id: Number.isFinite(qp) && qp > 0 ? Math.trunc(qp) : 0,
-    root_folder_path: String(cfg.root_folder_path ?? "").trim(),
-    arr_tag: tag,
-    prune_days: prune,
-  };
-}
-
-function listArrComplete(cfg: ListConfig): boolean {
-  return Boolean(cfg.arr_instance_key) && cfg.quality_profile_id > 0 && Boolean(cfg.root_folder_path);
 }
 
 function TotalsStrip(props: { totals: CatalogSourceTotals | null }) {
@@ -141,306 +86,8 @@ function TotalsStrip(props: { totals: CatalogSourceTotals | null }) {
   );
 }
 
-const inputClass =
-  "w-full rounded-lg border border-[#424753]/55 bg-[#0b111b] px-3 py-2 text-[14px] text-slate-200 outline-none focus:border-[color:var(--brand-accent)]";
 const btnSecondaryClass =
   "rounded-lg border border-[#424753]/60 px-3 py-2 text-[13px] font-headline uppercase tracking-wider text-white/70 hover:text-white disabled:cursor-not-allowed disabled:opacity-50";
-
-function ListEditorModal(props: {
-  sourceTypes: CatalogSourceTypeOption[];
-  regionOptions: CatalogLocaleOption[];
-  languageOptions: CatalogLocaleOption[];
-  instances: CollectionArrAddInstanceOptions[];
-  instancesLoading?: boolean;
-  initial?: CatalogSourceRow | null;
-  busy?: boolean;
-  accentHex?: string;
-  onCancel: () => void;
-  onSave: (payload: {
-    name: string;
-    source_type: string;
-    enabled: boolean;
-    cap_n: number;
-    config: ListConfig;
-  }) => void;
-}) {
-  const accent = props.accentHex || "var(--brand-accent)";
-  const initialCfg = parseListConfig(props.initial?.config, props.initial?.name || "");
-  const [name, setName] = useState(props.initial?.name ?? "");
-  const [sourceType, setSourceType] = useState(props.initial?.source_type ?? "tmdb_trending");
-  const [enabled, setEnabled] = useState(props.initial?.enabled ?? true);
-  const [capN, setCapN] = useState(String(props.initial?.cap_n ?? 50));
-  const [region, setRegion] = useState(initialCfg.region);
-  const [language, setLanguage] = useState(initialCfg.original_language);
-  const [instanceKey, setInstanceKey] = useState(initialCfg.arr_instance_key);
-  const [qualityProfileId, setQualityProfileId] = useState(initialCfg.quality_profile_id);
-  const [rootFolder, setRootFolder] = useState(initialCfg.root_folder_path);
-  const [arrTag, setArrTag] = useState(initialCfg.arr_tag);
-  const [tagTouched, setTagTouched] = useState(Boolean(props.initial));
-  const [pruneDays, setPruneDays] = useState(String(initialCfg.prune_days));
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !props.busy) props.onCancel();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [props.busy, props.onCancel]);
-
-  const selectedInstance = props.instances.find((i) => i.instance_key === instanceKey);
-  const draftConfig: ListConfig = {
-    region: region || "ALL",
-    original_language: language,
-    arr_instance_key: instanceKey,
-    quality_profile_id: qualityProfileId,
-    root_folder_path: rootFolder,
-    arr_tag: arrTag.trim() || defaultArrTagForName(name),
-    prune_days: Math.max(1, Math.min(90, Number(pruneDays) || 7)),
-  };
-  const canSave = Boolean(name.trim()) && listArrComplete(draftConfig);
-
-  return (
-    <div
-      className="fixed inset-0 z-[80] flex items-center justify-center bg-black/70 backdrop-blur-sm px-4 py-6"
-      onClick={(event) => {
-        if (event.target === event.currentTarget && !props.busy) props.onCancel();
-      }}
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="catalog-list-editor-title"
-        className="w-full max-w-lg max-h-[min(90vh,760px)] overflow-y-auto rounded-xl border border-[#424753]/40 bg-[#171c22] shadow-lg shadow-black/30"
-      >
-        <div className="px-5 py-4 border-b border-[#424753]/30">
-          <h3 id="catalog-list-editor-title" className="text-[18px] font-bold font-headline text-white">
-            {props.initial ? "Edit list" : "Add list"}
-          </h3>
-          <p className="mt-1 text-[14px] text-slate-400">
-            Set the TMDB list, how many titles to keep, region and language, and which Radarr instance receives adds
-            from this list.
-          </p>
-        </div>
-
-        <div className="px-5 py-4 space-y-3">
-          <label className="block space-y-1">
-            <span className="text-[12px] uppercase tracking-widest text-slate-500">List type</span>
-            <BrandSelect
-              fullWidth
-              disabled={props.busy}
-              value={sourceType}
-              options={props.sourceTypes.map((t) => ({ value: t.value, label: t.label }))}
-              onChange={setSourceType}
-              ariaLabel="List type"
-            />
-          </label>
-          <label className="block space-y-1">
-            <span className="text-[12px] uppercase tracking-widest text-slate-500">Name</span>
-            <input
-              className={inputClass}
-              value={name}
-              disabled={props.busy}
-              onChange={(e) => {
-                const next = e.target.value;
-                setName(next);
-                if (!tagTouched) setArrTag(defaultArrTagForName(next));
-              }}
-              placeholder="e.g. Trending movies"
-            />
-          </label>
-          <label className="block space-y-1">
-            <span className="text-[12px] uppercase tracking-widest text-slate-500">How many titles</span>
-            <input
-              className={inputClass}
-              type="number"
-              min={1}
-              max={500}
-              value={capN}
-              disabled={props.busy}
-              onChange={(e) => setCapN(e.target.value)}
-            />
-          </label>
-
-          <div className="grid gap-3 sm:grid-cols-2">
-            <label className="block space-y-1">
-              <span className="text-[12px] uppercase tracking-widest text-slate-500">Region</span>
-              <BrandSelect
-                fullWidth
-                disabled={props.busy}
-                value={region}
-                options={
-                  props.regionOptions.length
-                    ? props.regionOptions
-                    : [
-                        { value: "ALL", label: "All regions" },
-                        { value: "US", label: "United States (US)" },
-                      ]
-                }
-                onChange={setRegion}
-                ariaLabel="TMDB region"
-              />
-            </label>
-            <label className="block space-y-1">
-              <span className="text-[12px] uppercase tracking-widest text-slate-500">Original language</span>
-              <BrandSelect
-                fullWidth
-                disabled={props.busy}
-                value={language}
-                options={
-                  props.languageOptions.length
-                    ? props.languageOptions
-                    : [{ value: "", label: "All languages" }]
-                }
-                onChange={setLanguage}
-                ariaLabel="Original language"
-              />
-            </label>
-          </div>
-
-          <div className="rounded-lg border border-[#424753]/35 bg-[#0f1419]/60 px-3 py-3 space-y-3">
-            <div>
-              <div className="text-[12px] uppercase tracking-widest text-slate-500">Radarr for this list</div>
-              <p className="text-[12px] text-slate-500 mt-1">
-                Required. Playing a title from this list monitors it on this instance and starts a search. Adding from
-                the Library uses the same instance unmonitored, without searching, unless you choose otherwise.
-              </p>
-            </div>
-            {props.instancesLoading ? (
-              <p className="text-[13px] text-slate-500">Loading Radarr options…</p>
-            ) : props.instances.length === 0 ? (
-              <p className="text-[13px] text-red-400">
-                No Radarr instances configured. Add one under ARR Integrations before saving this list.
-              </p>
-            ) : (
-              <>
-                <label className="block space-y-1">
-                  <span className="text-[12px] uppercase tracking-widest text-slate-500">Instance</span>
-                  <BrandSelect
-                    fullWidth
-                    disabled={props.busy}
-                    value={instanceKey}
-                    options={props.instances.map((i) => ({
-                      value: i.instance_key,
-                      label: i.label || i.instance_key,
-                    }))}
-                    onChange={(value) => {
-                      setInstanceKey(value);
-                      setQualityProfileId(0);
-                      setRootFolder("");
-                    }}
-                    ariaLabel="List Radarr instance"
-                  />
-                </label>
-                {instanceKey && selectedInstance ? (
-                  <>
-                    <label className="block space-y-1">
-                      <span className="text-[12px] uppercase tracking-widest text-slate-500">Quality profile</span>
-                      <BrandSelect
-                        fullWidth
-                        disabled={props.busy}
-                        value={qualityProfileId > 0 ? String(qualityProfileId) : ""}
-                        options={selectedInstance.quality_profiles.map((p) => ({
-                          value: String(p.id),
-                          label: p.name,
-                        }))}
-                        onChange={(value) => setQualityProfileId(value ? Number(value) : 0)}
-                        ariaLabel="List Radarr quality profile"
-                      />
-                    </label>
-                    <label className="block space-y-1">
-                      <span className="text-[12px] uppercase tracking-widest text-slate-500">Root folder</span>
-                      <BrandSelect
-                        fullWidth
-                        disabled={props.busy}
-                        value={rootFolder}
-                        options={selectedInstance.root_folders.map((r) => ({
-                          value: r.path,
-                          label: r.path,
-                        }))}
-                        onChange={setRootFolder}
-                        ariaLabel="List Radarr root folder"
-                      />
-                    </label>
-                  </>
-                ) : null}
-              </>
-            )}
-          </div>
-
-          <label className="block space-y-1">
-            <span className="text-[12px] uppercase tracking-widest text-slate-500">Radarr tag on add</span>
-            <input
-              className={inputClass}
-              value={arrTag}
-              disabled={props.busy}
-              onChange={(e) => {
-                setTagTouched(true);
-                setArrTag(e.target.value);
-              }}
-              placeholder={defaultArrTagForName(name || "list")}
-            />
-            <span className="text-[12px] text-slate-500">
-              Applied in Radarr when titles from this list are added. Defaults to placeholdarr- plus the list name.
-            </span>
-          </label>
-
-          <label className="block space-y-1">
-            <span className="text-[12px] uppercase tracking-widest text-slate-500">
-              Keep leftover titles for (days)
-            </span>
-            <input
-              className={inputClass}
-              type="number"
-              min={1}
-              max={90}
-              value={pruneDays}
-              disabled={props.busy}
-              onChange={(e) => setPruneDays(e.target.value)}
-            />
-            <span className="text-[12px] text-slate-500">
-              When a title drops off this list, wait this many days (and at least two successful syncs) before removing
-              its sourced placeholder. Turning the list off or hiding a title still cleans up right away.
-            </span>
-          </label>
-
-          <label className="flex items-center gap-2 text-[14px] text-slate-200">
-            <BrandCheckbox
-              checked={enabled}
-              size="sm"
-              disabled={props.busy}
-              ariaLabel="List enabled"
-              onChange={(checked) => setEnabled(checked)}
-            />
-            Enabled
-          </label>
-        </div>
-
-        <div className="px-5 py-4 flex flex-wrap justify-end gap-3 border-t border-[#424753]/30">
-          <button type="button" className={btnSecondaryClass} disabled={props.busy} onClick={props.onCancel}>
-            Cancel
-          </button>
-          <button
-            type="button"
-            className="rounded-lg px-4 py-2 text-[13px] font-headline uppercase tracking-wider text-white/90 disabled:cursor-not-allowed disabled:opacity-50"
-            style={{ backgroundColor: `${accent}26`, border: `1px solid ${accent}66` }}
-            disabled={props.busy || !canSave}
-            onClick={() =>
-              props.onSave({
-                name: name.trim(),
-                source_type: sourceType,
-                enabled,
-                cap_n: Math.max(1, Math.min(500, Number(capN) || 50)),
-                config: draftConfig,
-              })
-            }
-          >
-            {props.initial ? "Save list" : "Add list"}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
 
 function listSummaryLine(s: CatalogSourceRow): string {
   const cfg = parseListConfig(s.config, s.name);
@@ -454,8 +101,140 @@ function listSummaryLine(s: CatalogSourceRow): string {
   if (cfg.arr_instance_key) bits.push(cfg.arr_instance_key);
   if (cfg.arr_tag) bits.push(cfg.arr_tag);
   bits.push(`${cfg.prune_days}d`);
+  if (cfg.ignore_lookahead) bits.push("ignore lookahead");
   bits.push("movies");
   return bits.join(" · ");
+}
+
+function CatalogSourceListRow(props: {
+  source: CatalogSourceRow;
+  enabled: boolean;
+  busy: boolean;
+  syncRunning: boolean;
+  /** Extra gate for Run (e.g. missing dest folder). Edit/Delete stay on `enabled`. */
+  runDisabled?: boolean;
+  onEdit: () => void;
+  onRun: () => void;
+  onDelete: () => void;
+}) {
+  const s = props.source;
+  const cfg = parseListConfig(s.config, s.name);
+  const incomplete = !listArrComplete(cfg);
+  const membership = s.preview_items || [];
+  const [liveItems, setLiveItems] = useState<CatalogPreviewItem[]>([]);
+  const [liveLoading, setLiveLoading] = useState(false);
+  const needLive = membership.length === 0;
+  const region = cfg.region;
+  const originalLanguage = cfg.original_language;
+
+  useEffect(() => {
+    if (!needLive) {
+      setLiveItems([]);
+      return;
+    }
+    let cancelled = false;
+    setLiveLoading(true);
+    void previewCatalogSource({
+      source_type: s.source_type,
+      cap_n: s.cap_n,
+      config: {
+        region,
+        original_language: originalLanguage,
+      },
+      source_id: s.id,
+      limit: 12,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        setLiveItems(res.ok ? res.items || [] : []);
+      })
+      .catch(() => {
+        if (!cancelled) setLiveItems([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLiveLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [needLive, s.id, s.source_type, s.cap_n, region, originalLanguage]);
+
+  const filmstripItems = membership.length ? membership : liveItems;
+
+  return (
+    <div className="rounded-lg border border-[#424753]/35 bg-[#0f1419]/80 px-4 py-3 space-y-2">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <button
+            type="button"
+            className="text-left text-[15px] text-slate-100 font-medium truncate hover:text-white"
+            disabled={!props.enabled || props.busy}
+            onClick={props.onEdit}
+          >
+            {s.name}
+          </button>
+          <div className="text-[12px] text-slate-500 mt-0.5 truncate">{listSummaryLine(s)}</div>
+          {s.last_run_at ? (
+            <div className="text-[12px] text-slate-500 mt-0.5">
+              Last sync {new Date(s.last_run_at).toLocaleString()}
+              {s.last_run_summary && typeof s.last_run_summary.members === "number"
+                ? ` · ${s.last_run_summary.members} on list`
+                : ""}
+            </div>
+          ) : null}
+          {incomplete ? (
+            <div className="text-[12px] text-yellow-300/90 mt-1">
+              Needs a Radarr instance, quality profile, and root folder.
+            </div>
+          ) : null}
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            className={btnSecondaryClass}
+            disabled={!props.enabled || props.busy}
+            onClick={props.onEdit}
+          >
+            Edit
+          </button>
+          <button
+            type="button"
+            className={btnSecondaryClass}
+            disabled={
+              !props.enabled || props.busy || props.syncRunning || props.runDisabled || incomplete
+            }
+            onClick={props.onRun}
+          >
+            Run
+          </button>
+          <button
+            type="button"
+            className={btnSecondaryClass}
+            disabled={!props.enabled || props.busy}
+            onClick={props.onDelete}
+          >
+            Delete
+          </button>
+        </div>
+      </div>
+      <CatalogListRowFilmstrip
+        items={filmstripItems}
+        loading={needLive && liveLoading}
+        emptyHint={
+          needLive && !liveLoading
+            ? "No preview yet. Open the list or run sync after TMDB is configured."
+            : undefined
+        }
+        posterWidth={40}
+        maxItems={12}
+      />
+      {!needLive ? (
+        <p className="text-[11px] text-slate-600">From last sync · solid green = in Radarr · dashed = skipped / leaving</p>
+      ) : liveItems.length ? (
+        <p className="text-[11px] text-slate-600">Live TMDB preview until the first sync</p>
+      ) : null}
+    </div>
+  );
 }
 
 export function CatalogSourcesSettings(props: {
@@ -477,11 +256,7 @@ export function CatalogSourcesSettings(props: {
   const [instancesLoading, setInstancesLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [editor, setEditor] = useState<"add" | CatalogSourceRow | null>(null);
-  const [previewSource, setPreviewSource] = useState<CatalogSourceRow | null>(null);
-  const [previewMembers, setPreviewMembers] = useState<CatalogMemberRow[]>([]);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [runAvailable, setRunAvailable] = useState(false);
+  const [editing, setEditing] = useState<"add" | CatalogSourceRow | null>(null);
   const [syncRunning, setSyncRunning] = useState(false);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const destSeededRef = useRef(false);
@@ -499,7 +274,6 @@ export function CatalogSourcesSettings(props: {
       setSources(list.sources || []);
       setRegionOptions(meta.region_options || meta.readiness?.region_options || []);
       setLanguageOptions(meta.language_options || meta.readiness?.language_options || []);
-      setRunAvailable(Boolean(meta.readiness?.run_available));
       setSyncRunning(Boolean(meta.readiness?.sync_running));
 
       if (!destSeededRef.current) {
@@ -527,6 +301,14 @@ export function CatalogSourcesSettings(props: {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // Refresh lists/totals when enable/dest change (e.g. after Save Settings).
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void refresh();
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [enabled, dest, refresh]);
 
   useEffect(() => {
     let cancelled = false;
@@ -556,6 +338,98 @@ export function CatalogSourcesSettings(props: {
     }
   }, [props.values.CATALOG_SOURCED_DEST_FOLDER, props.values.MOVIE_LIBRARY_FOLDER, props.onChange]);
 
+  // Keep editing row fresh after refresh
+  useEffect(() => {
+    if (editing && typeof editing === "object") {
+      const next = sources.find((s) => s.id === editing.id);
+      if (next) setEditing(next);
+    }
+  }, [sources]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const hasArrList = sources.some((s) => listArrComplete(parseListConfig(s.config, s.name)));
+  // Match server readiness using current form values so Save Settings unlocks Run without a reload.
+  const formRunAvailable = enabled && Boolean(dest) && (sources.length === 0 || hasArrList);
+  const canRunOverview = formRunAvailable && sources.length > 0 && !busy && !syncRunning;
+
+  if (editing !== null) {
+    const initial = editing === "add" ? null : editing;
+    return (
+      <div className={`space-y-4 ${enabled ? "" : "opacity-90"}`}>
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setEditing(null)}
+            className="material-symbols-outlined text-slate-400 hover:text-white transition-colors"
+            style={{ fontSize: 22 }}
+            title="Back to catalog sources"
+            disabled={busy}
+          >
+            arrow_back
+          </button>
+          <div>
+            <h2 className="text-[24px] font-black tracking-tight font-headline text-white">
+              {editing === "add" ? "New list" : `Edit: ${editing.name}`}
+            </h2>
+            <p className="text-[13px] text-slate-500 mt-0.5">
+              Set the TMDB list and Radarr target. Preview updates as you change filters.
+            </p>
+          </div>
+        </div>
+        {actionMsg ? <p className="text-[13px] text-slate-300">{actionMsg}</p> : null}
+        <CatalogSourceEditor
+          sourceTypes={sourceTypes.length ? sourceTypes : [{ value: "tmdb_trending", label: "TMDB Trending" }]}
+          regionOptions={regionOptions}
+          languageOptions={languageOptions}
+          instances={instances}
+          instancesLoading={instancesLoading}
+          initial={initial}
+          busy={busy}
+          accentHex={props.accentHex}
+          runDisabled={syncRunning || !formRunAvailable}
+          onCancel={() => setEditing(null)}
+          onRun={
+            initial
+              ? async () => {
+                  setBusy(true);
+                  setActionMsg(null);
+                  try {
+                    await runCatalogSourcesSync(initial.id);
+                    setActionMsg(`Sync started for ${initial.name}.`);
+                    window.setTimeout(() => {
+                      void refresh();
+                    }, 4000);
+                  } catch (e) {
+                    setActionMsg(e instanceof Error ? e.message : "Sync failed to start");
+                  } finally {
+                    setBusy(false);
+                  }
+                }
+              : undefined
+          }
+          onSave={async (payload) => {
+            setBusy(true);
+            setActionMsg(null);
+            try {
+              if (editing === "add") {
+                await createCatalogSource(payload);
+                setActionMsg("List added.");
+              } else if (editing && typeof editing === "object") {
+                await updateCatalogSource(editing.id, payload);
+                setActionMsg("List saved.");
+              }
+              setEditing(null);
+              await refresh();
+            } catch (e) {
+              setActionMsg(e instanceof Error ? e.message : "Save failed");
+            } finally {
+              setBusy(false);
+            }
+          }}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className={`space-y-6 ${enabled ? "" : "opacity-90"}`}>
       {props.fieldsSlot}
@@ -573,7 +447,7 @@ export function CatalogSourcesSettings(props: {
           <button
             type="button"
             className={btnSecondaryClass}
-            disabled={!enabled || !runAvailable || busy || syncRunning || sources.length === 0}
+            disabled={!canRunOverview}
             onClick={async () => {
               setBusy(true);
               setActionMsg(null);
@@ -605,15 +479,15 @@ export function CatalogSourcesSettings(props: {
           <div>
             <div className="text-[13px] font-headline uppercase tracking-widest text-slate-400">Lists</div>
             <p className="text-[13px] text-slate-500 mt-1">
-              Each list keeps its true top N titles (including ones already in Radarr). Pick a Radarr instance, tag, and
-              leftover days per list.
+              Each list keeps its true top N titles (including ones already in Radarr). Open a list to edit filters and
+              see a live poster preview.
             </p>
           </div>
           <button
             type="button"
             className={btnSecondaryClass}
             disabled={!enabled || busy}
-            onClick={() => setEditor("add")}
+            onClick={() => setEditing("add")}
           >
             Add list
           </button>
@@ -627,114 +501,52 @@ export function CatalogSourcesSettings(props: {
             No lists yet. Add TMDB Trending or Popular to get started.
           </div>
         ) : (
-          <div className="space-y-2">
-            {sources.map((s) => {
-              const cfg = parseListConfig(s.config, s.name);
-              const incomplete = !listArrComplete(cfg);
-              return (
-                <div
-                  key={s.id}
-                  className="rounded-lg border border-[#424753]/35 bg-[#0f1419]/80 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
-                >
-                  <div className="min-w-0">
-                    <div className="text-[15px] text-slate-100 font-medium truncate">{s.name}</div>
-                    <div className="text-[12px] text-slate-500 mt-0.5 truncate">{listSummaryLine(s)}</div>
-                    {s.last_run_at ? (
-                      <div className="text-[12px] text-slate-500 mt-0.5">
-                        Last sync {new Date(s.last_run_at).toLocaleString()}
-                        {s.last_run_summary && typeof s.last_run_summary.members === "number"
-                          ? ` · ${s.last_run_summary.members} on list`
-                          : ""}
-                      </div>
-                    ) : null}
-                    {incomplete ? (
-                      <div className="text-[12px] text-yellow-300/90 mt-1">
-                        Needs a Radarr instance, quality profile, and root folder.
-                      </div>
-                    ) : null}
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      className={btnSecondaryClass}
-                      disabled={!enabled || busy}
-                      onClick={() => setEditor(s)}
-                    >
-                      Edit
-                    </button>
-                    <button
-                      type="button"
-                      className={btnSecondaryClass}
-                      disabled={!enabled || busy}
-                      onClick={async () => {
-                        setPreviewSource(s);
-                        setPreviewLoading(true);
-                        setPreviewMembers([]);
-                        try {
-                          const data = await getCatalogSourceMembers(s.id);
-                          setPreviewMembers(data.members || []);
-                        } catch (e) {
-                          setActionMsg(e instanceof Error ? e.message : "Could not load membership");
-                          setPreviewSource(null);
-                        } finally {
-                          setPreviewLoading(false);
-                        }
-                      }}
-                    >
-                      Preview
-                    </button>
-                    <button
-                      type="button"
-                      className={btnSecondaryClass}
-                      disabled={!enabled || busy || syncRunning || incomplete}
-                      onClick={async () => {
-                        setBusy(true);
-                        setActionMsg(null);
-                        try {
-                          await runCatalogSourcesSync(s.id);
-                          setActionMsg(`Sync started for ${s.name}.`);
-                          window.setTimeout(() => {
-                            void refresh();
-                          }, 4000);
-                        } catch (e) {
-                          setActionMsg(e instanceof Error ? e.message : "Sync failed to start");
-                        } finally {
-                          setBusy(false);
-                        }
-                      }}
-                    >
-                      Run
-                    </button>
-                    <button
-                      type="button"
-                      className={btnSecondaryClass}
-                      disabled={!enabled || busy}
-                      onClick={async () => {
-                        if (
-                          !window.confirm(
-                            `Delete “${s.name}”? Titles that only belonged to this list will leave the overview.`,
-                          )
-                        ) {
-                          return;
-                        }
-                        setBusy(true);
-                        try {
-                          await deleteCatalogSource(s.id);
-                          setActionMsg(`Deleted ${s.name}.`);
-                          await refresh();
-                        } catch (e) {
-                          setActionMsg(e instanceof Error ? e.message : "Delete failed");
-                        } finally {
-                          setBusy(false);
-                        }
-                      }}
-                    >
-                      Delete
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
+          <div className="space-y-3">
+            {sources.map((s) => (
+              <CatalogSourceListRow
+                key={s.id}
+                source={s}
+                enabled={enabled}
+                busy={busy}
+                syncRunning={syncRunning}
+                runDisabled={!formRunAvailable}
+                onEdit={() => setEditing(s)}
+                onRun={async () => {
+                  setBusy(true);
+                  setActionMsg(null);
+                  try {
+                    await runCatalogSourcesSync(s.id);
+                    setActionMsg(`Sync started for ${s.name}.`);
+                    window.setTimeout(() => {
+                      void refresh();
+                    }, 4000);
+                  } catch (e) {
+                    setActionMsg(e instanceof Error ? e.message : "Sync failed to start");
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                onDelete={async () => {
+                  if (
+                    !window.confirm(
+                      `Delete “${s.name}”? Titles that only belonged to this list will leave the overview.`,
+                    )
+                  ) {
+                    return;
+                  }
+                  setBusy(true);
+                  try {
+                    await deleteCatalogSource(s.id);
+                    setActionMsg(`Deleted ${s.name}.`);
+                    await refresh();
+                  } catch (e) {
+                    setActionMsg(e instanceof Error ? e.message : "Delete failed");
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              />
+            ))}
           </div>
         )}
       </div>
@@ -778,144 +590,9 @@ export function CatalogSourcesSettings(props: {
           Remove all sourced placeholders…
         </button>
       </div>
-
-      {previewSource ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div className="w-full max-w-2xl max-h-[85vh] overflow-hidden rounded-xl border border-[#424753]/50 bg-[#12161c] shadow-xl flex flex-col">
-            <div className="px-4 py-3 border-b border-[#424753]/40 flex items-center justify-between gap-2">
-              <div>
-                <div className="text-[15px] font-medium text-slate-100">{previewSource.name}</div>
-                <div className="text-[12px] text-slate-500">Membership preview (exact top N)</div>
-              </div>
-              <button
-                type="button"
-                className={btnSecondaryClass}
-                onClick={() => {
-                  setPreviewSource(null);
-                  setPreviewMembers([]);
-                }}
-              >
-                Close
-              </button>
-            </div>
-            <div className="overflow-y-auto px-4 py-3 space-y-2">
-              {previewLoading ? (
-                <p className="text-[13px] text-slate-500">Loading…</p>
-              ) : previewMembers.length === 0 ? (
-                <p className="text-[13px] text-slate-500">No membership yet. Run sync for this list first.</p>
-              ) : (
-                previewMembers.map((m) => {
-                  const stateLabel =
-                    m.stub_state === "arr"
-                      ? "In Radarr"
-                      : m.stub_state === "sourced"
-                        ? "Placeholder"
-                        : m.stub_state === "not_stubbed"
-                          ? m.not_stubbed_reason || "Skipped"
-                          : m.stub_state === "leaving"
-                            ? "Leaving"
-                            : m.stub_state;
-                  return (
-                    <div
-                      key={m.id}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#424753]/30 px-3 py-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="text-[14px] text-slate-100 truncate">
-                          #{m.rank} {m.title || m.canonical_id}
-                          {m.year ? ` (${m.year})` : ""}
-                        </div>
-                        <div className="text-[12px] text-slate-500">{stateLabel}</div>
-                      </div>
-                      <div className="flex gap-2">
-                        {m.not_stubbed_reason === "dismissed" ? (
-                          <button
-                            type="button"
-                            className={btnSecondaryClass}
-                            disabled={busy}
-                            onClick={async () => {
-                              setBusy(true);
-                              try {
-                                await undoDismissCatalogTitle(m.canonical_id);
-                                const data = await getCatalogSourceMembers(previewSource.id);
-                                setPreviewMembers(data.members || []);
-                                setActionMsg("Unhid title. Run sync to restore a placeholder if needed.");
-                              } catch (e) {
-                                setActionMsg(e instanceof Error ? e.message : "Undo failed");
-                              } finally {
-                                setBusy(false);
-                              }
-                            }}
-                          >
-                            Undo hide
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className={btnSecondaryClass}
-                            disabled={busy}
-                            onClick={async () => {
-                              if (!window.confirm(`Hide “${m.title || m.canonical_id}” from all catalog lists?`)) {
-                                return;
-                              }
-                              setBusy(true);
-                              try {
-                                await dismissCatalogTitle(m.canonical_id);
-                                const data = await getCatalogSourceMembers(previewSource.id);
-                                setPreviewMembers(data.members || []);
-                                await refresh();
-                              } catch (e) {
-                                setActionMsg(e instanceof Error ? e.message : "Hide failed");
-                              } finally {
-                                setBusy(false);
-                              }
-                            }}
-                          >
-                            Hide
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {editor === "add" || (editor && typeof editor === "object") ? (
-        <ListEditorModal
-          sourceTypes={sourceTypes.length ? sourceTypes : [{ value: "tmdb_trending", label: "TMDB Trending" }]}
-          regionOptions={regionOptions}
-          languageOptions={languageOptions}
-          instances={instances}
-          instancesLoading={instancesLoading}
-          initial={editor === "add" ? null : editor}
-          busy={busy}
-          accentHex={props.accentHex}
-          onCancel={() => setEditor(null)}
-          onSave={async (payload) => {
-            setBusy(true);
-            setActionMsg(null);
-            try {
-              if (editor === "add") {
-                await createCatalogSource(payload);
-                setActionMsg("List added.");
-              } else if (editor && typeof editor === "object") {
-                await updateCatalogSource(editor.id, payload);
-                setActionMsg("List saved.");
-              }
-              setEditor(null);
-              await refresh();
-            } catch (e) {
-              setActionMsg(e instanceof Error ? e.message : "Save failed");
-            } finally {
-              setBusy(false);
-            }
-          }}
-        />
-      ) : null}
     </div>
   );
 }
+
+// Re-export for any callers that imported slug helper from this module
+export { defaultArrTagForName };

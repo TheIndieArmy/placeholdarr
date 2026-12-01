@@ -61,34 +61,39 @@ def _prune_days(config: Any) -> int:
     return max(1, min(90, days))
 
 
-def _fetch_source_items(source: CatalogSource) -> list[dict[str, Any]]:
-    """Return normalized TMDB items (may be longer than cap; caller slices)."""
+def fetch_tmdb_items_for_params(
+    *,
+    source_type: str,
+    cap_n: int,
+    config: dict[str, Any] | None = None,
+    media_type: str = "movie",
+) -> list[dict[str, Any]]:
+    """Return normalized TMDB items (may be longer than cap; caller slices). No DB writes."""
     from services import tmdb_client
 
     if not tmdb_client.tmdb_configured():
         raise RuntimeError("TMDB is not configured")
 
-    media_type = str(source.media_type or "movie").strip().lower()
-    if media_type != "movie":
+    mt = str(media_type or "movie").strip().lower()
+    if mt != "movie":
         raise RuntimeError("Only movie sources are supported in v1")
 
-    cfg = source.config if isinstance(source.config, dict) else {}
-    cap = max(1, min(int(source.cap_n or 50), 500))
+    cfg = config if isinstance(config, dict) else {}
+    cap = max(1, min(int(cap_n or 50), 500))
     # Over-fetch slightly so language filter can still fill top N when possible.
     fetch_limit = min(500, max(cap * 3, cap + 40))
     region = str(cfg.get("region") or "ALL").strip().upper() or "ALL"
     lang = str(cfg.get("original_language") or "").strip().lower()
-    source_type = str(source.source_type or "tmdb_trending").strip().lower()
+    st = str(source_type or "tmdb_trending").strip().lower()
 
-    if source_type == "tmdb_trending":
+    if st == "tmdb_trending":
         window = str(cfg.get("window") or "week").strip().lower()
         if window not in ("day", "week"):
             window = "week"
         items = tmdb_client.fetch_trending("movie", window=window, limit=fetch_limit)
-    elif source_type == "tmdb_popular":
+    elif st == "tmdb_popular":
         items = tmdb_client.fetch_popular("movie", limit=fetch_limit)
         if region and region != "ALL":
-            # Re-fetch with region via discover-style popular path when possible.
             try:
                 items = tmdb_client._fetch_paged(  # noqa: SLF001
                     "/movie/popular",
@@ -98,7 +103,7 @@ def _fetch_source_items(source: CatalogSource) -> list[dict[str, Any]]:
                 )
             except Exception:
                 pass
-    elif source_type == "tmdb_discover":
+    elif st == "tmdb_discover":
         watch_region = None if region == "ALL" else region
         items = tmdb_client.fetch_discover(
             "movie",
@@ -107,34 +112,246 @@ def _fetch_source_items(source: CatalogSource) -> list[dict[str, Any]]:
             limit=fetch_limit,
         )
     else:
-        raise RuntimeError(f"Unsupported source_type: {source_type}")
+        raise RuntimeError(f"Unsupported source_type: {st}")
 
     if lang:
         filtered = [it for it in items if str(it.get("original_language") or "").lower() == lang]
-        # Prefer filtered order; if empty keep unfiltered so sync still records a fetch.
         if filtered:
             items = filtered
     return items
 
 
-def _is_unreleased(item: dict[str, Any]) -> bool:
-    today = date.today()
+def _fetch_source_items(source: CatalogSource) -> list[dict[str, Any]]:
+    cfg = source.config if isinstance(source.config, dict) else {}
+    return fetch_tmdb_items_for_params(
+        source_type=str(source.source_type or "tmdb_trending"),
+        cap_n=int(source.cap_n or 50),
+        config=cfg,
+        media_type=str(source.media_type or "movie"),
+    )
+
+
+def preview_catalog_list(
+    *,
+    source_type: str,
+    cap_n: int = 50,
+    config: dict[str, Any] | None = None,
+    source_id: int | None = None,
+    limit: int | None = None,
+    media_type: str = "movie",
+) -> dict[str, Any]:
+    """Dry-run ranked preview (TMDB). Optionally annotate with DB membership/Arr state."""
+    cfg = config if isinstance(config, dict) else {}
+    cap = max(1, min(int(cap_n or 50), 500))
+    lim = max(1, min(int(limit if limit is not None else cap), 500))
+    try:
+        raw = fetch_tmdb_items_for_params(
+            source_type=source_type,
+            cap_n=cap,
+            config=cfg,
+            media_type=media_type,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "items": [], "count": 0, "source": "tmdb"}
+
+    window = raw[:cap][:lim]
+    ignore_lookahead = _list_ignores_lookahead(cfg)
+    dismissed: set[str] = set()
+    arr_owned: set[int] = set()
+    sourced: set[int] = set()
+    member_by_cid: dict[str, Any] = {}
+    session = get_session()
+    try:
+        dismissed = _dismissed_ids(session, "movie")
+        tmdb_ids = {int(it.get("tmdb_id") or 0) for it in window if int(it.get("tmdb_id") or 0)}
+        if tmdb_ids:
+            arr_owned = _arr_owns_tmdb_ids(session, tmdb_ids)
+            reserved = reserved_instance_keys_for_sql()
+            for tid, key in (
+                session.query(Movie.tmdbid, Movie.instance_key)
+                .filter(
+                    Movie.tmdbid.in_(tuple(tmdb_ids)),
+                    Movie.is_deleted == False,  # noqa: E712
+                    Movie.instance_key.in_(reserved),
+                )
+                .all()
+            ):
+                sourced.add(int(tid))
+        if source_id is not None:
+            for mem in (
+                session.query(CatalogSourceMember)
+                .filter(CatalogSourceMember.source_id == int(source_id))
+                .all()
+            ):
+                member_by_cid[str(mem.canonical_id)] = mem
+    finally:
+        session.close()
+
+    items: list[dict[str, Any]] = []
+    for idx, item in enumerate(window, start=1):
+        tid = int(item.get("tmdb_id") or 0)
+        if not tid:
+            continue
+        cid = str(tid)
+        year = item.get("year")
+        try:
+            year_i = int(year) if year is not None else None
+        except Exception:
+            year_i = None
+        reason = None
+        if cid in dismissed:
+            reason = "dismissed"
+        else:
+            reason = not_stubbed_reason_for_item(item, ignore_lookahead=ignore_lookahead)
+        mem = member_by_cid.get(cid)
+        # Prefer live eligibility for preview; membership reason only if still dismissed-style.
+        if mem is not None and mem.not_stubbed_reason == "dismissed" and cid in dismissed:
+            reason = "dismissed"
+        if reason:
+            stub_state = "not_stubbed"
+        elif tid in arr_owned:
+            stub_state = "arr"
+        elif tid in sourced:
+            stub_state = "sourced"
+        elif mem is not None and mem.missing_since is not None:
+            stub_state = "leaving"
+        else:
+            stub_state = "pending"
+        release = _item_release_date(item)
+        items.append(
+            {
+                "rank": idx,
+                "tmdb_id": tid,
+                "canonical_id": cid,
+                "title": str(item.get("title") or "Unknown"),
+                "year": year_i,
+                "poster_url": _poster_url(item.get("poster_path")),
+                "not_stubbed_reason": reason,
+                "stub_state": stub_state,
+                "release_date": release.isoformat() if release else None,
+                "missing_since": mem.missing_since.isoformat() if mem and mem.missing_since else None,
+            }
+        )
+    return {
+        "ok": True,
+        "error": None,
+        "items": items,
+        "count": len(items),
+        "cap_n": cap,
+        "source": "tmdb",
+        "source_id": int(source_id) if source_id is not None else None,
+        "ignore_lookahead": ignore_lookahead,
+        "lookahead_days": _calendar_lookahead_days(),
+    }
+
+
+def _item_release_date(item: dict[str, Any]) -> date | None:
     raw_date = item.get("date")
     if raw_date and isinstance(raw_date, str) and len(raw_date) >= 10:
         try:
-            release = date.fromisoformat(raw_date[:10])
-            if release > today:
-                return True
+            return date.fromisoformat(raw_date[:10])
         except Exception:
-            pass
+            return None
+    return None
+
+
+def _is_future_release(item: dict[str, Any], *, today: date | None = None) -> bool:
+    """True when TMDB date/year is still in the future."""
+    eff = today or date.today()
+    release = _item_release_date(item)
+    if release is not None:
+        return release > eff
     year = item.get("year")
     try:
         y = int(year) if year is not None else 0
     except Exception:
         y = 0
-    if y and y > today.year:
+    return bool(y and y > eff.year)
+
+
+def _calendar_lookahead_days() -> int:
+    try:
+        return int(settings.calendar_lookahead_days)
+    except Exception:
+        return 30
+
+
+def _release_in_lookahead_window(release: date | None, *, today: date | None = None) -> bool:
+    """Match calendar Coming Soon window: 0=off, <0=unlimited, >0=bounded days."""
+    eff = today or date.today()
+    lookahead = _calendar_lookahead_days()
+    if lookahead == 0:
+        return False
+    if release is None:
+        # Unknown date: only stub under unlimited lookahead (same spirit as determiner
+        # for non-released unknown dates under strict modes → not stubbed).
+        return lookahead < 0
+    if release <= eff:
         return True
+    if lookahead < 0:
+        return True
+    return release <= (eff + timedelta(days=lookahead))
+
+
+def _list_ignores_lookahead(config: Any) -> bool:
+    if not isinstance(config, dict):
+        return False
+    return bool(config.get("ignore_lookahead"))
+
+
+def sourced_movie_ignores_lookahead(session, *, tmdbid: int | None) -> bool:
+    """True when any active membership for this TMDB id is on a list that ignores lookahead."""
+    if not tmdbid:
+        return False
+    rows = (
+        session.query(CatalogSource.config)
+        .join(CatalogSourceMember, CatalogSourceMember.source_id == CatalogSource.id)
+        .filter(
+            CatalogSource.enabled == True,  # noqa: E712
+            CatalogSourceMember.media_type == "movie",
+            CatalogSourceMember.canonical_id == str(int(tmdbid)),
+            CatalogSourceMember.missing_since.is_(None),
+            CatalogSourceMember.not_stubbed_reason.is_(None),
+        )
+        .all()
+    )
+    for (cfg,) in rows:
+        if _list_ignores_lookahead(cfg):
+            return True
     return False
+
+
+def not_stubbed_reason_for_item(
+    item: dict[str, Any],
+    *,
+    ignore_lookahead: bool = False,
+    today: date | None = None,
+) -> str | None:
+    """Return not_stubbed reason or None when a sourced stub is allowed.
+
+    Future titles stub when inside Coming Soon lookahead, or when the list
+    ignores lookahead. Outside the window → ``outside_lookahead``.
+    """
+    year = item.get("year")
+    try:
+        year_i = int(year) if year is not None else None
+    except Exception:
+        year_i = None
+    if not year_i:
+        return "no_year"
+    if not _is_future_release(item, today=today):
+        return None
+    if ignore_lookahead:
+        return None
+    release = _item_release_date(item)
+    if _release_in_lookahead_window(release, today=today):
+        return None
+    return "outside_lookahead"
+
+
+# Back-compat alias used by older tests / callers.
+def _is_unreleased(item: dict[str, Any]) -> bool:
+    return _is_future_release(item)
 
 
 def _dismissed_ids(session, media_type: str = "movie") -> set[str]:
@@ -270,10 +487,25 @@ def _ensure_sourced_stub(
     year: int | None,
     poster_url: str | None,
     overview: str | None = None,
+    release_date: date | None = None,
     cap_exempt: bool = False,
 ) -> tuple[Movie | None, str]:
     """Create or revive a catalog_sourced Movie. Returns (movie, status)."""
     existing = _find_sourced_movie(session, tmdbid)
+    release_status = None
+    if release_date is not None:
+        release_status = "released" if release_date <= date.today() else "inCinemas"
+
+    def _apply_release_fields(row: Movie) -> bool:
+        changed = False
+        if release_date is not None and getattr(row, "theater_release_date", None) != release_date:
+            row.theater_release_date = release_date
+            changed = True
+        if release_status and getattr(row, "radarr_release_status", None) != release_status:
+            row.radarr_release_status = release_status
+            changed = True
+        return changed
+
     if existing and not bool(existing.is_deleted):
         # Refresh light metadata
         changed = False
@@ -286,6 +518,7 @@ def _ensure_sourced_stub(
         if poster_url and existing.remote_poster != poster_url:
             existing.remote_poster = poster_url
             changed = True
+        changed = _apply_release_fields(existing) or changed
         if changed:
             session.add(existing)
         return existing, "exists"
@@ -309,6 +542,8 @@ def _ensure_sourced_stub(
         "is_deleted": False,
         "has_placeholder": False,
         "status": "PENDING",
+        "theater_release_date": release_date,
+        "radarr_release_status": release_status,
     }
     apply_sourced_instance_identity(fields)
 
@@ -426,6 +661,7 @@ def _sync_one_source(
     cfg = source.config if isinstance(source.config, dict) else {}
     cap = max(1, min(int(source.cap_n or 50), 500))
     prune_days = _prune_days(cfg)
+    ignore_lookahead = _list_ignores_lookahead(cfg)
     summary: dict[str, Any] = {
         "source_id": int(source.id),
         "name": source.name,
@@ -527,10 +763,8 @@ def _sync_one_source(
         reason = None
         if cid in dismissed:
             reason = "dismissed"
-        elif not year_i:
-            reason = "no_year"
-        elif _is_unreleased(item):
-            reason = "unreleased"
+        else:
+            reason = not_stubbed_reason_for_item(item, ignore_lookahead=ignore_lookahead)
 
         mem = (
             session.query(CatalogSourceMember)
@@ -561,6 +795,27 @@ def _sync_one_source(
 
         if reason:
             summary["not_stubbed"] += 1
+            # Outside lookahead / dismissed / no year: retire stub if we had one and
+            # no other list still wants it stubbed.
+            if tid and reason in ("outside_lookahead", "no_year", "dismissed"):
+                sourced = _find_sourced_movie(session, tid)
+                if sourced and not bool(sourced.is_deleted):
+                    others_want = (
+                        session.query(CatalogSourceMember.id)
+                        .join(CatalogSource, CatalogSource.id == CatalogSourceMember.source_id)
+                        .filter(
+                            CatalogSourceMember.media_type == "movie",
+                            CatalogSourceMember.canonical_id == cid,
+                            CatalogSourceMember.source_id != int(source.id),
+                            CatalogSourceMember.missing_since.is_(None),
+                            CatalogSourceMember.not_stubbed_reason.is_(None),
+                        )
+                        .first()
+                    )
+                    if not others_want:
+                        if _retire_sourced_movie(session, sourced, reason=reason):
+                            summary["retired_stubs"] += 1
+                            materialize_ids.append(int(sourced.id))
             continue
 
         if tid in arr_owned:
@@ -579,6 +834,7 @@ def _sync_one_source(
             title=title,
             year=year_i,
             poster_url=poster,
+            release_date=_item_release_date(item),
             cap_exempt=False,
         )
         if status == "created":

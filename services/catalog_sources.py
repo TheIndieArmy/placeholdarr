@@ -5,9 +5,13 @@ from __future__ import annotations
 from typing import Any
 
 from core.config import settings
-from services.catalog_identity import CATALOG_SOURCED_INSTANCE_KEY
+from services.catalog_identity import CATALOG_SOURCED_INSTANCE_KEY, is_reserved_instance_key
 from services.postgres.db import get_session
 from services.postgres.models import CatalogDismiss, CatalogSource, CatalogSourceMember, Movie
+
+
+def is_reserved_key(key: Any) -> bool:
+    return is_reserved_instance_key(key)
 
 SOURCE_TYPES_V1 = (
     {"value": "tmdb_trending", "label": "TMDB Trending"},
@@ -40,13 +44,110 @@ def list_source_type_options() -> list[dict[str, str]]:
     return [dict(x) for x in SOURCE_TYPES_V1]
 
 
-def list_sources() -> list[dict[str, Any]]:
+def _preview_items_from_members(
+    session,
+    source_id: int,
+    *,
+    limit: int = 12,
+) -> list[dict[str, Any]]:
+    """First N memberships with stub_state for list-row filmstrips."""
+    lim = max(1, min(int(limit or 12), 24))
+    rows = (
+        session.query(CatalogSourceMember)
+        .filter(CatalogSourceMember.source_id == int(source_id))
+        .order_by(CatalogSourceMember.rank.asc())
+        .limit(lim)
+        .all()
+    )
+    if not rows:
+        return []
+    tmdb_ids = [int(m.canonical_id) for m in rows if str(m.canonical_id).isdigit()]
+    arr_owned: set[int] = set()
+    sourced: set[int] = set()
+    if tmdb_ids:
+        for tid, key in (
+            session.query(Movie.tmdbid, Movie.instance_key)
+            .filter(
+                Movie.tmdbid.in_(tuple(tmdb_ids)),
+                Movie.is_deleted == False,  # noqa: E712
+            )
+            .all()
+        ):
+            tid_i = int(tid)
+            if is_reserved_key(key):
+                sourced.add(tid_i)
+            else:
+                arr_owned.add(tid_i)
+    out: list[dict[str, Any]] = []
+    for m in rows:
+        tid = int(m.canonical_id) if str(m.canonical_id).isdigit() else 0
+        if m.not_stubbed_reason:
+            stub_state = "not_stubbed"
+        elif tid in arr_owned:
+            stub_state = "arr"
+        elif tid in sourced:
+            stub_state = "sourced"
+        elif m.missing_since is not None:
+            stub_state = "leaving"
+        else:
+            stub_state = "pending"
+        out.append(
+            {
+                "rank": int(m.rank),
+                "tmdb_id": tid or None,
+                "canonical_id": str(m.canonical_id),
+                "title": m.title,
+                "year": m.year,
+                "poster_url": m.poster_url,
+                "not_stubbed_reason": m.not_stubbed_reason,
+                "stub_state": stub_state,
+            }
+        )
+    return out
+
+
+def list_sources(*, include_preview: bool = True, preview_limit: int = 12) -> list[dict[str, Any]]:
     session = get_session()
     try:
         rows = session.query(CatalogSource).order_by(CatalogSource.id.asc()).all()
-        return [_source_to_dict(r) for r in rows]
+        out = []
+        for r in rows:
+            d = _source_to_dict(r)
+            if include_preview:
+                d["preview_items"] = _preview_items_from_members(
+                    session, int(r.id), limit=preview_limit
+                )
+                d["preview_source"] = "membership" if d["preview_items"] else "none"
+            out.append(d)
+        return out
     finally:
         session.close()
+
+
+def preview_list(payload: dict[str, Any]) -> dict[str, Any]:
+    """Dry-run TMDB preview for the editor / unsynced list rows."""
+    from services.catalog_sync import preview_catalog_list
+
+    source_type = str(payload.get("source_type") or "tmdb_trending")
+    try:
+        cap_n = int(payload.get("cap_n") or 50)
+    except Exception as exc:
+        raise ValueError("cap_n must be an integer") from exc
+    cfg = payload.get("config")
+    if cfg is not None and not isinstance(cfg, dict):
+        raise ValueError("config must be an object")
+    source_id = payload.get("source_id")
+    sid = int(source_id) if source_id is not None else None
+    limit = payload.get("limit")
+    lim = int(limit) if limit is not None else None
+    return preview_catalog_list(
+        source_type=source_type,
+        cap_n=cap_n,
+        config=cfg if isinstance(cfg, dict) else {},
+        source_id=sid,
+        limit=lim,
+        media_type=str(payload.get("media_type") or "movie"),
+    )
 
 
 def get_source(source_id: int) -> dict[str, Any] | None:
@@ -342,12 +443,6 @@ def list_source_members(source_id: int, *, limit: int = 200) -> dict[str, Any]:
         }
     finally:
         session.close()
-
-
-def is_reserved_key(key: Any) -> bool:
-    from services.catalog_identity import is_reserved_instance_key
-
-    return is_reserved_instance_key(key)
 
 
 def dismiss_title(*, media_type: str = "movie", canonical_id: str) -> dict[str, Any]:
