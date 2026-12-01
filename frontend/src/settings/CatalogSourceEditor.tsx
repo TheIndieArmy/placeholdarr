@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   previewCatalogSource,
   type CatalogLocaleOption,
@@ -6,11 +6,127 @@ import {
   type CatalogSourceRow,
   type CatalogSourceTypeOption,
 } from "../api/catalogSources";
-import { getCollectionPlexSections } from "../api/collections";
+import { getCollectionPlexSections, getCollectionTmdbMeta } from "../api/collections";
 import { BrandCheckbox } from "../BrandCheckbox";
 import { BrandSelect } from "../BrandSelect";
-import type { CollectionArrAddInstanceOptions, PlexSectionOption } from "../types/api";
+import type { ThemeMode } from "../brandTypes";
+import { CollectionValueMultiSelect } from "../collections/CollectionValueMultiSelect";
+import type {
+  CollectionArrAddInstanceOptions,
+  CollectionTmdbMeta,
+  PlexSectionOption,
+} from "../types/api";
 import { CatalogPreviewDock } from "./CatalogPreviewDock";
+
+const DISCOVER_SORT_OPTIONS: { value: string; label: string }[] = [
+  { value: "popularity.desc", label: "Popularity (highest first)" },
+  { value: "vote_average.desc", label: "Rating (highest first)" },
+  { value: "vote_count.desc", label: "Votes (most first)" },
+  { value: "primary_release_date.desc", label: "Release date (newest first)" },
+  { value: "primary_release_date.asc", label: "Release date (oldest first)" },
+  { value: "title.asc", label: "Title (A-Z)" },
+  { value: "title.desc", label: "Title (Z-A)" },
+];
+
+const DISCOVER_SORT_VALUES = new Set(DISCOVER_SORT_OPTIONS.map((o) => o.value));
+
+/** Quick picks / create defaults (movie Discover). First 3 are pre-selected on new lists. */
+const TMDB_GENRE_STARTERS = ["Comedy", "Drama", "Action", "Documentary", "Horror"];
+
+function tmdbProviderQuickSuggestions(options: { id: number; name: string }[]): string[] {
+  const pick = (test: (name: string) => boolean) => options.find((o) => test(o.name))?.name;
+  const names = [
+    pick((n) => /^netflix$/i.test(n)),
+    pick((n) => /^hbo max$/i.test(n)) ??
+      pick((n) => /^max$/i.test(n)) ??
+      pick((n) => /^hbo/i.test(n) && !/channel/i.test(n)),
+    pick((n) => /apple tv(?! store)/i.test(n)) ?? pick((n) => /apple tv/i.test(n)),
+    pick((n) => /disney\s*\+|disney plus/i.test(n)),
+    pick((n) => /amazon prime video/i.test(n)),
+  ].filter((n): n is string => Boolean(n));
+  return names.slice(0, 5);
+}
+
+/** Searchable multi-select over TMDB id/name pairs (201 Discover pattern). */
+function CatalogTmdbIdMultiSelect(props: {
+  themeMode: ThemeMode;
+  accentHex: string;
+  options: { id: number; name: string }[];
+  selected: number[];
+  suggestions: string[];
+  onChange: (next: number[]) => void;
+  noun: string;
+  emptyHint: string;
+}) {
+  const byName = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const opt of props.options) {
+      const key = opt.name.toLowerCase();
+      if (!map.has(key)) map.set(key, opt.id);
+    }
+    return map;
+  }, [props.options]);
+  const nameById = useMemo(() => new Map(props.options.map((o) => [o.id, o.name])), [props.options]);
+  if (!props.options.length) {
+    return <span className="text-[12px] text-slate-500">{props.emptyHint}</span>;
+  }
+  const names = props.options.map((o) => o.name);
+  const suggestions = props.suggestions.filter((s) => byName.has(s.toLowerCase()));
+  return (
+    <CollectionValueMultiSelect
+      themeMode={props.themeMode}
+      accentHex={props.accentHex}
+      options={[...new Set(names)]}
+      selected={props.selected.map((id) => nameById.get(id) ?? `#${id}`)}
+      suggestions={suggestions}
+      inset={false}
+      bulkActions={false}
+      allowCustom={false}
+      searchPlaceholder={`Search ${props.noun}…`}
+      addLabel={`More ${props.noun}`}
+      onChange={(next) => {
+        const ids: number[] = [];
+        for (const label of next) {
+          const id = label.startsWith("#") ? Number(label.slice(1)) : byName.get(label.toLowerCase());
+          if (id != null && Number.isFinite(id) && !ids.includes(id)) ids.push(id);
+        }
+        props.onChange(ids);
+      }}
+    />
+  );
+}
+
+function parseIdList(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return [];
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (const item of raw) {
+    const n = Number(item);
+    if (!Number.isFinite(n) || n <= 0) continue;
+    const id = Math.trunc(n);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= 40) break;
+  }
+  return out;
+}
+
+function parseOptionalYear(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  const year = Math.trunc(n);
+  if (year < 1900 || year > 2100) return null;
+  return year;
+}
+
+function parseOptionalVote(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0 || n > 10) return null;
+  return Math.round(n * 100) / 100;
+}
 
 export type CatalogPlexCollectionConfig = {
   enabled: boolean;
@@ -26,6 +142,14 @@ export type CatalogPlexCollectionConfig = {
 export type CatalogListConfig = {
   region: string;
   original_language: string;
+  /** Discover-only: TMDB Discover sort_by. */
+  sort_by: string;
+  /** Discover-only filters (server-side). */
+  genre_ids: number[];
+  provider_ids: number[];
+  year_from: number | null;
+  year_to: number | null;
+  min_vote_average: number | null;
   arr_instance_key: string;
   quality_profile_id: number;
   root_folder_path: string;
@@ -109,9 +233,23 @@ export function parseListConfig(
   if (!Number.isFinite(prune)) prune = 7;
   prune = Math.max(1, Math.min(90, Math.trunc(prune)));
   const tag = String(cfg.arr_tag ?? "").trim() || defaultArrTagForName(fallbackName);
+  const sortRaw = String(cfg.sort_by ?? "popularity.desc").trim() || "popularity.desc";
+  let yearFrom = parseOptionalYear(cfg.year_from);
+  let yearTo = parseOptionalYear(cfg.year_to);
+  if (yearFrom != null && yearTo != null && yearFrom > yearTo) {
+    const swap = yearFrom;
+    yearFrom = yearTo;
+    yearTo = swap;
+  }
   return {
     region: String(cfg.region ?? "ALL").trim().toUpperCase() || "ALL",
     original_language: String(cfg.original_language ?? "").trim().toLowerCase(),
+    sort_by: DISCOVER_SORT_VALUES.has(sortRaw) ? sortRaw : "popularity.desc",
+    genre_ids: parseIdList(cfg.genre_ids),
+    provider_ids: parseIdList(cfg.provider_ids),
+    year_from: yearFrom,
+    year_to: yearTo,
+    min_vote_average: parseOptionalVote(cfg.min_vote_average),
     arr_instance_key: String(cfg.arr_instance_key ?? "").trim(),
     quality_profile_id: Number.isFinite(qp) && qp > 0 ? Math.trunc(qp) : 0,
     root_folder_path: String(cfg.root_folder_path ?? "").trim(),
@@ -120,6 +258,21 @@ export function parseListConfig(
     ignore_lookahead: Boolean(cfg.ignore_lookahead),
     plex_collection: parsePlexCollectionConfig(cfg.plex_collection),
   };
+}
+
+/** Config keys sent to preview/sync for Discover lists (locale + Discover filters). */
+export function discoverPreviewConfig(cfg: CatalogListConfig): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    region: cfg.region,
+    original_language: cfg.original_language,
+    sort_by: cfg.sort_by || "popularity.desc",
+    genre_ids: cfg.genre_ids,
+    provider_ids: cfg.provider_ids,
+  };
+  if (cfg.year_from != null) out.year_from = cfg.year_from;
+  if (cfg.year_to != null) out.year_to = cfg.year_to;
+  if (cfg.min_vote_average != null) out.min_vote_average = cfg.min_vote_average;
+  return out;
 }
 
 export function listArrComplete(cfg: CatalogListConfig): boolean {
@@ -142,6 +295,7 @@ export function CatalogSourceEditor(props: {
   initial?: CatalogSourceRow | null;
   busy?: boolean;
   accentHex?: string;
+  themeMode?: ThemeMode;
   onCancel: () => void;
   onSave: (payload: {
     name: string;
@@ -154,6 +308,7 @@ export function CatalogSourceEditor(props: {
   runDisabled?: boolean;
 }) {
   const accent = props.accentHex || "var(--brand-accent)";
+  const themeMode: ThemeMode = props.themeMode === "light" ? "light" : "dark";
   const initialCfg = parseListConfig(props.initial?.config, props.initial?.name || "");
   const [name, setName] = useState(props.initial?.name ?? "");
   const [sourceType, setSourceType] = useState(props.initial?.source_type ?? "tmdb_trending_week");
@@ -161,6 +316,16 @@ export function CatalogSourceEditor(props: {
   const [capN, setCapN] = useState(String(props.initial?.cap_n ?? 50));
   const [region, setRegion] = useState(initialCfg.region);
   const [language, setLanguage] = useState(initialCfg.original_language);
+  const [sortBy, setSortBy] = useState(initialCfg.sort_by);
+  const [genreIds, setGenreIds] = useState<number[]>(initialCfg.genre_ids);
+  const [providerIds, setProviderIds] = useState<number[]>(initialCfg.provider_ids);
+  const [yearFrom, setYearFrom] = useState(initialCfg.year_from != null ? String(initialCfg.year_from) : "");
+  const [yearTo, setYearTo] = useState(initialCfg.year_to != null ? String(initialCfg.year_to) : "");
+  const [minVote, setMinVote] = useState(
+    initialCfg.min_vote_average != null ? String(initialCfg.min_vote_average) : "",
+  );
+  const [tmdbMeta, setTmdbMeta] = useState<CollectionTmdbMeta | null>(null);
+  const [tmdbMetaLoading, setTmdbMetaLoading] = useState(false);
   const [instanceKey, setInstanceKey] = useState(initialCfg.arr_instance_key);
   const [qualityProfileId, setQualityProfileId] = useState(initialCfg.quality_profile_id);
   const [rootFolder, setRootFolder] = useState(initialCfg.root_folder_path);
@@ -196,9 +361,18 @@ export function CatalogSourceEditor(props: {
   }, []);
 
   const selectedInstance = props.instances.find((i) => i.instance_key === instanceKey);
+  const draftYearFrom = parseOptionalYear(yearFrom);
+  const draftYearTo = parseOptionalYear(yearTo);
+  const draftMinVote = parseOptionalVote(minVote);
   const draftConfig: CatalogListConfig = {
     region: region || "ALL",
     original_language: language,
+    sort_by: DISCOVER_SORT_VALUES.has(sortBy) ? sortBy : "popularity.desc",
+    genre_ids: genreIds,
+    provider_ids: providerIds,
+    year_from: draftYearFrom,
+    year_to: draftYearTo,
+    min_vote_average: draftMinVote,
     arr_instance_key: instanceKey,
     quality_profile_id: qualityProfileId,
     root_folder_path: rootFolder,
@@ -232,6 +406,33 @@ export function CatalogSourceEditor(props: {
     sourceType === "tmdb_trending_day" ||
     sourceType === "tmdb_trending_week";
   const supportsLocaleFilters = sourceType === "tmdb_popular" || sourceType === "tmdb_discover";
+  const isDiscover = sourceType === "tmdb_discover";
+  const metaRegion = region && region !== "ALL" ? region : "US";
+
+  useEffect(() => {
+    if (!isDiscover) {
+      setTmdbMeta(null);
+      setTmdbMetaLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setTmdbMetaLoading(true);
+    void getCollectionTmdbMeta("movie", metaRegion)
+      .then((meta) => {
+        if (cancelled) return;
+        setTmdbMeta(meta);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setTmdbMeta(null);
+      })
+      .finally(() => {
+        if (!cancelled) setTmdbMetaLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isDiscover, metaRegion]);
 
   useEffect(() => {
     const seq = ++previewSeq.current;
@@ -244,6 +445,9 @@ export function CatalogSourceEditor(props: {
       if (supportsLocaleFilters) {
         previewConfig.region = draftConfig.region;
         previewConfig.original_language = draftConfig.original_language;
+      }
+      if (isDiscover) {
+        Object.assign(previewConfig, discoverPreviewConfig(draftConfig));
       }
       void previewCatalogSource({
         source_type: sourceType,
@@ -274,7 +478,22 @@ export function CatalogSourceEditor(props: {
     return () => window.clearTimeout(timer);
     // Intentionally keyed on preview-relevant fields only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sourceType, capNum, region, language, ignoreLookahead, props.initial?.id, supportsLocaleFilters]);
+  }, [
+    sourceType,
+    capNum,
+    region,
+    language,
+    sortBy,
+    genreIds,
+    providerIds,
+    yearFrom,
+    yearTo,
+    minVote,
+    ignoreLookahead,
+    props.initial?.id,
+    supportsLocaleFilters,
+    isDiscover,
+  ]);
 
   return (
     <div className="relative space-y-6 pb-56">
@@ -361,6 +580,111 @@ export function CatalogSourceEditor(props: {
               </label>
             </div>
           )}
+
+          {isDiscover ? (
+            <div className="rounded-lg border border-[#424753]/35 bg-[#0f1419]/60 px-3 py-3 space-y-3">
+              <div>
+                <div className="text-[12px] uppercase tracking-widest text-slate-500">Discover filters</div>
+                <p className="text-[12px] text-slate-500 mt-1">
+                  Applied server-side on TMDB Discover so the exact top N matches these filters. Genre top-N list
+                  presets come later; here you shape one Discover feed.
+                </p>
+              </div>
+              <label className="block space-y-1">
+                <span className="text-[12px] uppercase tracking-widest text-slate-500">Sort</span>
+                <BrandSelect
+                  fullWidth
+                  disabled={props.busy}
+                  value={sortBy}
+                  options={DISCOVER_SORT_OPTIONS}
+                  onChange={setSortBy}
+                  ariaLabel="Discover sort"
+                />
+              </label>
+              <div>
+                <div className="text-[12px] uppercase tracking-widest text-slate-500 mb-1.5">Genres</div>
+                <CatalogTmdbIdMultiSelect
+                  themeMode={themeMode}
+                  accentHex={accent}
+                  options={tmdbMeta?.genres ?? []}
+                  selected={genreIds}
+                  suggestions={TMDB_GENRE_STARTERS}
+                  noun="genres"
+                  emptyHint={
+                    tmdbMetaLoading
+                      ? "Loading genres…"
+                      : "Could not load genres. Check TMDB API key under Optional APIs."
+                  }
+                  onChange={setGenreIds}
+                />
+              </div>
+              <div className="grid gap-3 sm:grid-cols-3">
+                <label className="block space-y-1">
+                  <span className="text-[12px] uppercase tracking-widest text-slate-500">Year from</span>
+                  <input
+                    className={inputClass}
+                    type="number"
+                    min={1900}
+                    max={2100}
+                    placeholder="Any"
+                    value={yearFrom}
+                    disabled={props.busy}
+                    onChange={(e) => setYearFrom(e.target.value)}
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-[12px] uppercase tracking-widest text-slate-500">Year to</span>
+                  <input
+                    className={inputClass}
+                    type="number"
+                    min={1900}
+                    max={2100}
+                    placeholder="Any"
+                    value={yearTo}
+                    disabled={props.busy}
+                    onChange={(e) => setYearTo(e.target.value)}
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-[12px] uppercase tracking-widest text-slate-500">Min rating</span>
+                  <input
+                    className={inputClass}
+                    type="number"
+                    min={0}
+                    max={10}
+                    step={0.1}
+                    placeholder="e.g. 7"
+                    value={minVote}
+                    disabled={props.busy}
+                    onChange={(e) => setMinVote(e.target.value)}
+                  />
+                </label>
+              </div>
+              <div>
+                <div className="text-[12px] uppercase tracking-widest text-slate-500 mb-1">
+                  Streaming services
+                </div>
+                <p className="text-[12px] text-slate-500 mb-1.5">
+                  Provider list uses {metaRegion}
+                  {region === "ALL" ? " (region is All; US used for provider catalog only)." : "."}
+                </p>
+                <CatalogTmdbIdMultiSelect
+                  themeMode={themeMode}
+                  accentHex={accent}
+                  options={(tmdbMeta?.providers ?? []).slice(0, 60)}
+                  selected={providerIds}
+                  suggestions={tmdbProviderQuickSuggestions(tmdbMeta?.providers ?? [])}
+                  noun="services"
+                  emptyHint={
+                    tmdbMetaLoading
+                      ? "Loading providers…"
+                      : "Could not load providers. Check TMDB API key under Optional APIs."
+                  }
+                  onChange={setProviderIds}
+                />
+              </div>
+            </div>
+          ) : null}
 
           <div className="rounded-lg border border-[#424753]/35 bg-[#0f1419]/60 px-3 py-3 space-y-3">
             <div>
@@ -656,13 +980,30 @@ export function CatalogSourceEditor(props: {
               style={{ backgroundColor: `${accent}26`, border: `1px solid ${accent}66` }}
               disabled={props.busy || !canSave}
               onClick={() => {
-                const config: CatalogListConfig = isTrending
-                  ? {
-                      ...draftConfig,
-                      region: "ALL",
-                      original_language: "",
-                    }
-                  : draftConfig;
+                let config: CatalogListConfig = draftConfig;
+                if (isTrending) {
+                  config = {
+                    ...draftConfig,
+                    region: "ALL",
+                    original_language: "",
+                    sort_by: "popularity.desc",
+                    genre_ids: [],
+                    provider_ids: [],
+                    year_from: null,
+                    year_to: null,
+                    min_vote_average: null,
+                  };
+                } else if (!isDiscover) {
+                  config = {
+                    ...draftConfig,
+                    sort_by: "popularity.desc",
+                    genre_ids: [],
+                    provider_ids: [],
+                    year_from: null,
+                    year_to: null,
+                    min_vote_average: null,
+                  };
+                }
                 props.onSave({
                   name: name.trim(),
                   source_type: sourceType,

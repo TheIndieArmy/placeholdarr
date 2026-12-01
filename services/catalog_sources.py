@@ -38,6 +38,49 @@ MEDIA_TYPES_V1 = (
 )
 
 
+def _normalize_int_id_list(raw: Any, *, limit: int = 40) -> list[int]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in raw:
+        try:
+            value = int(item)
+        except Exception:
+            continue
+        if value <= 0 or value in seen:
+            continue
+        seen.add(value)
+        out.append(value)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _normalize_optional_year(raw: Any) -> int | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        value = int(raw)
+    except Exception:
+        return None
+    if value < 1900 or value > 2100:
+        return None
+    return value
+
+
+def _normalize_optional_vote(raw: Any) -> float | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        value = float(raw)
+    except Exception:
+        return None
+    if value < 0 or value > 10:
+        return None
+    return round(value, 2)
+
+
 def _normalize_config_object(cfg: dict[str, Any]) -> dict[str, Any]:
     """Normalize nested config keys we own; leave the rest intact."""
     out = dict(cfg)
@@ -45,6 +88,38 @@ def _normalize_config_object(cfg: dict[str, Any]) -> dict[str, Any]:
         from services.catalog_plex_collection import normalize_plex_collection_config
 
         out["plex_collection"] = normalize_plex_collection_config(out.get("plex_collection"))
+
+    # Discover query controls (used when source_type is tmdb_discover).
+    from services.tmdb_client import normalize_tmdb_sort_by
+
+    if "sort_by" in out:
+        out["sort_by"] = normalize_tmdb_sort_by(str(out.get("sort_by") or ""), "movie")
+    if "genre_ids" in out:
+        out["genre_ids"] = _normalize_int_id_list(out.get("genre_ids"))
+    if "provider_ids" in out:
+        out["provider_ids"] = _normalize_int_id_list(out.get("provider_ids"))
+    if "year_from" in out:
+        year_from = _normalize_optional_year(out.get("year_from"))
+        if year_from is None:
+            out.pop("year_from", None)
+        else:
+            out["year_from"] = year_from
+    if "year_to" in out:
+        year_to = _normalize_optional_year(out.get("year_to"))
+        if year_to is None:
+            out.pop("year_to", None)
+        else:
+            out["year_to"] = year_to
+    if "min_vote_average" in out:
+        min_vote = _normalize_optional_vote(out.get("min_vote_average"))
+        if min_vote is None:
+            out.pop("min_vote_average", None)
+        else:
+            out["min_vote_average"] = min_vote
+    year_from = out.get("year_from")
+    year_to = out.get("year_to")
+    if isinstance(year_from, int) and isinstance(year_to, int) and year_from > year_to:
+        out["year_from"], out["year_to"] = year_to, year_from
     return out
 
 

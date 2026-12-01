@@ -53,6 +53,49 @@ def _list_has_arr_target(config: Any) -> bool:
     return qp > 0 and bool(root)
 
 
+def _config_int_list(raw: Any, *, limit: int = 40) -> list[int]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in raw:
+        try:
+            value = int(item)
+        except Exception:
+            continue
+        if value <= 0 or value in seen:
+            continue
+        seen.add(value)
+        out.append(value)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _config_optional_int(raw: Any, *, lo: int, hi: int) -> int | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        value = int(raw)
+    except Exception:
+        return None
+    if value < lo or value > hi:
+        return None
+    return value
+
+
+def _config_optional_float(raw: Any, *, lo: float, hi: float) -> float | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        value = float(raw)
+    except Exception:
+        return None
+    if value < lo or value > hi:
+        return None
+    return value
+
+
 def _prune_days(config: Any) -> int:
     try:
         days = int((config or {}).get("prune_days", 7))
@@ -112,12 +155,26 @@ def fetch_tmdb_items_for_params(
         )
 
     if st == "tmdb_discover":
+        genre_ids = _config_int_list(cfg.get("genre_ids"))
+        provider_ids = _config_int_list(cfg.get("provider_ids"))
+        year_from = _config_optional_int(cfg.get("year_from"), lo=1900, hi=2100)
+        year_to = _config_optional_int(cfg.get("year_to"), lo=1900, hi=2100)
+        min_vote = _config_optional_float(cfg.get("min_vote_average"), lo=0.0, hi=10.0)
+        sort_by = tmdb_client.normalize_tmdb_sort_by(
+            str(cfg.get("sort_by") or "popularity.desc"),
+            "movie",
+        )
         return tmdb_client.fetch_discover(
             "movie",
             region=region_arg,
             watch_region=region_arg,
             original_language=lang_arg,
-            sort_by=str(cfg.get("sort_by") or "popularity.desc"),
+            sort_by=sort_by,
+            genre_ids=genre_ids or None,
+            provider_ids=provider_ids or None,
+            year_from=year_from,
+            year_to=year_to,
+            min_vote_average=min_vote,
             limit=fetch_limit,
         )
 

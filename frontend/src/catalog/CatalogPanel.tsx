@@ -18,6 +18,7 @@ import { getCollectionArrAddOptions } from "../api/collections";
 import type { CollectionArrAddInstanceOptions } from "../types/api";
 import {
   CatalogSourceEditor,
+  discoverPreviewConfig,
   listArrComplete,
   parseListConfig,
 } from "../settings/CatalogSourceEditor";
@@ -62,6 +63,15 @@ function listSummaryLine(s: CatalogSourceRow): string {
     bits.push(cfg.region === "ALL" ? "all regions" : cfg.region);
     if (cfg.original_language) bits.push(cfg.original_language);
   }
+  if (s.source_type === "tmdb_discover") {
+    if (cfg.sort_by && cfg.sort_by !== "popularity.desc") bits.push(cfg.sort_by);
+    if (cfg.year_from != null || cfg.year_to != null) {
+      bits.push(`${cfg.year_from ?? "…"}-${cfg.year_to ?? "…"}`);
+    }
+    if (cfg.min_vote_average != null) bits.push(`≥${cfg.min_vote_average}`);
+    if (cfg.genre_ids.length) bits.push(`${cfg.genre_ids.length} genres`);
+    if (cfg.provider_ids.length) bits.push(`${cfg.provider_ids.length} providers`);
+  }
   if (cfg.arr_instance_key) bits.push(cfg.arr_instance_key);
   if (cfg.arr_tag) bits.push(cfg.arr_tag);
   bits.push(`${cfg.prune_days}d`);
@@ -92,6 +102,10 @@ function CatalogSourceListRow(props: {
   const needLive = membership.length === 0 && !props.refreshing;
   const region = cfg.region;
   const originalLanguage = cfg.original_language;
+  const discoverConfigKey =
+    s.source_type === "tmdb_discover"
+      ? JSON.stringify(discoverPreviewConfig(cfg))
+      : "";
 
   useEffect(() => {
     if (!needLive) {
@@ -108,6 +122,9 @@ function CatalogSourceListRow(props: {
     if (!isTrending) {
       liveConfig.region = region;
       liveConfig.original_language = originalLanguage;
+    }
+    if (s.source_type === "tmdb_discover" && discoverConfigKey) {
+      Object.assign(liveConfig, JSON.parse(discoverConfigKey) as Record<string, unknown>);
     }
     void previewCatalogSource({
       source_type: s.source_type,
@@ -129,7 +146,7 @@ function CatalogSourceListRow(props: {
     return () => {
       cancelled = true;
     };
-  }, [needLive, s.id, s.source_type, s.cap_n, region, originalLanguage]);
+  }, [needLive, s.id, s.source_type, s.cap_n, region, originalLanguage, discoverConfigKey]);
 
   const filmstripItems = membership.length ? membership : liveItems;
   const filmstripLoading = props.refreshing || (needLive && liveLoading);
