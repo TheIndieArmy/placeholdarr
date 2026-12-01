@@ -337,6 +337,13 @@ def ensure_arr_remote_poster_current(entity: Any, *, series: Any | None = None) 
             ensure_arr_remote_poster_current(series)
         return False
 
+    from services.catalog_identity import is_reserved_instance_key
+
+    entity_key = str(getattr(entity, "instance_key", None) or getattr(entity, "instance_id", None) or "").strip()
+    if is_reserved_instance_key(entity_key):
+        # Catalog-sourced rows are not Arr-backed; skip Radarr/Sonarr poster refresh.
+        return False
+
     try:
         from services.source_of_truth.sync_runner import (
             _extract_image_url,

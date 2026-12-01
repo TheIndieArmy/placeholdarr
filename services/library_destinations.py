@@ -241,10 +241,39 @@ def _primary_default_dest(*, arr_type: str, instance_key: str) -> LibraryDestina
     )
 
 
+def _catalog_sourced_dest(*, instance_key: str) -> LibraryDestination | None:
+    """Dedicated dest for reserved catalog_sourced rows (settings), if configured."""
+    try:
+        from services.catalog_identity import is_reserved_instance_key
+    except Exception:
+        return None
+    if not is_reserved_instance_key(instance_key):
+        return None
+    folder = str(getattr(settings, "CATALOG_SOURCED_DEST_FOLDER", "") or "").strip()
+    if not folder:
+        return None
+    plex_raw = getattr(settings, "CATALOG_SOURCED_PLEX_SECTION_ID", 0) or 0
+    try:
+        plex_id = int(plex_raw)
+    except Exception:
+        plex_id = 0
+    return LibraryDestination(
+        dest_folder=folder,
+        plex_section_id=plex_id if plex_id > 0 else default_movie_plex_section_id(),
+        arr_type="radarr",
+        instance_key=str(instance_key or "").strip().lower(),
+        arr_root_path="",
+        matched=True,
+    )
+
+
 def _default_dest(*, arr_type: str, instance_key: str, map_rows: list[dict[str, Any]] | None = None) -> LibraryDestination:
     """Instance-aware default when Arr root matching fails: map row for key, else primary dest."""
     rows = map_rows if map_rows is not None else parse_library_destination_map()
     key = str(instance_key or "").strip().lower()
+    sourced = _catalog_sourced_dest(instance_key=key)
+    if sourced is not None:
+        return sourced
     if key:
         mapped = _map_default_for_instance(arr_type=arr_type, instance_key=key, map_rows=rows)
         if mapped is not None:

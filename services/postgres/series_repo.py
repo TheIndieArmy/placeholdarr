@@ -90,18 +90,27 @@ class SeriesRepository:
             logger.error("Attempting to create Series without tvdbid. Mapped: %s Raw: %s", mapped, kwargs)
             raise ValueError("tvdbid is required to create Series")
 
-        if 'instance_id' not in mapped:
-            if 'instance_key' in mapped and mapped.get('instance_key'):
-                key = str(mapped.get('instance_key') or '').strip().lower()
-                item = settings.resolve_arr_instance('sonarr', instance_key=key) or {}
-                mapped['instance_id'] = str(item.get('instance_id') or f"sonarr:{key}").strip().lower()
-            else:
-                item = settings.resolve_arr_instance('sonarr') or {}
-                mapped['instance_id'] = str(item.get('instance_id') or 'sonarr:primary').strip().lower()
+        from services.catalog_identity import (
+            apply_sourced_instance_identity,
+            is_reserved_instance_key,
+        )
 
-        if 'instance_key' not in mapped:
-            item = settings.resolve_arr_instance('sonarr', instance_id=mapped.get('instance_id')) or settings.resolve_arr_instance('sonarr') or {}
-            mapped['instance_key'] = str(item.get('instance_key') or 'sonarr_std').strip().lower()
+        key_hint = str(mapped.get("instance_key") or mapped.get("instance_id") or "").strip().lower()
+        if is_reserved_instance_key(key_hint):
+            apply_sourced_instance_identity(mapped)
+        else:
+            if 'instance_id' not in mapped:
+                if 'instance_key' in mapped and mapped.get('instance_key'):
+                    key = str(mapped.get('instance_key') or '').strip().lower()
+                    item = settings.resolve_arr_instance('sonarr', instance_key=key) or {}
+                    mapped['instance_id'] = str(item.get('instance_id') or f"sonarr:{key}").strip().lower()
+                else:
+                    item = settings.resolve_arr_instance('sonarr') or {}
+                    mapped['instance_id'] = str(item.get('instance_id') or 'sonarr:primary').strip().lower()
+
+            if 'instance_key' not in mapped:
+                item = settings.resolve_arr_instance('sonarr', instance_id=mapped.get('instance_id')) or settings.resolve_arr_instance('sonarr') or {}
+                mapped['instance_key'] = str(item.get('instance_key') or 'sonarr_std').strip().lower()
 
         series = Series(**mapped)
         self.session.add(series)

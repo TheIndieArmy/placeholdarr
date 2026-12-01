@@ -597,13 +597,17 @@ def _resolve_targets(session, entity_type: str, entity_id: int) -> _ReconcileTar
     eid = int(entity_id)
 
     if kind == "movie":
+        from services.catalog_identity import is_reserved_instance_key
+
         movie = session.query(Movie).filter(Movie.id == eid, Movie.is_deleted == False).first()  # noqa: E712
         if not movie:
             raise ValueError("movie_not_found")
+        instance_key = str(getattr(movie, "instance_key", "") or "").strip()
+        if is_reserved_instance_key(instance_key):
+            raise ValueError("catalog_sourced_not_arr_reconcile")
         radarr_id = getattr(movie, "radarrid", None)
         if radarr_id is None:
             raise ValueError("movie_missing_radarr_id")
-        instance_key = str(getattr(movie, "instance_key", "") or "").strip()
         resolved = settings.resolve_arr_instance("radarr", instance_key=instance_key) or {}
         base_url = str(resolved.get("base_url") or resolved.get("url") or "").strip()
         api_key = str(resolved.get("api_key") or "").strip()
@@ -625,13 +629,17 @@ def _resolve_targets(session, entity_type: str, entity_id: int) -> _ReconcileTar
         )
 
     if kind == "series":
+        from services.catalog_identity import is_reserved_instance_key
+
         series = session.query(Series).filter(Series.id == eid, Series.is_deleted == False).first()  # noqa: E712
         if not series:
             raise ValueError("series_not_found")
+        instance_key = str(getattr(series, "instance_key", "") or "").strip()
+        if is_reserved_instance_key(instance_key):
+            raise ValueError("catalog_sourced_not_arr_reconcile")
         sonarr_id = getattr(series, "sonarrid", None)
         if sonarr_id is None:
             raise ValueError("series_missing_sonarr_id")
-        instance_key = str(getattr(series, "instance_key", "") or "").strip()
         resolved = settings.resolve_arr_instance("sonarr", instance_key=instance_key) or {}
         base_url = str(resolved.get("base_url") or resolved.get("url") or "").strip()
         api_key = str(resolved.get("api_key") or "").strip()
@@ -653,6 +661,8 @@ def _resolve_targets(session, entity_type: str, entity_id: int) -> _ReconcileTar
         )
 
     if kind == "episode":
+        from services.catalog_identity import is_reserved_instance_key
+
         episode = session.query(Episode).filter(Episode.id == eid, Episode.is_deleted == False).first()  # noqa: E712
         if not episode:
             raise ValueError("episode_not_found")
@@ -660,10 +670,12 @@ def _resolve_targets(session, entity_type: str, entity_id: int) -> _ReconcileTar
         series = session.query(Series).get(season.series_id) if season and season.series_id else None
         if not season or not series:
             raise ValueError("episode_series_not_found")
+        instance_key = str(getattr(series, "instance_key", "") or "").strip()
+        if is_reserved_instance_key(instance_key):
+            raise ValueError("catalog_sourced_not_arr_reconcile")
         sonarr_id = getattr(series, "sonarrid", None)
         if sonarr_id is None:
             raise ValueError("series_missing_sonarr_id")
-        instance_key = str(getattr(series, "instance_key", "") or "").strip()
         resolved = settings.resolve_arr_instance("sonarr", instance_key=instance_key) or {}
         base_url = str(resolved.get("base_url") or resolved.get("url") or "").strip()
         api_key = str(resolved.get("api_key") or "").strip()

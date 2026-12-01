@@ -3158,11 +3158,14 @@ def _arr_non_primary_instance(instance_key: str | None, *, arr_type: str) -> boo
     return key != primary
 
 
-def _movie_merge_priority(movie: Movie) -> tuple[int, int, int]:
-    """Lower tuple = preferred canonical row (first ranked instance, then rows with media)."""
+def _movie_merge_priority(movie: Movie) -> tuple[int, int, int, int]:
+    """Lower tuple = preferred canonical row (Arr over sourced, then primary, then media)."""
+    from services.catalog_identity import is_reserved_instance_key
+
+    sourced = 1 if is_reserved_instance_key(movie.instance_key) else 0
     secondary = 1 if _arr_non_primary_instance(movie.instance_key, arr_type="radarr") else 0
     has_media = 0 if (bool(movie.has_file) or bool(movie.has_placeholder)) else 1
-    return (secondary, has_media, movie.id)
+    return (sourced, secondary, has_media, int(movie.id))
 
 
 def _library_earliest_added_from_rows(rows: list[dict]) -> tuple[str | None, int | None]:
@@ -3787,16 +3790,27 @@ def _build_library_payload(
         else:
             movies = []
         for movie in movies:
-            instance_meta = _arr_instance_meta(movie.instance_key, getattr(movie, "instance_id", None))
+            from services.catalog_identity import is_reserved_instance_key
+
+            movie_is_sourced = is_reserved_instance_key(movie.instance_key)
+            instance_meta = (
+                {"label": "Sourced", "instance_id": movie.instance_id}
+                if movie_is_sourced
+                else _arr_instance_meta(movie.instance_key, getattr(movie, "instance_id", None))
+            )
             movie_unresolved = (not bool(movie.has_file)) and (not bool(movie.has_placeholder))
             movie_is_future = movie_unresolved and movie_row_is_future_outside_lookahead(movie)
             movie_has_missing = movie_unresolved and not movie_is_future
-            arr_link = _arr_item_link(
-                item_type="movie",
-                instance_key=movie.instance_key,
-                instance_id=getattr(movie, "instance_id", None),
-                title=movie.title,
-                payload=movie.radarr_payload_raw if isinstance(movie.radarr_payload_raw, dict) else None,
+            arr_link = (
+                None
+                if movie_is_sourced
+                else _arr_item_link(
+                    item_type="movie",
+                    instance_key=movie.instance_key,
+                    instance_id=getattr(movie, "instance_id", None),
+                    title=movie.title,
+                    payload=movie.radarr_payload_raw if isinstance(movie.radarr_payload_raw, dict) else None,
+                )
             )
             row = {
                 "id": f"movie-{movie.id}",
@@ -3819,6 +3833,7 @@ def _build_library_payload(
                 "instance_key": movie.instance_key,
                 "instance_id": (getattr(movie, "instance_id", None) or instance_meta.get("instance_id") or None),
                 "instance_label": instance_meta.get("label") or movie.instance_key,
+                "is_catalog_sourced": bool(movie_is_sourced),
                 "arr_link": arr_link,
                 "determination": movie.determination,
                 "status": movie.status,
@@ -3927,6 +3942,63 @@ def _build_library_payload(
         items: list[dict] = []
         items.extend(_merge_movie_library_rows(movie_entries))
         items.extend(_merge_series_library_rows(series_entries, series_episode_counts))
+
+        # Catalog membership chips for movie rows (batch).
+        try:
+            from services.postgres.models import CatalogSource, CatalogSourceMember
+            from services.catalog_identity import is_reserved_instance_key
+
+            movie_tmdbs = [
+                int(it["tmdb_id"])
+                for it in items
+                if it.get("type") == "movie" and it.get("tmdb_id")
+            ]
+            memberships_by_tmdb: dict[int, list[dict[str, Any]]] = defaultdict(list)
+            if movie_tmdbs:
+                mem_rows = (
+                    session.query(CatalogSourceMember, CatalogSource)
+                    .join(CatalogSource, CatalogSource.id == CatalogSourceMember.source_id)
+                    .filter(
+                        CatalogSourceMember.media_type == "movie",
+                        CatalogSourceMember.canonical_id.in_(tuple(str(t) for t in movie_tmdbs)),
+                        CatalogSourceMember.missing_since.is_(None),
+                    )
+                    .order_by(CatalogSourceMember.rank.asc())
+                    .all()
+                )
+                for mem, src in mem_rows:
+                    tid = int(mem.canonical_id) if str(mem.canonical_id).isdigit() else 0
+                    if not tid:
+                        continue
+                    memberships_by_tmdb[tid].append(
+                        {
+                            "source_id": int(src.id),
+                            "source_name": str(src.name or ""),
+                            "source_type": str(src.source_type or ""),
+                            "rank": int(mem.rank),
+                            "not_stubbed_reason": mem.not_stubbed_reason,
+                        }
+                    )
+            for it in items:
+                if it.get("type") != "movie":
+                    continue
+                tid = int(it.get("tmdb_id") or 0)
+                chips = memberships_by_tmdb.get(tid) or []
+                it["catalog_memberships"] = chips
+                if "is_catalog_sourced" not in it:
+                    it["is_catalog_sourced"] = is_reserved_instance_key(it.get("instance_key"))
+                if chips and it.get("is_catalog_sourced"):
+                    top = chips[0]
+                    it["catalog_badge"] = f"Sourced · {top['source_name']} #{top['rank']}"
+                elif chips:
+                    it["catalog_badge"] = ", ".join(f"{c['source_name']} #{c['rank']}" for c in chips[:3])
+                else:
+                    it["catalog_badge"] = None
+        except Exception:
+            for it in items:
+                it.setdefault("catalog_memberships", [])
+                it.setdefault("catalog_badge", None)
+                it.setdefault("is_catalog_sourced", False)
 
         items.sort(
             key=lambda item: (

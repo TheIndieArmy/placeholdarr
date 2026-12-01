@@ -869,3 +869,109 @@ class PlexWatchlistMembership(Base):
             f"<PlexWatchlistMembership(item_id={self.watchlist_item_id}, "
             f"plex_user_id={self.plex_user_id!r})>"
         )
+
+
+class CatalogSource(Base):
+    """User-configured catalog feed (TMDB trending, discover filters, later Trakt, etc.)."""
+
+    __tablename__ = "catalog_source"
+    __table_args__ = (
+        Index("ix_catalog_source_enabled", "enabled"),
+        Index("ix_catalog_source_type", "source_type"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String(200), nullable=False)
+    source_type = Column(String(64), nullable=False, default="tmdb_trending")
+    # movie | show (TV stubs later)
+    media_type = Column(String(16), nullable=False, default="movie")
+    enabled = Column(Boolean, nullable=False, default=True)
+    # Exact top-N membership window from the last successful fetch.
+    cap_n = Column(Integer, nullable=False, default=50)
+    # Provider-specific filters / locale / list ids.
+    config = Column(JSON, nullable=False, default=dict)
+    last_run_at = Column(DateTime(timezone=True), nullable=True)
+    last_run_summary = Column(JSON, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, server_default=text("now()"))
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utcnow,
+        server_default=text("now()"),
+        onupdate=func.now(),
+    )
+
+    members = relationship("CatalogSourceMember", back_populates="source", cascade="all, delete-orphan")
+
+    def __repr__(self):
+        return f"<CatalogSource(id={self.id}, name={self.name!r}, type={self.source_type!r})>"
+
+
+class CatalogSourceMember(Base):
+    """Membership of a canonical title in a catalog source (exact top-N ranks)."""
+
+    __tablename__ = "catalog_source_member"
+    __table_args__ = (
+        Index(
+            "ux_catalog_source_member_source_canonical",
+            "source_id",
+            "media_type",
+            "canonical_id",
+            unique=True,
+        ),
+        Index("ix_catalog_source_member_rank", "source_id", "rank"),
+        Index("ix_catalog_source_member_missing", "missing_since"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    source_id = Column(
+        Integer,
+        ForeignKey("catalog_source.id", ondelete="CASCADE", name="fk_catalog_source_member_source"),
+        nullable=False,
+    )
+    media_type = Column(String(16), nullable=False, default="movie")
+    # Movies: TMDB id as string; series: TVDB id as string.
+    canonical_id = Column(String(64), nullable=False)
+    rank = Column(Integer, nullable=False, default=0)
+    title = Column(String(500), nullable=True)
+    year = Column(Integer, nullable=True)
+    poster_url = Column(String(1000), nullable=True)
+    last_seen_at = Column(DateTime(timezone=True), nullable=True)
+    missing_since = Column(DateTime(timezone=True), nullable=True)
+    # When set, member keeps its rank slot but gets no stub (dismissed / no_year / unreleased / …).
+    not_stubbed_reason = Column(String(64), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, server_default=text("now()"))
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utcnow,
+        server_default=text("now()"),
+        onupdate=func.now(),
+    )
+
+    source = relationship("CatalogSource", back_populates="members")
+
+    def __repr__(self):
+        return (
+            f"<CatalogSourceMember(source_id={self.source_id}, "
+            f"canonical_id={self.canonical_id!r}, rank={self.rank})>"
+        )
+
+
+class CatalogDismiss(Base):
+    """Global dismiss tombstone per canonical id (Hide from sources); undo clears row or sets undone_at."""
+
+    __tablename__ = "catalog_dismiss"
+    __table_args__ = (
+        Index("ux_catalog_dismiss_media_canonical", "media_type", "canonical_id", unique=True),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    media_type = Column(String(16), nullable=False, default="movie")
+    canonical_id = Column(String(64), nullable=False)
+    dismissed_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, server_default=text("now()"))
+    undone_at = Column(DateTime(timezone=True), nullable=True)
+
+    def __repr__(self):
+        return f"<CatalogDismiss(media_type={self.media_type!r}, canonical_id={self.canonical_id!r})>"
+

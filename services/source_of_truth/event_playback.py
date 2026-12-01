@@ -42,9 +42,14 @@ def _instance_label_for_row(row: Any) -> str | None:
 
 
 def _row_instance_key(row: Any) -> str:
+    from services.catalog_identity import CATALOG_SOURCED_INSTANCE_KEY, is_reserved_instance_key
+
     raw = str(getattr(row, 'instance_key', '') or '').strip().lower()
     arr_type = 'radarr' if hasattr(row, 'tmdbid') else 'sonarr'
     if raw:
+        # Keep catalog-sourced keys as-is; never canonicalize to primary Arr.
+        if is_reserved_instance_key(raw):
+            return CATALOG_SOURCED_INSTANCE_KEY
         inst = settings.resolve_arr_instance(arr_type, instance_key=raw)
         if inst and inst.get('instance_key'):
             canonical = str(inst.get('instance_key')).strip().lower()
@@ -57,6 +62,8 @@ def _row_instance_key(row: Any) -> str:
         return raw
     instance_id = str(getattr(row, 'instance_id', '') or '').strip().lower()
     if instance_id:
+        if is_reserved_instance_key(instance_id):
+            return CATALOG_SOURCED_INSTANCE_KEY
         inst = settings.resolve_arr_instance(arr_type, instance_id=instance_id)
         if inst and inst.get('instance_key'):
             return str(inst.get('instance_key')).strip().lower()

@@ -503,12 +503,22 @@ def process_movie_add_event(payload: dict[str, Any], instance: str | None = None
         session.add(movie_row)
         session.commit()
         movie_pk = int(movie_row.id)
+        tmdb_for_catalog = int(fields.get("tmdbid") or 0) or None
         session.expunge(movie_row)
         try:
             session.close()
         except Exception:
             pass
         session = None
+
+        # Catalog sourcing: Arr now owns this title; retire any sourced stub.
+        if tmdb_for_catalog:
+            try:
+                from services.catalog_sync import on_arr_movie_created
+
+                on_arr_movie_created(tmdbid=tmdb_for_catalog)
+            except Exception:
+                pass
 
         # TMDB poster resolve with no pooled checkout held.
         from services.poster_language import resolve_localized_poster_for_movie
@@ -1190,6 +1200,7 @@ def process_movie_deleted_event(payload: dict[str, Any], instance: str | None = 
         movie_row.is_deleted = True
         movie_row.has_file = False
         movie_row.radarr_filepath = None
+        tmdb_for_catalog = int(getattr(movie_row, "tmdbid", 0) or 0) or None
         session.add(movie_row)
         session.flush()
         movie_row_id = int(movie_row.id)
@@ -1201,6 +1212,15 @@ def process_movie_deleted_event(payload: dict[str, Any], instance: str | None = 
             f"then enqueueing materialization (avoids long commit on webhook thread)",
             extra={"emoji_type": "info"},
         )
+
+        # Catalog sourcing: recreate sourced stub if still an active list member.
+        if tmdb_for_catalog:
+            try:
+                from services.catalog_sync import on_arr_movie_deleted
+
+                on_arr_movie_deleted(tmdbid=tmdb_for_catalog)
+            except Exception:
+                pass
 
         determination_stats = run_determination_for_entities(movie_ids=[movie_row_id])
         logger.info(

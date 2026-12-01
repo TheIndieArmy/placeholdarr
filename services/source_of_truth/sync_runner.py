@@ -311,8 +311,17 @@ def _default_instance_key(content_type: str) -> str:
 
 def _resolve_instance_identity(arr_type: str, instance_key: str | None) -> tuple[str, str]:
     """Resolve canonical instance_id + webhook instance_key for persisted rows."""
+    from services.catalog_identity import (
+        CATALOG_SOURCED_INSTANCE_ID,
+        CATALOG_SOURCED_INSTANCE_KEY,
+        is_reserved_instance_key,
+    )
+
     normalized_type = str(arr_type or '').strip().lower()
     normalized_key = str(instance_key or '').strip().lower()
+    if normalized_key and is_reserved_instance_key(normalized_key):
+        # Do not fall through to primary Arr when the row is catalog-sourced.
+        return CATALOG_SOURCED_INSTANCE_ID, CATALOG_SOURCED_INSTANCE_KEY
     item = None
     if normalized_key:
         item = settings.resolve_arr_instance(normalized_type, instance_key=normalized_key)

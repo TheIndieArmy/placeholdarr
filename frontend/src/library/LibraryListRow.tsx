@@ -80,13 +80,13 @@ export function LibraryListRow(props: LibraryListRowProps) {
             <span className="font-semibold tabular-nums" style={yearStyle}>
               {props.item.year || "—"}
             </span>
-            {props.item.instance_label ? (
+            {props.item.catalog_badge || props.item.instance_label ? (
               <span
                 className={`truncate font-headline uppercase tracking-wider text-[10px] ${
                   isLight ? "text-slate-500" : "text-slate-500"
                 }`}
               >
-                {props.item.instance_label}
+                {props.item.catalog_badge || props.item.instance_label}
               </span>
             ) : null}
           </div>

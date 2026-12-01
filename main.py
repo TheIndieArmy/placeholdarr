@@ -648,6 +648,10 @@ app.include_router(whats_new_router)
 from routes.dummy_media import router as dummy_media_router
 app.include_router(dummy_media_router)
 
+# Catalog sourcing Settings shell (sources CRUD + totals)
+from routes.catalog_sources import router as catalog_sources_router
+app.include_router(catalog_sources_router)
+
 # System actions (restart) from the Settings UI
 from routes.system import router as system_router
 app.include_router(system_router)

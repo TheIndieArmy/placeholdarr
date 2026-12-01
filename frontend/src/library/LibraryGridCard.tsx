@@ -125,7 +125,8 @@ function revealDetailRows(item: LibraryItem): { label: string; value: string }[]
   ];
   if (item.status) rows.push({ label: "Status", value: item.status });
   if (item.determination) rows.push({ label: "Determination", value: item.determination });
-  if (item.instance_label) rows.push({ label: "Instance", value: item.instance_label });
+  if (item.catalog_badge) rows.push({ label: "Catalog", value: item.catalog_badge });
+  else if (item.instance_label) rows.push({ label: "Instance", value: item.instance_label });
   if (isSeries && counts.total > 0) {
     rows.push({
       label: "Episodes",
@@ -263,7 +264,8 @@ function stackCard(
   const details: string[] = [];
   if (item.year) details.push(String(item.year));
   details.push(item.type === "series" ? "Series" : "Film");
-  if (item.instance_label) details.push(item.instance_label);
+  if (item.catalog_badge) details.push(item.catalog_badge);
+  else if (item.instance_label) details.push(item.instance_label);
 
   const stackColor = stackThemeColor(opts.isLight, opts.accent);
 

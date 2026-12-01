@@ -16,17 +16,26 @@ class MovieRepository:
         return self.session.query(Movie).filter_by(id=movieid).first()
 
     def add(self, **kwargs) -> Movie:
-        if 'instance_id' not in kwargs:
-            if 'instance_key' in kwargs and kwargs.get('instance_key'):
-                key = str(kwargs.get('instance_key') or '').strip().lower()
-                item = settings.resolve_arr_instance('radarr', instance_key=key) or {}
-                kwargs['instance_id'] = str(item.get('instance_id') or f"radarr:{key}").strip().lower()
-            else:
-                item = settings.resolve_arr_instance('radarr') or {}
-                kwargs['instance_id'] = str(item.get('instance_id') or 'radarr:primary').strip().lower()
-        if 'instance_key' not in kwargs:
-            item = settings.resolve_arr_instance('radarr', instance_id=kwargs.get('instance_id')) or settings.resolve_arr_instance('radarr') or {}
-            kwargs['instance_key'] = str(item.get('instance_key') or 'radarr_std').strip().lower()
+        from services.catalog_identity import (
+            apply_sourced_instance_identity,
+            is_reserved_instance_key,
+        )
+
+        key_hint = str(kwargs.get("instance_key") or kwargs.get("instance_id") or "").strip().lower()
+        if is_reserved_instance_key(key_hint):
+            apply_sourced_instance_identity(kwargs)
+        else:
+            if 'instance_id' not in kwargs:
+                if 'instance_key' in kwargs and kwargs.get('instance_key'):
+                    key = str(kwargs.get('instance_key') or '').strip().lower()
+                    item = settings.resolve_arr_instance('radarr', instance_key=key) or {}
+                    kwargs['instance_id'] = str(item.get('instance_id') or f"radarr:{key}").strip().lower()
+                else:
+                    item = settings.resolve_arr_instance('radarr') or {}
+                    kwargs['instance_id'] = str(item.get('instance_id') or 'radarr:primary').strip().lower()
+            if 'instance_key' not in kwargs:
+                item = settings.resolve_arr_instance('radarr', instance_id=kwargs.get('instance_id')) or settings.resolve_arr_instance('radarr') or {}
+                kwargs['instance_key'] = str(item.get('instance_key') or 'radarr_std').strip().lower()
         movie = Movie(**kwargs)
         self.session.add(movie)
         self.session.commit()

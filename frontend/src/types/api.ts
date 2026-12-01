@@ -212,6 +212,14 @@ export interface LibraryItemStats {
   episode_missing?: number;
 }
 
+export interface LibraryCatalogMembership {
+  source_id: number;
+  source_name: string;
+  source_type: string;
+  rank: number;
+  not_stubbed_reason?: string | null;
+}
+
 export interface LibraryItem {
   id: string;
   item_id: number;
@@ -230,6 +238,11 @@ export interface LibraryItem {
   instance_key?: string | null;
   instance_id?: string | null;
   instance_label?: string | null;
+  /** True when this Library row is a catalog_sourced stub (not Arr). */
+  is_catalog_sourced?: boolean;
+  /** Membership chips / badge text from catalog sources. */
+  catalog_memberships?: LibraryCatalogMembership[];
+  catalog_badge?: string | null;
   arr_link?: string | null;
   determination?: string | null;
   status?: string | null;

@@ -32,6 +32,7 @@ import {
 } from "./api/dashboard";
 import { getCollectionPlexSections } from "./api/collections";
 import { DestinationMapEditor } from "./settings/DestinationMapEditor";
+import { CatalogSourcesSettings } from "./settings/CatalogSourcesSettings";
 import { PathMappingsEditor } from "./settings/PathMappingsEditor";
 import type { IntegrationsStatusResponse, LastPlaybackSummary, PlexSectionOption } from "./types/api";
 import { postTaskAbandon, postTaskRun } from "./api/tasks";
@@ -421,6 +422,7 @@ const SETTINGS_SECTION_ORDER = [
   "Density & Lookahead",
   "Playback",
   "Watchlist",
+  "Catalog sources",
   "Library sync",
   "Calendar",
   "Status Updates",
@@ -441,6 +443,7 @@ const SETTINGS_SECTION_ICONS: Record<string, string> = {
   "Density & Lookahead": "fast_forward",
   Playback: "play_circle",
   Watchlist: "playlist_add_check",
+  "Catalog sources": "explore",
   "Status Updates": "edit_notifications",
   "Poster Art": "image",
   "Dummy Video": "movie",
@@ -457,6 +460,7 @@ const SETTINGS_SECTION_SLUGS: Record<string, string> = {
   "Density & Lookahead": "density-lookahead",
   Playback: "playback",
   Watchlist: "watchlist",
+  "Catalog sources": "catalog-sources",
   "Status Updates": "status-updates",
   "Poster Art": "poster-art",
   "Dummy Video": "dummy-video",
@@ -724,6 +728,11 @@ const SETTINGS_UI_HIDDEN_FIELD_KEYS = new Set<string>([
   "WATCHLIST_SONARR_INSTANCE_KEY",
   "WATCHLIST_SONARR_QUALITY_PROFILE_ID",
   "WATCHLIST_SONARR_ROOT_FOLDER",
+  // Catalog sources: Arr target / tag / prune days are per-list in CatalogSourcesSettings.
+  "CATALOG_RADARR_ADD_TARGET_JSON",
+  "CATALOG_SONARR_ADD_TARGET_JSON",
+  "CATALOG_SOURCING_TAG",
+  "CATALOG_PRUNE_HYSTERESIS_DAYS",
   // Watchlist RSS / poll meta (filled by sync; not edited by hand).
   "WATCHLIST_RSS_SELF_URL",
   "WATCHLIST_RSS_FRIENDS_URL",
@@ -11808,6 +11817,32 @@ function SettingsPanel(props: {
                     </p>
                   ),
                 })
+              ) : active.name === "Catalog sources" ? (
+                <div className="px-6 py-5">
+                  <CatalogSourcesSettings
+                    values={props.values}
+                    accentHex={accent.hex}
+                    onChange={(key, value) => handleSettingsValueChange(key, value)}
+                    fieldsSlot={
+                      <SettingsDensityFrame
+                        legend="Catalog sources"
+                        intro={
+                          <p>
+                            Bring TMDB lists (Trending, Popular, and more) into your placeholder library. Titles already
+                            in Radarr stay on those lists and keep using their Radarr placeholder. Pin and Never still
+                            apply only to Radarr titles.
+                          </p>
+                        }
+                      >
+                        {active.fields
+                          .filter((field) => !SETTINGS_UI_HIDDEN_FIELD_KEYS.has(field.key))
+                          .map((field) => (
+                            <Fragment key={field.key}>{renderStandardField(field, { density: true })}</Fragment>
+                          ))}
+                      </SettingsDensityFrame>
+                    }
+                  />
+                </div>
               ) : active.name === "Watchlist" ? (
                 (() => {
                   const watchlistArrKeySet = new Set<string>(WATCHLIST_ARR_SECTION_KEYS);

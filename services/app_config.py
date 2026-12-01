@@ -1311,6 +1311,122 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
                 "default": "",
             },
         ),
+        (
+            "ENABLE_CATALOG_SOURCING",
+            {
+                "section": "Catalog sources",
+                "label": "Enable catalog sources",
+                "description": (
+                    "Show movies from TMDB lists (like Trending or Popular) in your placeholder library, even when "
+                    "they are not in Radarr yet. Set a destination folder below, then give each list a Radarr instance."
+                ),
+                "type": "bool",
+                "restart_required": False,
+                "default": False,
+            },
+        ),
+        (
+            "CATALOG_SOURCED_DEST_FOLDER",
+            {
+                "section": "Catalog sources",
+                "label": "Placeholder folder for sourced movies",
+                "description": (
+                    "Where Placeholdarr writes stubs for sourced titles. Use your placeholder library folder, not the "
+                    "folder Radarr uses for real downloads."
+                ),
+                "type": "path",
+                "depends_on": "ENABLE_CATALOG_SOURCING",
+                "restart_required": False,
+                "default": "",
+            },
+        ),
+        (
+            "CATALOG_SOURCED_PLEX_SECTION_ID",
+            {
+                "section": "Catalog sources",
+                "label": "Plex library for sourced movies",
+                "description": (
+                    "Optional Plex library section for that folder. Leave at 0 to use your usual movie library mapping."
+                ),
+                "type": "int",
+                "depends_on": "ENABLE_CATALOG_SOURCING",
+                "restart_required": False,
+                "default": 0,
+                "min": 0,
+            },
+        ),
+        (
+            "CATALOG_GLOBAL_STUB_CAP",
+            {
+                "section": "Catalog sources",
+                "label": "Maximum sourced placeholders",
+                "description": (
+                    "Upper limit on sourced placeholders across all lists. New ones pause when you hit this number. "
+                    "Titles that return after you remove them from Radarr can still come back."
+                ),
+                "type": "int",
+                "depends_on": "ENABLE_CATALOG_SOURCING",
+                "restart_required": False,
+                "default": 500,
+                "min": 1,
+            },
+        ),
+        (
+            "CATALOG_PRUNE_HYSTERESIS_DAYS",
+            {
+                "section": "Catalog sources",
+                "label": "Keep leftover titles for (days)",
+                "description": (
+                    "When a movie drops off a list, wait this many days (and at least two successful syncs) before "
+                    "removing its sourced placeholder. Turning a source off or hiding a title still cleans up right away."
+                ),
+                "type": "int",
+                "depends_on": "ENABLE_CATALOG_SOURCING",
+                "restart_required": False,
+                "default": 7,
+                "min": 1,
+                "max": 90,
+            },
+        ),
+        (
+            "CATALOG_SOURCING_TAG",
+            {
+                "section": "Catalog sources",
+                "label": "Radarr tag when adding",
+                "description": (
+                    "Tag Placeholdarr applies in Radarr when a sourced title is added "
+                    "(default placeholdarr-sourced)."
+                ),
+                "type": "string",
+                "depends_on": "ENABLE_CATALOG_SOURCING",
+                "restart_required": False,
+                "default": "placeholdarr-sourced",
+            },
+        ),
+        (
+            "CATALOG_RADARR_ADD_TARGET_JSON",
+            {
+                "section": "Catalog sources",
+                "label": "Default Radarr add target",
+                "description": "Radarr instance used when you play a sourced title or add it from the Library.",
+                "type": "string",
+                "depends_on": "ENABLE_CATALOG_SOURCING",
+                "restart_required": False,
+                "default": "[]",
+            },
+        ),
+        (
+            "CATALOG_SONARR_ADD_TARGET_JSON",
+            {
+                "section": "Catalog sources",
+                "label": "Default Sonarr add target",
+                "description": "Reserved for TV sources in a later update.",
+                "type": "string",
+                "depends_on": "ENABLE_CATALOG_SOURCING",
+                "restart_required": False,
+                "default": "[]",
+            },
+        ),
 
         (
             "PLACEHOLDER_STATUS_UPDATES",
@@ -2246,6 +2362,8 @@ def _validate_value(key: str, raw_value: Any) -> Any:
         value = _coerce_int(raw_value)
         if "min" in meta and value < int(meta["min"]):
             raise ValueError(f"must be >= {meta['min']}")
+        if "max" in meta and value > int(meta["max"]):
+            raise ValueError(f"must be <= {meta['max']}")
     elif value_type == "url":
         value = _coerce_url(raw_value)
     elif value_type == "path":

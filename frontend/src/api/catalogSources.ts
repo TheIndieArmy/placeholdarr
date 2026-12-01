@@ -1,0 +1,165 @@
+import { fetchJson } from "./client";
+
+export type CatalogSourceRow = {
+  id: number;
+  name: string;
+  source_type: string;
+  media_type: string;
+  enabled: boolean;
+  cap_n: number;
+  config: Record<string, unknown>;
+  last_run_at: string | null;
+  last_run_summary: Record<string, unknown> | null;
+  created_at: string | null;
+  updated_at: string | null;
+};
+
+export type CatalogSourceTotals = {
+  members: number;
+  covered_by_arr: number;
+  not_stubbed: number;
+  sourced_stubs: number;
+  leaving: number;
+  dismissed: number;
+  global_cap: number;
+  global_cap_used: number;
+};
+
+export type CatalogLocaleOption = { value: string; label: string };
+
+export type CatalogSourceReadiness = {
+  enabled: boolean;
+  ready: boolean;
+  missing: string[];
+  has_dest: boolean;
+  has_radarr_target: boolean;
+  lists_with_arr_target?: number;
+  source_count: number;
+  run_available: boolean;
+  run_note: string;
+  suggested_dest?: { dest_folder: string; plex_section_id: number };
+  region_options?: CatalogLocaleOption[];
+  language_options?: CatalogLocaleOption[];
+};
+
+export type CatalogSourceTypeOption = { value: string; label: string };
+
+export function getCatalogSourcesMeta() {
+  return fetchJson<{
+    source_types: CatalogSourceTypeOption[];
+    media_types: CatalogSourceTypeOption[];
+    readiness: CatalogSourceReadiness;
+    totals: CatalogSourceTotals;
+    suggested_dest?: { dest_folder: string; plex_section_id: number };
+    region_options?: CatalogLocaleOption[];
+    language_options?: CatalogLocaleOption[];
+  }>("/api/catalog-sources/meta");
+}
+
+export function listCatalogSources() {
+  return fetchJson<{ sources: CatalogSourceRow[]; totals: CatalogSourceTotals }>("/api/catalog-sources");
+}
+
+export function createCatalogSource(body: {
+  name: string;
+  source_type: string;
+  media_type?: string;
+  enabled?: boolean;
+  cap_n?: number;
+  config?: Record<string, unknown>;
+}) {
+  return fetchJson<{ source: CatalogSourceRow }>("/api/catalog-sources", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export function updateCatalogSource(
+  id: number,
+  body: Partial<{
+    name: string;
+    source_type: string;
+    media_type: string;
+    enabled: boolean;
+    cap_n: number;
+    config: Record<string, unknown>;
+  }>,
+) {
+  return fetchJson<{ source: CatalogSourceRow }>(`/api/catalog-sources/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export function deleteCatalogSource(id: number) {
+  return fetchJson<{
+    ok: boolean;
+    deleted_id: number;
+    name: string;
+    memberships_removed: number;
+    sourced_stubs_removed: number;
+    note?: string;
+  }>(`/api/catalog-sources/${id}`, { method: "DELETE" });
+}
+
+export function removeAllCatalogSourcedStubs(confirm: boolean) {
+  return fetchJson<{
+    ok: boolean;
+    needs_confirm?: boolean;
+    sourced_stubs?: number;
+    removed?: number;
+    message?: string;
+  }>(`/api/catalog-sources/remove-all-stubs?confirm=${confirm ? "true" : "false"}`, {
+    method: "POST",
+  });
+}
+
+export type CatalogMemberRow = {
+  id: number;
+  rank: number;
+  canonical_id: string;
+  tmdb_id: number | null;
+  title: string | null;
+  year: number | null;
+  poster_url: string | null;
+  not_stubbed_reason: string | null;
+  missing_since: string | null;
+  stub_state: string;
+};
+
+export function runCatalogSourcesSync(sourceId?: number) {
+  return fetchJson<{ ok: boolean; started?: boolean; message?: string; source_id?: number | null }>(
+    "/api/catalog-sources/run",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(sourceId != null ? { source_id: sourceId } : {}),
+    },
+  );
+}
+
+export function getCatalogSourceMembers(sourceId: number, limit = 200) {
+  return fetchJson<{
+    source: CatalogSourceRow;
+    members: CatalogMemberRow[];
+    count: number;
+  }>(`/api/catalog-sources/${sourceId}/members?limit=${limit}`);
+}
+
+export function dismissCatalogTitle(canonicalId: string, mediaType = "movie") {
+  return fetchJson<{ ok: boolean; dismissed?: boolean }>("/api/catalog-sources/dismiss", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ media_type: mediaType, canonical_id: canonicalId }),
+  });
+}
+
+export function undoDismissCatalogTitle(canonicalId: string, mediaType = "movie") {
+  return fetchJson<{ ok: boolean; undone?: boolean }>("/api/catalog-sources/dismiss/undo", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ media_type: mediaType, canonical_id: canonicalId }),
+  });
+}

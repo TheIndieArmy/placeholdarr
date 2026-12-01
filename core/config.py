@@ -223,6 +223,17 @@ class Settings(BaseSettings):
     WATCHLIST_ARR_TAGS: str = "placeholdarr-watchlist"
     WATCHLIST_LAST_POLL_AT: Optional[str] = None
     WATCHLIST_LAST_ERROR: Optional[str] = None
+
+    # Catalog sourcing (TMDB feeds → memberships / catalog_sourced stubs)
+    ENABLE_CATALOG_SOURCING: bool = False
+    CATALOG_SOURCED_DEST_FOLDER: str = ""
+    CATALOG_SOURCED_PLEX_SECTION_ID: int = 0
+    CATALOG_GLOBAL_STUB_CAP: int = 500
+    CATALOG_PRUNE_HYSTERESIS_DAYS: int = 7
+    CATALOG_SOURCING_TAG: str = "placeholdarr-sourced"
+    # JSON list of {instance_key, quality_profile_id, root_folder_path}; first entry is default play/add target.
+    CATALOG_RADARR_ADD_TARGET_JSON: str = "[]"
+    CATALOG_SONARR_ADD_TARGET_JSON: str = "[]"
     
     # Jellyfin
     JELLYFIN_URL: Optional[str] = None
@@ -1006,6 +1017,14 @@ class Settings(BaseSettings):
         if not instances:
             return None
         normalized_type = str(arr_type or "").strip().lower()
+
+        # Catalog-sourced rows are not Arr servers. Never fall through to primary.
+        from services.catalog_identity import is_reserved_instance_key
+
+        if instance_id and is_reserved_instance_key(instance_id):
+            return None
+        if instance_key and is_reserved_instance_key(instance_key):
+            return None
 
         if instance_id:
             target_id = str(instance_id).strip().lower()

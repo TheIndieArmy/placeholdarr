@@ -89,8 +89,13 @@ def _queue_monitor_arr_target(
     Require a concrete ``instance_key`` on the catalog row. Do not fall back to
     ``is_4k`` resolution: with three or more Arr slots that flag is ambiguous.
     """
+    from services.catalog_identity import is_reserved_instance_key
+
     if movie is not None:
         key = _normalize_instance_key(getattr(movie, "instance_key", None))
+        if key and is_reserved_instance_key(key):
+            # Catalog-sourced rows have no Arr queue to poll until add-on-play creates an Arr row.
+            return None
         if key:
             return ("radarr", key)
         logger.warning(
@@ -105,6 +110,8 @@ def _queue_monitor_arr_target(
         series_obj = getattr(season, "series", None) if season else None
     if series_obj is not None:
         key = _normalize_instance_key(getattr(series_obj, "instance_key", None))
+        if key and is_reserved_instance_key(key):
+            return None
         if key:
             return ("sonarr", key)
         logger.warning(

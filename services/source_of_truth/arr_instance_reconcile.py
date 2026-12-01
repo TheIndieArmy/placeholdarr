@@ -74,7 +74,13 @@ def tombstone_rows_for_removed_instance_ids(removed_instance_ids: set[str] | lis
     Complements key-based tombstone: after remove/transplant the surviving slot
     may still alias an old key, but the removed server's ``instance_id`` must go.
     """
-    removed = {str(x or "").strip().lower() for x in (removed_instance_ids or []) if str(x or "").strip()}
+    from services.catalog_identity import is_reserved_instance_key
+
+    removed = {
+        str(x or "").strip().lower()
+        for x in (removed_instance_ids or [])
+        if str(x or "").strip() and not is_reserved_instance_key(x)
+    }
     empty = {
         "movies_tombstoned": 0,
         "series_tombstoned": 0,
@@ -163,11 +169,15 @@ def tombstone_rows_for_removed_instance_ids(removed_instance_ids: set[str] | lis
 def tombstone_unconfigured_arr_rows(arr_instances_json: str) -> dict[str, Any]:
     """Mark movies/series (and children) deleted when their instance_key is not in the saved ARR config.
 
-    When no Radarr (or Sonarr) rows exist in config, all corresponding DB rows are tombstoned.
+    When no Radarr (or Sonarr) rows exist in config, non-reserved rows of that type are tombstoned.
+    Reserved catalog-sourcing keys (``catalog_sourced``) are never tombstoned here.
 
     Returns stats plus ``movie_ids`` / ``episode_ids`` for scoped follow-up passes.
     """
+    from services.catalog_identity import reserved_instance_keys_for_sql
+
     rad_keys, son_keys = _parse_allowed_keys(arr_instances_json)
+    reserved_keys = reserved_instance_keys_for_sql()
     stats = {
         "movies_tombstoned": 0,
         "series_tombstoned": 0,
@@ -180,6 +190,8 @@ def tombstone_unconfigured_arr_rows(arr_instances_json: str) -> dict[str, Any]:
     try:
         # --- Movies (Radarr) ---
         mq = session.query(Movie.id).filter(Movie.is_deleted == False)  # noqa: E712
+        if reserved_keys:
+            mq = mq.filter(~Movie.instance_key.in_(reserved_keys))
         if rad_keys:
             mq = mq.filter(~Movie.instance_key.in_(tuple(rad_keys)))
         movie_ids = [int(r[0]) for r in mq.all()]
@@ -192,6 +204,8 @@ def tombstone_unconfigured_arr_rows(arr_instances_json: str) -> dict[str, Any]:
 
         # --- Series (Sonarr) + seasons + episodes ---
         sq = session.query(Series.id).filter(Series.is_deleted == False)  # noqa: E712
+        if reserved_keys:
+            sq = sq.filter(~Series.instance_key.in_(reserved_keys))
         if son_keys:
             sq = sq.filter(~Series.instance_key.in_(tuple(son_keys)))
         series_ids = [int(r[0]) for r in sq.all()]

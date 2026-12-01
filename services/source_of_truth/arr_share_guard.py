@@ -215,6 +215,24 @@ def configured_instance_keys(arr_type: str) -> set[str]:
     return keys
 
 
+def disk_cleanup_instance_keys(arr_type: str) -> set[str]:
+    """Configured Arr keys plus reserved catalog_sourced keys (path teardown coexistence)."""
+    keys = set(configured_instance_keys(arr_type))
+    try:
+        from services.catalog_identity import reserved_instance_keys_for_sql
+
+        for raw in reserved_instance_keys_for_sql():
+            k = _normalize_instance_key(raw)
+            if k:
+                keys.add(k)
+            raw_s = str(raw or "").strip().lower()
+            if raw_s:
+                keys.add(raw_s)
+    except Exception:
+        pass
+    return keys
+
+
 def filter_movie_disk_cleanup_paths(session, movie: Movie, paths: list[str]) -> list[str]:
     """Remove paths still referenced by a non-deleted movie with the same TMDB id on a configured instance."""
     if not protect_shared_placeholder_disk_paths("radarr"):
@@ -222,7 +240,7 @@ def filter_movie_disk_cleanup_paths(session, movie: Movie, paths: list[str]) -> 
     tmdbid = int(getattr(movie, "tmdbid", None) or 0)
     if not tmdbid or not paths:
         return paths
-    allowed = configured_instance_keys("radarr")
+    allowed = disk_cleanup_instance_keys("radarr")
     if not allowed:
         return paths
     mid = int(getattr(movie, "id", 0) or 0)
@@ -301,7 +319,7 @@ def filter_episode_disk_cleanup_paths(
     sid = int(getattr(series, "id", 0) or 0)
     if not tvdbid or not paths:
         return paths
-    allowed = configured_instance_keys("sonarr")
+    allowed = disk_cleanup_instance_keys("sonarr")
     if not allowed:
         return paths
 
