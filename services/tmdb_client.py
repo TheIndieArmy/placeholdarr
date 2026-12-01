@@ -244,6 +244,7 @@ def _normalize_item(raw: dict[str, Any], media_type: str) -> dict[str, Any] | No
             last_year = int(raw.get("last_year") or 0) or None
         except (TypeError, ValueError):
             last_year = None
+    overview = str(raw.get("overview") or "").strip() or None
     return {
         "tmdb_id": int(tmdb_id),
         "title": title,
@@ -255,6 +256,8 @@ def _normalize_item(raw: dict[str, Any], media_type: str) -> dict[str, Any] | No
         "vote_average": raw.get("vote_average"),
         "vote_count": raw.get("vote_count"),
         "poster_path": raw.get("poster_path"),
+        "backdrop_path": raw.get("backdrop_path"),
+        "overview": overview,
         "genre_ids": [int(g) for g in (raw.get("genre_ids") or []) if g is not None],
         "original_language": raw.get("original_language") or None,
     }
@@ -518,6 +521,94 @@ def fetch_genres(media_type: str) -> list[dict[str, Any]]:
     ]
     _cache_set(cache_key, genres)
     return genres
+
+
+def genre_names_for_ids(media_type: str, genre_ids: list[int] | None) -> list[str]:
+    """Map TMDB genre ids to display names (Arr-shaped string list)."""
+    ids: list[int] = []
+    for raw in genre_ids or []:
+        try:
+            gid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if gid and gid not in ids:
+            ids.append(gid)
+    if not ids:
+        return []
+    try:
+        by_id = {int(g["id"]): str(g["name"]) for g in fetch_genres(media_type) if g.get("id") is not None}
+    except TmdbError:
+        return []
+    return [by_id[i] for i in ids if i in by_id]
+
+
+def _us_movie_certification(release_dates_payload: Any) -> str | None:
+    if not isinstance(release_dates_payload, dict):
+        return None
+    results = release_dates_payload.get("results")
+    if not isinstance(results, list):
+        return None
+    for row in results:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("iso_3166_1") or "").upper() != "US":
+            continue
+        for entry in row.get("release_dates") or []:
+            if not isinstance(entry, dict):
+                continue
+            cert = str(entry.get("certification") or "").strip()
+            if cert:
+                return cert
+    return None
+
+
+def fetch_movie_details(tmdb_id: int) -> dict[str, Any]:
+    """Cached movie detail fields for catalog_sourced enrichment.
+
+    Locked column set (mapped onto Movie Arr-shaped fields by callers):
+    overview, genres (names), runtime, imdb_id, certification (US), backdrop_path,
+    vote_average / vote_count.
+    """
+    tid = int(tmdb_id)
+    cache_key = f"/movie/{tid}?append=release_dates&enrich=v1"
+    cached = _cache_get(cache_key, _CACHE_TTL_SECONDS)
+    if cached is not None:
+        return cached
+
+    data = _request(f"/movie/{tid}", {"append_to_response": "release_dates"})
+    genres = [
+        str(g.get("name") or "").strip()
+        for g in (data.get("genres") or [])
+        if isinstance(g, dict) and str(g.get("name") or "").strip()
+    ]
+    try:
+        runtime = int(data.get("runtime") or 0) or None
+    except (TypeError, ValueError):
+        runtime = None
+    try:
+        vote_average = float(data.get("vote_average")) if data.get("vote_average") is not None else None
+    except (TypeError, ValueError):
+        vote_average = None
+    try:
+        vote_count = int(data.get("vote_count") or 0) or None
+    except (TypeError, ValueError):
+        vote_count = None
+    out = {
+        "tmdb_id": tid,
+        "title": str(data.get("title") or data.get("original_title") or "").strip() or None,
+        "overview": str(data.get("overview") or "").strip() or None,
+        "genres": genres,
+        "runtime": runtime,
+        "imdb_id": str(data.get("imdb_id") or "").strip() or None,
+        "certification": _us_movie_certification(data.get("release_dates")),
+        "poster_path": data.get("poster_path"),
+        "backdrop_path": data.get("backdrop_path"),
+        "vote_average": vote_average,
+        "vote_count": vote_count,
+        "release_date": str(data.get("release_date") or "").strip() or None,
+    }
+    _cache_set(cache_key, out)
+    return out
 
 
 def fetch_watch_providers(media_type: str, watch_region: str = "US") -> list[dict[str, Any]]:

@@ -383,7 +383,6 @@ def stub_totals() -> dict[str, Any]:
     finally:
         session.close()
 
-    cap = int(getattr(settings, "CATALOG_GLOBAL_STUB_CAP", 500) or 500)
     return {
         "members": int(members),
         "covered_by_arr": int(covered),
@@ -391,8 +390,6 @@ def stub_totals() -> dict[str, Any]:
         "sourced_stubs": int(sourced_stubs),
         "leaving": int(leaving),
         "dismissed": int(dismissed),
-        "global_cap": cap,
-        "global_cap_used": int(sourced_stubs) + int(leaving),
     }
 
 

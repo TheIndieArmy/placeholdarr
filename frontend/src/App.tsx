@@ -734,6 +734,8 @@ const SETTINGS_UI_HIDDEN_FIELD_KEYS = new Set<string>([
   "CATALOG_SONARR_ADD_TARGET_JSON",
   "CATALOG_SOURCING_TAG",
   "CATALOG_PRUNE_HYSTERESIS_DAYS",
+  // Soft global stub cap retired (Phase 5a); count stays on Catalog overview.
+  "CATALOG_GLOBAL_STUB_CAP",
   // Watchlist RSS / poll meta (filled by sync; not edited by hand).
   "WATCHLIST_RSS_SELF_URL",
   "WATCHLIST_RSS_FRIENDS_URL",
@@ -11843,9 +11845,9 @@ function SettingsPanel(props: {
                         legend="Catalog sources"
                         intro={
                           <p>
-                            Plumbing for sourced placeholders: enable Catalog, choose the destination folder and Plex
-                            section, and set the global placeholder cap. Manage TMDB lists on the Catalog page. Pin and
-                            Never still apply only to Radarr titles.
+                            Plumbing for sourced placeholders: enable Catalog, then choose the destination folder and
+                            Plex section. Manage TMDB lists on the Catalog page. Pin and Never still apply only to
+                            Radarr titles.
                           </p>
                         }
                       >

@@ -1359,10 +1359,10 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
             "CATALOG_GLOBAL_STUB_CAP",
             {
                 "section": "Catalog sources",
-                "label": "Maximum sourced placeholders",
+                "label": "Maximum sourced placeholders (retired)",
                 "description": (
-                    "Upper limit on sourced placeholders across all lists. New ones pause when you hit this number. "
-                    "Titles that return after you remove them from Radarr can still come back."
+                    "Retired: sourced placeholders are no longer blocked by a global ceiling. "
+                    "Catalog overview still shows the live placeholder count. Kept for older configs only."
                 ),
                 "type": "int",
                 "depends_on": "ENABLE_CATALOG_SOURCING",

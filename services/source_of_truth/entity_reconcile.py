@@ -44,7 +44,7 @@ class _ReconcileTargets:
     entity_type: str
     entity_id: int
     display_title: str
-    arr_kind: str  # "radarr" | "sonarr"
+    arr_kind: str  # "radarr" | "sonarr" | unused when skip_arr
     arr_id: int
     base_url: str
     api_key: str
@@ -52,6 +52,8 @@ class _ReconcileTargets:
     movie_row_ids: list[int]
     episode_row_ids: list[int]
     arr_label: str
+    # catalog_sourced (and other reserved keys): no Arr refresh/sync; sidecars still run.
+    skip_arr: bool = False
 
 
 def _entity_kind_label(entity_type: str) -> str:
@@ -603,8 +605,22 @@ def _resolve_targets(session, entity_type: str, entity_id: int) -> _ReconcileTar
         if not movie:
             raise ValueError("movie_not_found")
         instance_key = str(getattr(movie, "instance_key", "") or "").strip()
+        display_title = str(getattr(movie, "title", "") or "").strip() or f"Movie #{eid}"
         if is_reserved_instance_key(instance_key):
-            raise ValueError("catalog_sourced_not_arr_reconcile")
+            return _ReconcileTargets(
+                entity_type=kind,
+                entity_id=eid,
+                display_title=display_title,
+                arr_kind="radarr",
+                arr_id=0,
+                base_url="",
+                api_key="",
+                instance_key=instance_key,
+                movie_row_ids=[int(movie.id)],
+                episode_row_ids=[],
+                arr_label="Catalog",
+                skip_arr=True,
+            )
         radarr_id = getattr(movie, "radarrid", None)
         if radarr_id is None:
             raise ValueError("movie_missing_radarr_id")
@@ -613,7 +629,6 @@ def _resolve_targets(session, entity_type: str, entity_id: int) -> _ReconcileTar
         api_key = str(resolved.get("api_key") or "").strip()
         if not base_url or not api_key:
             raise ValueError("radarr_not_configured")
-        display_title = str(getattr(movie, "title", "") or "").strip() or f"Movie #{eid}"
         return _ReconcileTargets(
             entity_type=kind,
             entity_id=eid,
@@ -635,8 +650,22 @@ def _resolve_targets(session, entity_type: str, entity_id: int) -> _ReconcileTar
         if not series:
             raise ValueError("series_not_found")
         instance_key = str(getattr(series, "instance_key", "") or "").strip()
+        display_title = str(getattr(series, "title", "") or "").strip() or f"Series #{eid}"
         if is_reserved_instance_key(instance_key):
-            raise ValueError("catalog_sourced_not_arr_reconcile")
+            return _ReconcileTargets(
+                entity_type=kind,
+                entity_id=eid,
+                display_title=display_title,
+                arr_kind="sonarr",
+                arr_id=0,
+                base_url="",
+                api_key="",
+                instance_key=instance_key,
+                movie_row_ids=[],
+                episode_row_ids=_episode_row_ids_for_series(session, eid),
+                arr_label="Catalog",
+                skip_arr=True,
+            )
         sonarr_id = getattr(series, "sonarrid", None)
         if sonarr_id is None:
             raise ValueError("series_missing_sonarr_id")
@@ -645,7 +674,6 @@ def _resolve_targets(session, entity_type: str, entity_id: int) -> _ReconcileTar
         api_key = str(resolved.get("api_key") or "").strip()
         if not base_url or not api_key:
             raise ValueError("sonarr_not_configured")
-        display_title = str(getattr(series, "title", "") or "").strip() or f"Series #{eid}"
         return _ReconcileTargets(
             entity_type=kind,
             entity_id=eid,
@@ -671,8 +699,22 @@ def _resolve_targets(session, entity_type: str, entity_id: int) -> _ReconcileTar
         if not season or not series:
             raise ValueError("episode_series_not_found")
         instance_key = str(getattr(series, "instance_key", "") or "").strip()
+        display_title = _resolve_display_title(session, kind, eid)
         if is_reserved_instance_key(instance_key):
-            raise ValueError("catalog_sourced_not_arr_reconcile")
+            return _ReconcileTargets(
+                entity_type=kind,
+                entity_id=eid,
+                display_title=display_title,
+                arr_kind="sonarr",
+                arr_id=0,
+                base_url="",
+                api_key="",
+                instance_key=instance_key,
+                movie_row_ids=[],
+                episode_row_ids=[int(episode.id)],
+                arr_label="Catalog",
+                skip_arr=True,
+            )
         sonarr_id = getattr(series, "sonarrid", None)
         if sonarr_id is None:
             raise ValueError("series_missing_sonarr_id")
@@ -681,7 +723,6 @@ def _resolve_targets(session, entity_type: str, entity_id: int) -> _ReconcileTar
         api_key = str(resolved.get("api_key") or "").strip()
         if not base_url or not api_key:
             raise ValueError("sonarr_not_configured")
-        display_title = _resolve_display_title(session, kind, eid)
         return _ReconcileTargets(
             entity_type=kind,
             entity_id=eid,
@@ -697,6 +738,26 @@ def _resolve_targets(session, entity_type: str, entity_id: int) -> _ReconcileTar
         )
 
     raise ValueError(f"unsupported_entity_type:{kind}")
+
+
+def _refresh_catalog_sourced_movie_metadata(session, movie_id: int) -> bool:
+    """Pull TMDB detail fields onto a catalog_sourced movie before NFO rewrite."""
+    from services.catalog_sync import _apply_enrichment_fields, enrichment_from_tmdb_details
+
+    movie = session.query(Movie).filter(Movie.id == int(movie_id)).first()
+    if movie is None:
+        return False
+    tid = getattr(movie, "tmdbid", None)
+    if not tid:
+        return False
+    enrich = enrichment_from_tmdb_details(int(tid))
+    if not enrich:
+        return False
+    if not _apply_enrichment_fields(movie, enrich):
+        return False
+    session.add(movie)
+    session.commit()
+    return True
 
 
 def _placeholders_for_scope(session, *, movie_row_ids: list[int], episode_row_ids: list[int]) -> list[Placeholder]:
@@ -1127,6 +1188,41 @@ def process_entity_reconcile_job(session, job: Job) -> dict[str, Any]:
         # Check library gates BEFORE Arr wait so we do not burn a worker for 300s
         # only to defer rematerialize. Resume skips Arr when arr_done is set.
         arr_done = bool(payload.get("arr_done"))
+
+        # catalog_sourced: no Arr refresh/sync. Re-enrich movie metadata from TMDB, then
+        # continue with determination / materialization / NFO sidecars like Arr titles.
+        if targets.skip_arr and not arr_done:
+            _log_reconcile_info(
+                entity_type,
+                title,
+                "Catalog sourced: skipping Arr refresh",
+                job_id=int(job.id),
+            )
+            if entity_type == "movie":
+                try:
+                    if _refresh_catalog_sourced_movie_metadata(session, int(entity_id)):
+                        _log_reconcile_info(
+                            entity_type,
+                            title,
+                            "Refreshed TMDB metadata for sourced stub",
+                            job_id=int(job.id),
+                        )
+                except Exception as enrich_exc:
+                    _log_reconcile_warning(
+                        entity_type,
+                        title,
+                        f"TMDB metadata refresh for sourced stub failed: {enrich_exc}",
+                        job_id=int(job.id),
+                    )
+            payload = _payload_dict(job)
+            payload["arr_done"] = True
+            payload.pop("arr_command_id", None)
+            payload["display_title"] = title
+            job.payload = payload
+            session.add(job)
+            session.commit()
+            arr_done = True
+
         if not arr_done:
             if is_full_sync_active():
                 _set_job_step(session, job, "waiting_pipeline", arr_label=targets.arr_label)
@@ -1283,6 +1379,7 @@ def process_entity_reconcile_job(session, job: Job) -> dict[str, Any]:
                     movie_row_ids=[],
                     episode_row_ids=_episode_row_ids_for_series(session, entity_id),
                     arr_label=targets.arr_label,
+                    skip_arr=targets.skip_arr,
                 )
 
             # Persist Arr completion so a later pipeline defer resumes at rematerialize.
@@ -1323,12 +1420,13 @@ def process_entity_reconcile_job(session, job: Job) -> dict[str, Any]:
                     job_id=int(job.id),
                 )
         else:
-            _log_reconcile_info(
-                entity_type,
-                title,
-                "Resuming after Arr (pipeline was busy)",
-                job_id=int(job.id),
-            )
+            if not targets.skip_arr:
+                _log_reconcile_info(
+                    entity_type,
+                    title,
+                    "Resuming after Arr (pipeline was busy)",
+                    job_id=int(job.id),
+                )
             if entity_type == "series" and targets.arr_kind == "sonarr":
                 targets = _ReconcileTargets(
                     entity_type=targets.entity_type,
@@ -1342,6 +1440,7 @@ def process_entity_reconcile_job(session, job: Job) -> dict[str, Any]:
                     movie_row_ids=[],
                     episode_row_ids=_episode_row_ids_for_series(session, entity_id),
                     arr_label=targets.arr_label,
+                    skip_arr=targets.skip_arr,
                 )
 
         if is_full_sync_active() or not try_acquire_pipeline():

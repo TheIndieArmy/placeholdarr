@@ -114,7 +114,7 @@ export function CatalogSourcesSettings(props: {
         <div className="text-[13px] font-headline uppercase tracking-widest text-slate-400">Catalog lists</div>
         <p className="text-[13px] text-slate-500">
           Create TMDB lists, run sync, and maintain Plex shelves from the Catalog page. This Settings section only
-          controls enablement, destination, Plex section, and the global placeholder cap.
+          controls enablement, destination, and Plex section.
         </p>
         {props.onOpenCatalog ? (
           <button type="button" className={btnSecondaryClass} onClick={props.onOpenCatalog}>

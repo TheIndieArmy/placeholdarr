@@ -9,6 +9,15 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+### Added
+
+- **Catalog sourced enrichment**: Sync persists overview, genres, runtime, IMDb id, certification, fanart, and TMDB ratings onto `catalog_sourced` movie rows (list payload plus TMDB detail when thin).
+
+### Changed
+
+- **No soft sourced stub cap**: Catalog no longer blocks new sourced placeholders on a global ceiling; Catalog overview still shows the live placeholder count. Settings cap control is hidden/retired.
+- **Refresh placeholder for sourced titles**: Detail Refresh placeholder skips Arr and still rewrites NFO/art (with a TMDB metadata refresh for catalog_sourced movies).
+
 ## Pre-release
 
 ## Released

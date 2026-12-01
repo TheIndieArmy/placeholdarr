@@ -141,3 +141,74 @@ def test_preview_catalog_list_dry_run_no_db_writes():
     assert out["items"][1]["stub_state"] == "pending"
     session.commit.assert_not_called()
     session.add.assert_not_called()
+
+
+def test_enrichment_from_list_item_maps_genres_and_overview():
+    from services import catalog_sync as cs
+
+    item = {
+        "tmdb_id": 1,
+        "overview": "Scary stuff",
+        "genre_ids": [27, 53],
+        "backdrop_path": "/b.jpg",
+        "vote_average": 7.5,
+        "vote_count": 100,
+    }
+    with (
+        patch("services.tmdb_client.genre_names_for_ids", return_value=["Horror", "Thriller"]),
+        patch.object(cs, "_poster_url", return_value="https://img/b.jpg"),
+    ):
+        out = cs.enrichment_from_list_item(item)
+
+    assert out["radarr_overview"] == "Scary stuff"
+    assert out["radarr_genres"] == ["Horror", "Thriller"]
+    assert out["remote_fanart"] == "https://img/b.jpg"
+    assert out["radarr_ratings"]["tmdb"]["value"] == 7.5
+
+
+def test_ensure_sourced_stub_never_cap_blocked():
+    """Phase 5a: soft global stub cap no longer blocks creates."""
+    from services import catalog_sync as cs
+
+    session = MagicMock()
+    session.query.return_value.filter.return_value.first.return_value = None
+    created = SimpleNamespace(id=7, tmdbid=55, is_deleted=False)
+
+    with (
+        patch.object(cs, "_find_sourced_movie", return_value=None),
+        patch.object(cs, "_placeholder_folder_for_sourced", return_value="/tmp/x"),
+        patch.object(cs, "_upsert_movie", return_value=(created, True, True)),
+        patch.object(cs, "enrichment_from_tmdb_details", return_value={"radarr_runtime": 99, "imdbid": "tt1"}),
+        patch.object(cs, "apply_sourced_instance_identity", side_effect=lambda fields: fields),
+    ):
+        movie, status = cs._ensure_sourced_stub(
+            session,
+            tmdbid=55,
+            title="Test",
+            year=2020,
+            poster_url=None,
+            enrichment={"radarr_overview": "Hi", "radarr_genres": ["Drama"]},
+            fetch_details=True,
+        )
+
+    assert status == "created"
+    assert movie is created
+    assert status != "cap_blocked"
+
+
+def test_stub_totals_omit_global_cap():
+    from services import catalog_sources as svc
+
+    session = MagicMock()
+    session.query.return_value.count.return_value = 0
+    session.query.return_value.filter.return_value.count.return_value = 0
+    session.query.return_value.filter.return_value.distinct.return_value.all.return_value = []
+    session.query.return_value.filter.return_value.distinct.return_value.count.return_value = 0
+
+    with patch.object(svc, "get_session", return_value=session):
+        totals = svc.stub_totals()
+
+    assert "sourced_stubs" in totals
+    assert "leaving" in totals
+    assert "global_cap" not in totals
+    assert "global_cap_used" not in totals

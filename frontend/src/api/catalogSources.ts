@@ -38,8 +38,6 @@ export type CatalogSourceTotals = {
   sourced_stubs: number;
   leaving: number;
   dismissed: number;
-  global_cap: number;
-  global_cap_used: number;
 };
 
 export type CatalogLocaleOption = { value: string; label: string };

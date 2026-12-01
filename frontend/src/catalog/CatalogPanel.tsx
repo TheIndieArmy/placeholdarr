@@ -32,13 +32,9 @@ function TotalsStrip(props: { totals: CatalogSourceTotals | null }) {
     { label: "Skipped", value: t?.not_stubbed ?? 0 },
     { label: "Placeholders", value: t?.sourced_stubs ?? 0 },
     { label: "Leaving soon", value: t?.leaving ?? 0 },
-    {
-      label: "Cap used",
-      value: t ? `${t.global_cap_used} / ${t.global_cap}` : "0 / —",
-    },
   ];
   return (
-    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
       {cells.map((c) => (
         <div
           key={c.label}
@@ -499,7 +495,8 @@ export function CatalogPanel(props: {
         </div>
         <TotalsStrip totals={totals} />
         <p className="text-[12px] text-slate-500">
-          Cap used is active placeholders plus titles waiting to be removed. Run sync after saving lists.
+          Placeholders are live sourced stubs. Leaving soon are titles waiting to drop off after prune. Run sync after
+          saving lists.
         </p>
       </div>
 

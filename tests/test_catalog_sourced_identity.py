@@ -67,7 +67,7 @@ def test_queue_monitor_skips_reserved_movie():
     assert _queue_monitor_arr_target(movie=movie_ok) == ("radarr", "radarr_primary")
 
 
-def test_entity_reconcile_rejects_reserved_movie():
+def test_entity_reconcile_sourced_movie_skips_arr():
     from services.source_of_truth import entity_reconcile
 
     session = MagicMock()
@@ -79,11 +79,10 @@ def test_entity_reconcile_rejects_reserved_movie():
         is_deleted=False,
     )
     session.query.return_value.filter.return_value.first.return_value = movie
-    try:
-        entity_reconcile._resolve_targets(session, "movie", 1)
-        raise AssertionError("expected catalog_sourced_not_arr_reconcile")
-    except ValueError as exc:
-        assert str(exc) == "catalog_sourced_not_arr_reconcile"
+    targets = entity_reconcile._resolve_targets(session, "movie", 1)
+    assert targets.skip_arr is True
+    assert targets.movie_row_ids == [1]
+    assert targets.arr_label == "Catalog"
 
 
 def test_ensure_arr_remote_poster_skips_reserved():

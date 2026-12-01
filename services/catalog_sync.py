@@ -410,24 +410,6 @@ def _placeholder_folder_for_sourced(*, title: str, year: int, tmdbid: int) -> st
     return os.path.join(root, folder_name)
 
 
-def _global_stub_cap() -> int:
-    try:
-        return max(1, int(getattr(settings, "CATALOG_GLOBAL_STUB_CAP", 500) or 500))
-    except Exception:
-        return 500
-
-
-def _count_sourced_stubs(session) -> int:
-    return (
-        session.query(Movie)
-        .filter(
-            Movie.instance_key == CATALOG_SOURCED_INSTANCE_KEY,
-            Movie.is_deleted == False,  # noqa: E712
-        )
-        .count()
-    )
-
-
 def _find_sourced_movie(session, tmdbid: int) -> Movie | None:
     return (
         session.query(Movie)
@@ -482,6 +464,132 @@ def _retire_sourced_movie(session, movie: Movie, *, reason: str) -> bool:
     return True
 
 
+def _tmdb_ratings_payload(vote_average: Any, vote_count: Any) -> dict[str, Any] | None:
+    try:
+        value = float(vote_average) if vote_average is not None else None
+    except (TypeError, ValueError):
+        value = None
+    try:
+        votes = int(vote_count) if vote_count is not None else None
+    except (TypeError, ValueError):
+        votes = None
+    if value is None and votes is None:
+        return None
+    return {"tmdb": {"value": value, "votes": votes}}
+
+
+def enrichment_from_list_item(item: dict[str, Any] | None) -> dict[str, Any]:
+    """Build Arr-shaped Movie fields from a normalized TMDB list/discover item."""
+    from services import tmdb_client
+
+    raw = item if isinstance(item, dict) else {}
+    overview = str(raw.get("overview") or "").strip() or None
+    genres = tmdb_client.genre_names_for_ids("movie", raw.get("genre_ids") or [])
+    fanart = _poster_url(raw.get("backdrop_path"))
+    ratings = _tmdb_ratings_payload(raw.get("vote_average"), raw.get("vote_count"))
+    out: dict[str, Any] = {}
+    if overview:
+        out["radarr_overview"] = overview
+    if genres:
+        out["radarr_genres"] = genres
+    if fanart:
+        out["remote_fanart"] = fanart
+    if ratings:
+        out["radarr_ratings"] = ratings
+    return out
+
+
+def enrichment_from_tmdb_details(tmdbid: int) -> dict[str, Any]:
+    """Fetch and map TMDB movie details onto Arr-shaped Movie fields."""
+    from services import tmdb_client
+
+    try:
+        details = tmdb_client.fetch_movie_details(int(tmdbid))
+    except Exception as exc:
+        logger.debug(
+            f"catalog_sync: TMDB detail enrich failed tmdb={tmdbid}: {exc}",
+            extra={"emoji_type": "debug"},
+        )
+        return {}
+    out: dict[str, Any] = {}
+    overview = str(details.get("overview") or "").strip() or None
+    genres = details.get("genres") if isinstance(details.get("genres"), list) else []
+    genres = [str(g).strip() for g in genres if str(g).strip()]
+    try:
+        runtime = int(details.get("runtime") or 0) or None
+    except (TypeError, ValueError):
+        runtime = None
+    imdb = str(details.get("imdb_id") or "").strip() or None
+    cert = str(details.get("certification") or "").strip() or None
+    fanart = _poster_url(details.get("backdrop_path"))
+    ratings = _tmdb_ratings_payload(details.get("vote_average"), details.get("vote_count"))
+    if overview:
+        out["radarr_overview"] = overview
+    if genres:
+        out["radarr_genres"] = genres
+    if runtime:
+        out["radarr_runtime"] = runtime
+    if imdb:
+        out["imdbid"] = imdb
+    if cert:
+        out["radarr_certification"] = cert
+    if fanart:
+        out["remote_fanart"] = fanart
+    if ratings:
+        out["radarr_ratings"] = ratings
+    return out
+
+
+def _merge_enrichment(*parts: dict[str, Any] | None) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        for key, value in part.items():
+            if value in (None, "", [], {}):
+                continue
+            merged[key] = value
+    return merged
+
+
+def _apply_enrichment_fields(row: Movie, enrichment: dict[str, Any] | None) -> bool:
+    """Write enrichment onto a Movie row. Returns True if anything changed."""
+    if not enrichment:
+        return False
+    changed = False
+    for key, value in enrichment.items():
+        if value in (None, "", [], {}):
+            continue
+        if not hasattr(row, key):
+            continue
+        current = getattr(row, key)
+        if current != value:
+            setattr(row, key, value)
+            changed = True
+    return changed
+
+
+def _needs_detail_enrichment(row: Movie | None, enrichment: dict[str, Any] | None) -> bool:
+    """Detail fetch when runtime/imdb (or genres/overview) are still missing."""
+    enrich = enrichment if isinstance(enrichment, dict) else {}
+    if row is None or bool(getattr(row, "is_deleted", False)):
+        return not (
+            enrich.get("radarr_runtime")
+            and enrich.get("imdbid")
+            and enrich.get("radarr_genres")
+            and enrich.get("radarr_overview")
+        )
+    if not getattr(row, "radarr_runtime", None) and not enrich.get("radarr_runtime"):
+        return True
+    if not getattr(row, "imdbid", None) and not enrich.get("imdbid"):
+        return True
+    if not getattr(row, "radarr_genres", None) and not enrich.get("radarr_genres"):
+        return True
+    if not getattr(row, "radarr_overview", None) and not enrich.get("radarr_overview"):
+        return True
+    return False
+
+
 def _ensure_sourced_stub(
     session,
     *,
@@ -491,13 +599,23 @@ def _ensure_sourced_stub(
     poster_url: str | None,
     overview: str | None = None,
     release_date: date | None = None,
-    cap_exempt: bool = False,
+    enrichment: dict[str, Any] | None = None,
+    fetch_details: bool = True,
 ) -> tuple[Movie | None, str]:
-    """Create or revive a catalog_sourced Movie. Returns (movie, status)."""
+    """Create or revive a catalog_sourced Movie. Returns (movie, status).
+
+    Soft global stub cap is retired (Phase 5a): new stubs are never blocked by a ceiling.
+    """
     existing = _find_sourced_movie(session, tmdbid)
     release_status = None
     if release_date is not None:
         release_status = "released" if release_date <= date.today() else "inCinemas"
+
+    base_enrich = dict(enrichment) if isinstance(enrichment, dict) else {}
+    if overview and not base_enrich.get("radarr_overview"):
+        base_enrich["radarr_overview"] = overview
+    if fetch_details and _needs_detail_enrichment(existing, base_enrich):
+        base_enrich = _merge_enrichment(base_enrich, enrichment_from_tmdb_details(tmdbid))
 
     def _apply_release_fields(row: Movie) -> bool:
         changed = False
@@ -510,7 +628,7 @@ def _ensure_sourced_stub(
         return changed
 
     if existing and not bool(existing.is_deleted):
-        # Refresh light metadata
+        # Refresh light metadata + enrichment
         changed = False
         if title and existing.title != title:
             existing.title = title
@@ -522,14 +640,10 @@ def _ensure_sourced_stub(
             existing.remote_poster = poster_url
             changed = True
         changed = _apply_release_fields(existing) or changed
+        changed = _apply_enrichment_fields(existing, base_enrich) or changed
         if changed:
             session.add(existing)
         return existing, "exists"
-
-    if not cap_exempt:
-        used = _count_sourced_stubs(session)
-        if used >= _global_stub_cap():
-            return None, "cap_blocked"
 
     y = int(year or 0)
     folder = _placeholder_folder_for_sourced(title=title or "Unknown", year=y, tmdbid=tmdbid)
@@ -541,13 +655,23 @@ def _ensure_sourced_stub(
         "has_file": False,
         "radarr_monitored": False,
         "remote_poster": poster_url,
-        "radarr_overview": overview,
+        "radarr_overview": base_enrich.get("radarr_overview") or overview,
         "is_deleted": False,
         "has_placeholder": False,
         "status": "PENDING",
         "theater_release_date": release_date,
         "radarr_release_status": release_status,
     }
+    for key in (
+        "radarr_genres",
+        "radarr_runtime",
+        "imdbid",
+        "radarr_certification",
+        "remote_fanart",
+        "radarr_ratings",
+    ):
+        if key in base_enrich:
+            fields[key] = base_enrich[key]
     apply_sourced_instance_identity(fields)
 
     if existing and bool(existing.is_deleted):
@@ -705,7 +829,6 @@ def _sync_one_source(
         "pruned_members": 0,
         "not_stubbed": 0,
         "covered_by_arr": 0,
-        "cap_blocked": 0,
         "fetch_trusted": False,
         "error": None,
     }
@@ -865,8 +988,10 @@ def _sync_one_source(
             title=title,
             year=year_i,
             poster_url=poster,
+            overview=str(item.get("overview") or "").strip() or None,
             release_date=_item_release_date(item),
-            cap_exempt=False,
+            enrichment=enrichment_from_list_item(item),
+            fetch_details=True,
         )
         if status == "created":
             summary["created_stubs"] += 1
@@ -876,11 +1001,6 @@ def _sync_one_source(
             summary["revived_stubs"] += 1
             if movie:
                 materialize_ids.append(int(movie.id))
-        elif status == "cap_blocked":
-            summary["cap_blocked"] += 1
-            mem.not_stubbed_reason = "global_cap"
-            summary["not_stubbed"] += 1
-            session.add(mem)
 
     # Drift: members not in this fetch
     existing_members = (
@@ -971,7 +1091,7 @@ def on_arr_movie_created(*, tmdbid: int | None) -> dict[str, Any]:
 
 
 def on_arr_movie_deleted(*, tmdbid: int | None) -> dict[str, Any]:
-    """Recreate sourced stub if title still has an active membership (cap-exempt)."""
+    """Recreate sourced stub if title still has an active membership."""
     if not tmdbid:
         return {"ok": True, "recreated": False}
     tid = int(tmdbid)
@@ -1004,7 +1124,8 @@ def on_arr_movie_deleted(*, tmdbid: int | None) -> dict[str, Any]:
             title=str(mem.title or "Unknown"),
             year=mem.year,
             poster_url=mem.poster_url,
-            cap_exempt=True,
+            enrichment=enrichment_from_tmdb_details(tid),
+            fetch_details=True,
         )
         session.commit()
         if movie and status in ("created", "revived"):
