@@ -18,6 +18,7 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 - **No soft sourced stub cap**: Catalog no longer blocks new sourced placeholders on a global ceiling; Catalog overview still shows the live placeholder count. Settings cap control is hidden/retired.
 - **Refresh placeholder for sourced titles**: Detail Refresh placeholder skips Arr and still rewrites NFO/art (with a TMDB metadata refresh for catalog_sourced movies).
 - **Pin/Never Arr-only for catalog stubs**: Movie Pin/Never and Arr policy-tag clear APIs reject `catalog_sourced` rows; sync clears stray Pin/Never flags. Sourced titles use Keep / Hide from sources.
+- **Catalog sourced dest in playback filters**: The Catalog sourced folder is included in movie playback destination pickers so Play Actions can target it when it differs from Arr dest maps.
 
 ## Pre-release
 

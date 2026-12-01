@@ -389,6 +389,11 @@ def all_movie_dest_roots(*, map_rows: list[dict[str, Any]] | None = None) -> lis
         dest = str(row.get("dest_folder") or "").strip()
         if dest:
             roots.append(dest)
+    # Catalog sourced stubs use a dedicated dest; include it in playback dest pickers
+    # so Play Actions filters can target that folder even when it differs from Arr maps.
+    catalog_dest = str(getattr(settings, "CATALOG_SOURCED_DEST_FOLDER", "") or "").strip()
+    if catalog_dest:
+        roots.append(catalog_dest)
     out: list[str] = []
     seen: set[str] = set()
     for root in roots:
