@@ -24,6 +24,14 @@ def _entity_lock_key(entity_type: str, entity_id: int) -> int:
     return int.from_bytes(digest, "big", signed=True)
 
 
+def _canonical_lock_key(media_type: str, canonical_id: str) -> int:
+    kind = str(media_type or "").strip().lower() or "movie"
+    cid = str(canonical_id or "").strip()
+    raw = f"placeholdarr:catalog_add:{kind}:{cid}".encode("utf-8")
+    digest = hashlib.blake2b(raw, digest_size=8).digest()
+    return int.from_bytes(digest, "big", signed=True)
+
+
 def try_acquire_entity_lock(session, *, entity_type: str, entity_id: int) -> bool:
     """Non-blocking session advisory lock for one movie/series/episode id."""
     key = _entity_lock_key(entity_type, entity_id)
@@ -74,8 +82,37 @@ def entity_lock(
                 pass
 
 
+@contextmanager
+def canonical_lock(
+    session,
+    *,
+    media_type: str,
+    canonical_id: str,
+    blocking: bool = False,
+) -> Iterator[bool]:
+    """Advisory lock for catalog add by media_type + canonical id (e.g. TMDB)."""
+    key = _canonical_lock_key(media_type, canonical_id)
+    held = False
+    try:
+        if blocking:
+            session.execute(text("SELECT pg_advisory_lock(:k)"), {"k": key})
+            held = True
+        else:
+            held = bool(
+                session.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": key}).scalar()
+            )
+        yield held
+    finally:
+        if held:
+            try:
+                session.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
+            except Exception:
+                pass
+
+
 __all__ = [
     "try_acquire_entity_lock",
     "release_entity_lock",
     "entity_lock",
+    "canonical_lock",
 ]

@@ -2522,6 +2522,53 @@ def _run_movie_search_for_movie_id(movie_pk: int) -> dict[str, Any]:
                 "instance": instance_key,
             }
 
+        # Catalog-sourced stubs: play-to-add via shared path (monitored + search).
+        from services.catalog_identity import is_reserved_instance_key
+
+        if is_reserved_instance_key(instance_key):
+            tmdb_id = int(getattr(movie_row, "tmdbid", 0) or 0)
+            title = str(getattr(movie_row, "title", "") or "") or None
+            year = getattr(movie_row, "year", None)
+            try:
+                session.commit()
+            except Exception:
+                pass
+            finally:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+                session = None
+            if not tmdb_id:
+                return {
+                    "ok": False,
+                    "reason": "catalog_sourced_missing_tmdb",
+                    "movie_id": int(movie_pk),
+                    "instance": instance_key,
+                }
+            from services.catalog_add import add_sourced_movie_to_arr
+
+            add_result = add_sourced_movie_to_arr(
+                tmdb_id=tmdb_id,
+                monitored=True,
+                search=True,
+                trigger="playback",
+                clear_sticky_first=True,
+                title=title,
+                year=int(year) if year else None,
+            )
+            return {
+                "ok": bool(add_result.get("ok")),
+                "event": "playback_start",
+                "media_type": "movie",
+                "movie_id": int(movie_pk),
+                "instance": add_result.get("instance_key") or instance_key,
+                "catalog_add": add_result,
+                "search_triggered": bool(add_result.get("ok") and add_result.get("search")),
+                "monitored_updated": bool(add_result.get("ok") and add_result.get("monitored")),
+                "reason": None if add_result.get("ok") else (add_result.get("error") or add_result.get("status")),
+            }
+
         base_url, api_key = _resolve_endpoint("movie", instance_key=instance_key or None)
         if not base_url or not api_key:
             return {
@@ -2542,10 +2589,11 @@ def _run_movie_search_for_movie_id(movie_pk: int) -> dict[str, Any]:
         except Exception:
             pass
     finally:
-        try:
-            session.close()
-        except Exception:
-            pass
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
 
     live_mon = None
     live_hf = None

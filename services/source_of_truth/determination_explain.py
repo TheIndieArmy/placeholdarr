@@ -40,6 +40,83 @@ def _format_determination_label(value: str) -> str:
     return str(value or "").replace("_", " ")
 
 
+def _catalog_movie_explain(session, movie: Movie) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Return (context dict, optional explain step) for catalog_sourced / membership titles."""
+    from services.catalog_identity import is_reserved_instance_key
+    from services.catalog_sources import memberships_for_tmdb
+    from services.catalog_sync import sourced_movie_ignores_lookahead
+
+    instance_key = str(getattr(movie, "instance_key", "") or "")
+    sourced = is_reserved_instance_key(instance_key)
+    tmdb_id = int(getattr(movie, "tmdbid", 0) or 0) or None
+    chips = memberships_for_tmdb(int(tmdb_id)) if tmdb_id else []
+    if not sourced and not chips:
+        return None, None
+
+    ignore = False
+    if sourced and tmdb_id:
+        try:
+            ignore = bool(sourced_movie_ignores_lookahead(session, tmdbid=tmdb_id))
+        except Exception:
+            ignore = False
+
+    list_bits: list[str] = []
+    for c in chips[:5]:
+        name = str(c.get("source_name") or "List").strip() or "List"
+        rank = c.get("rank")
+        bit = f"{name} #{rank}" if rank is not None else name
+        reason = c.get("not_stubbed_reason")
+        if reason:
+            bit = f"{bit} ({str(reason).replace('_', ' ')})"
+        list_bits.append(bit)
+
+    if sourced:
+        detail_parts = [
+            "This row is a catalog_sourced placeholder (not a Radarr title).",
+            f"Instance key: {instance_key or 'catalog_sourced'}.",
+        ]
+        if list_bits:
+            detail_parts.append("On lists: " + "; ".join(list_bits) + ".")
+        else:
+            detail_parts.append("No active catalog list membership.")
+        detail_parts.append(
+            "List ignores Coming Soon lookahead."
+            if ignore
+            else "Future stubs follow Calendar lookahead (unless a list ignores it)."
+        )
+        step = _step(
+            "catalog_provenance",
+            "Catalog source",
+            "pass",
+            detail=" ".join(detail_parts),
+        )
+    else:
+        detail = (
+            "Arr-owned title also on catalog lists: " + "; ".join(list_bits) + "."
+            if list_bits
+            else "Arr-owned title with catalog membership."
+        )
+        step = _step(
+            "catalog_provenance",
+            "Catalog membership",
+            "pass",
+            detail=detail,
+        )
+
+    context = {
+        "is_catalog_sourced": sourced,
+        "instance_key": instance_key or None,
+        "ignore_lookahead": ignore,
+        "memberships": chips,
+        "list_summary": (
+            list_bits[0]
+            if len(list_bits) == 1
+            else (f"On {len(chips)} lists" if len(chips) > 1 else None)
+        ),
+    }
+    return context, step
+
+
 def _preferred_movie_date_label() -> str:
     preferred = str(getattr(settings, "PREFERRED_MOVIE_DATE_TYPE", "inCinemas") or "inCinemas").strip()
     mapping = {
@@ -451,8 +528,11 @@ def explain_movie_determination(session, movie: Movie) -> dict[str, Any]:
     is_deleted = bool(getattr(movie, "is_deleted", False))
     target_date = _preferred_movie_release_date(movie)
     date_label = _preferred_movie_date_label()
+    catalog_ctx, catalog_step = _catalog_movie_explain(session, movie)
 
     steps: list[dict[str, Any]] = []
+    if catalog_step is not None:
+        steps.append(catalog_step)
 
     base, file_step = _file_state_result(
         has_placeholder=has_placeholder,
@@ -508,7 +588,7 @@ def explain_movie_determination(session, movie: Movie) -> dict[str, Any]:
             is_deleted=is_deleted,
         )
         title = str(getattr(movie, "title", "") or "Movie")
-        return {
+        out = {
             "ok": True,
             "media_type": "movie",
             "title": title,
@@ -524,6 +604,9 @@ def explain_movie_determination(session, movie: Movie) -> dict[str, Any]:
             ),
             "steps": steps,
         }
+        if catalog_ctx is not None:
+            out["catalog"] = catalog_ctx
+        return out
 
     steps.append(
         _step(
@@ -546,7 +629,12 @@ def explain_movie_determination(session, movie: Movie) -> dict[str, Any]:
         movie_id=int(movie.id) if getattr(movie, "id", None) is not None else None,
     )
     monitored_open = None
-    if not _skip_placeholders_when_monitored_enabled():
+    if catalog_ctx and catalog_ctx.get("is_catalog_sourced"):
+        monitored_open = (
+            "This is a catalog_sourced row (not in Radarr yet). Monitored suppression applies "
+            "after Keep or play adds it to Radarr."
+        )
+    elif not _skip_placeholders_when_monitored_enabled():
         monitored_open = "Skip-when-monitored is off."
     elif has_file or is_deleted:
         monitored_open = "A real file exists or the title was removed, so monitored suppression does not apply."
@@ -631,7 +719,7 @@ def explain_movie_determination(session, movie: Movie) -> dict[str, Any]:
         is_deleted=is_deleted,
     )
     title = str(getattr(movie, "title", "") or "Movie")
-    return {
+    out = {
         "ok": True,
         "media_type": "movie",
         "title": title,
@@ -647,6 +735,9 @@ def explain_movie_determination(session, movie: Movie) -> dict[str, Any]:
         ),
         "steps": steps,
     }
+    if catalog_ctx is not None:
+        out["catalog"] = catalog_ctx
+    return out
 
 
 def explain_episode_determination(session, episode: Episode) -> dict[str, Any]:

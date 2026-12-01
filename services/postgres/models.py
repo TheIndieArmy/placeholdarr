@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Boolean, ForeignKey, Date, BigInteger, DateTime, JSON, Index, text, func
+from sqlalchemy import Column, Integer, String, Boolean, ForeignKey, Date, BigInteger, DateTime, JSON, Index, Text, text, func
 from sqlalchemy.orm import relationship
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.ext.hybrid import hybrid_property
@@ -974,4 +974,31 @@ class CatalogDismiss(Base):
 
     def __repr__(self):
         return f"<CatalogDismiss(media_type={self.media_type!r}, canonical_id={self.canonical_id!r})>"
+
+
+class CatalogAddSticky(Base):
+    """Sticky in-flight / failed catalog Keep or play-to-add (expires; cleared on success)."""
+
+    __tablename__ = "catalog_add_sticky"
+    __table_args__ = (
+        Index("ux_catalog_add_sticky_media_canonical", "media_type", "canonical_id", unique=True),
+        Index("ix_catalog_add_sticky_expires", "expires_at"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    media_type = Column(String(16), nullable=False, default="movie")
+    canonical_id = Column(String(64), nullable=False)
+    # in_flight | failed
+    status = Column(String(32), nullable=False, default="failed")
+    error = Column(Text, nullable=True)
+    trigger = Column(String(32), nullable=True)
+    instance_key = Column(String(128), nullable=True)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, server_default=text("now()"))
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+
+    def __repr__(self):
+        return (
+            f"<CatalogAddSticky(media_type={self.media_type!r}, "
+            f"canonical_id={self.canonical_id!r}, status={self.status!r})>"
+        )
 

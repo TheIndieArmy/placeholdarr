@@ -8,6 +8,7 @@ import { DetailWatchlistSection } from "./DetailWatchlistSection";
 import { MovieFileStateSection } from "./FileStateSections";
 import { DeterminationWhyLink } from "./DeterminationWhyLink";
 import { PlaceholderPolicyCycle } from "./PlaceholderPolicyCycle";
+import { CatalogMembershipChips, CatalogSourcedActions } from "./CatalogSourcedActions";
 import {
   formatDeterminationLabel,
   formatDisplayStatusLabel,
@@ -26,6 +27,9 @@ export function MovieDetailView(props: {
 }) {
   const payload = props.payload;
   const isLight = props.themeMode === "light";
+  const isCatalogSourced = Boolean(payload.is_catalog_sourced);
+  const memberships = payload.catalog_memberships || [];
+  const tmdbId = Number(payload.tmdbid || 0) || 0;
 
   return (
     <div>
@@ -45,6 +49,16 @@ export function MovieDetailView(props: {
           </p>
         ) : null}
 
+        {(payload.catalog_badge || memberships.length > 0) && (
+          <div className="mb-4">
+            <CatalogMembershipChips
+              memberships={memberships}
+              badge={payload.catalog_badge}
+              isLight={isLight}
+            />
+          </div>
+        )}
+
         <DetailMetaStrip
           genres={payload.genres}
           runtime={payload.runtime}
@@ -58,34 +72,56 @@ export function MovieDetailView(props: {
           accentHex={props.accent.hex}
           themeMode={props.themeMode}
           policyControl={
-            <PlaceholderPolicyCycle
-              mediaType="movie"
-              entityId={payload.id}
-              displayTitle={payload.title}
-              placeholderPolicy={payload.placeholder_policy}
-              forcePlaceholder={payload.force_placeholder}
-              blockPlaceholder={payload.block_placeholder}
-              hasPlaceholder={payload.has_placeholder}
-              hasFile={payload.has_file}
-              policyTagControl={payload.policy_tag_control}
-              accentHex={props.accent.hex}
-              themeMode={props.themeMode}
-              showInlineProgress
-              onApplied={props.onPolicyApplied}
-            />
+            isCatalogSourced ? null : (
+              <PlaceholderPolicyCycle
+                mediaType="movie"
+                entityId={payload.id}
+                displayTitle={payload.title}
+                placeholderPolicy={payload.placeholder_policy}
+                forcePlaceholder={payload.force_placeholder}
+                blockPlaceholder={payload.block_placeholder}
+                hasPlaceholder={payload.has_placeholder}
+                hasFile={payload.has_file}
+                policyTagControl={payload.policy_tag_control}
+                accentHex={props.accent.hex}
+                themeMode={props.themeMode}
+                showInlineProgress
+                onApplied={props.onPolicyApplied}
+              />
+            )
           }
         />
+
+        {tmdbId > 0 && (isCatalogSourced || memberships.length > 0) ? (
+          <div className="mt-4">
+            <CatalogSourcedActions
+              tmdbId={tmdbId}
+              title={payload.title}
+              year={payload.year}
+              isCatalogSourced={isCatalogSourced}
+              hasMemberships={memberships.length > 0}
+              sticky={payload.catalog_add_sticky}
+              accentHex={props.accent.hex}
+              themeMode={props.themeMode}
+              isLight={isLight}
+              onChanged={props.onPolicyApplied}
+            />
+          </div>
+        ) : null}
 
         <MovieFileStateSection
           links={payload.arr_instance_links}
           arrLink={payload.arr_link}
           hasFile={payload.has_file}
           hasPlaceholder={payload.has_placeholder}
-          instanceLabel={payload.instance_label}
+          instanceLabel={isCatalogSourced ? "Sourced" : payload.instance_label}
           monitored={payload.radarr_monitored}
           isLight={isLight}
           brandLabel={props.accent.label}
           accentHex={props.accent.hex}
+          isCatalogSourced={isCatalogSourced}
+          catalogMemberships={memberships}
+          catalogBadge={payload.catalog_badge}
         />
 
         <div className="mt-6">

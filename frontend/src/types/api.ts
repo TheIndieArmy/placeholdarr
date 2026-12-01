@@ -220,6 +220,15 @@ export interface LibraryCatalogMembership {
   not_stubbed_reason?: string | null;
 }
 
+export interface CatalogAddSticky {
+  status: string;
+  error?: string | null;
+  trigger?: string | null;
+  instance_key?: string | null;
+  updated_at?: string | null;
+  expires_at?: string | null;
+}
+
 export interface LibraryItem {
   id: string;
   item_id: number;
@@ -243,6 +252,8 @@ export interface LibraryItem {
   /** Membership chips / badge text from catalog sources. */
   catalog_memberships?: LibraryCatalogMembership[];
   catalog_badge?: string | null;
+  /** Sticky failed / in-flight Keep or play-to-add. */
+  catalog_add_sticky?: CatalogAddSticky | null;
   arr_link?: string | null;
   determination?: string | null;
   status?: string | null;
@@ -396,6 +407,11 @@ export interface MovieDetailResponse {
   updated_at?: string | null;
   created_at?: string | null;
   watchlist?: LibraryWatchlistSection | null;
+  /** True when this detail row is a catalog_sourced stub (not Arr). */
+  is_catalog_sourced?: boolean;
+  catalog_memberships?: LibraryCatalogMembership[];
+  catalog_badge?: string | null;
+  catalog_add_sticky?: CatalogAddSticky | null;
 }
 
 export interface LibraryWatchlistUser {
@@ -1049,6 +1065,14 @@ export interface DeterminationExplainStep {
   outcome?: string | null;
 }
 
+export interface DeterminationExplainCatalog {
+  is_catalog_sourced?: boolean;
+  instance_key?: string | null;
+  ignore_lookahead?: boolean;
+  list_summary?: string | null;
+  memberships?: LibraryCatalogMembership[];
+}
+
 export interface DeterminationExplainResponse {
   ok: true;
   media_type: "movie" | "episode";
@@ -1057,6 +1081,7 @@ export interface DeterminationExplainResponse {
   deciding_step_key: string;
   summary?: string | null;
   steps: DeterminationExplainStep[];
+  catalog?: DeterminationExplainCatalog | null;
 }
 
 export interface PlaceholderPolicySetResponse {

@@ -1,9 +1,12 @@
 import type { CSSProperties, ReactNode } from "react";
 import type { Brand } from "../../brandTypes";
 import type { ThemeMode } from "../../brandTypes";
-import type { ArrInstanceOpenLink } from "../../types/api";
+import type { ArrInstanceOpenLink, LibraryCatalogMembership } from "../../types/api";
 import type { SeriesSeasonDetail } from "../../types/api";
 import placeholdarrLogoYellow from "../../assets/Placeholdarr_yellow.svg";
+import tmdbSquareLogo from "../../assets/tmdb-blue-square.svg";
+import imdbLogo from "../../assets/ratings/imdb.svg";
+import traktLogo from "../../assets/ratings/trakt.svg";
 import radarrIcon from "../../assets/services/radarr.svg";
 import sonarrIcon from "../../assets/services/sonarr.svg";
 
@@ -18,6 +21,42 @@ const MOVIE_FILE_STATE_PLACEHOLDARR_LOGO_WELL: CSSProperties = {
   border: "2px solid rgba(251, 191, 36, 0.78)",
   boxShadow: "inset 0 1px 0 rgba(255,255,255,0.06)",
 };
+
+const MOVIE_FILE_STATE_SOURCED_LOGO_WELL: CSSProperties = {
+  backgroundColor: "#1e2430",
+  border: "2px solid rgba(56, 189, 248, 0.78)",
+  boxShadow: "inset 0 1px 0 rgba(255,255,255,0.06)",
+};
+
+function catalogSourceLogo(sourceType?: string | null): { src: string; alt: string; wide?: boolean } {
+  const t = String(sourceType || "").toLowerCase();
+  if (t.startsWith("trakt")) return { src: traktLogo, alt: "Trakt" };
+  if (t.startsWith("imdb")) return { src: imdbLogo, alt: "IMDb" };
+  // Official TMDB blue_square mark from logos & attribution kit.
+  return { src: tmdbSquareLogo, alt: "The Movie Database (TMDB)", wide: true };
+}
+
+function catalogSourcedStatus(
+  memberships: LibraryCatalogMembership[] | undefined,
+  badge?: string | null,
+): { title: string; status: string; logo: { src: string; alt: string; wide?: boolean } } {
+  const chips = memberships || [];
+  const logo = catalogSourceLogo(chips[0]?.source_type);
+  if (chips.length === 1) {
+    return {
+      title: "Sourced",
+      status: `${chips[0].source_name} #${chips[0].rank}`,
+      logo,
+    };
+  }
+  if (chips.length > 1) {
+    return { title: "Sourced", status: `On ${chips.length} lists`, logo };
+  }
+  if (badge) {
+    return { title: "Sourced", status: badge.replace(/^Sourced\s*·\s*/i, "") || badge, logo };
+  }
+  return { title: "Sourced", status: "Catalog list", logo };
+}
 
 const SERIES_FILE_STATE_SONARR_LOGO_WELL: CSSProperties = {
   backgroundColor: "#1e2430",
@@ -77,9 +116,17 @@ export function MovieFileStateSection(props: {
   isLight: boolean;
   brandLabel: string;
   accentHex: string;
+  isCatalogSourced?: boolean;
+  catalogMemberships?: LibraryCatalogMembership[] | null;
+  catalogBadge?: string | null;
 }) {
   void props.accentHex;
   const instanceLabel = String(props.instanceLabel || "Radarr").trim() || "Radarr";
+  const showSourcedTile =
+    Boolean(props.isCatalogSourced) || Boolean((props.catalogMemberships || []).length);
+  const sourcedTile = showSourcedTile
+    ? catalogSourcedStatus(props.catalogMemberships || undefined, props.catalogBadge)
+    : null;
   const rawMovieLinks = props.links;
   const linkRows: {
     label: string;
@@ -139,6 +186,35 @@ export function MovieFileStateSection(props: {
             {placeholderOnDisk ? "Placeholder" : "No placeholder"}
           </div>
         </div>
+        {sourcedTile ? (
+          <div
+            className="movie-file-state-dark-tile flex min-w-[7.5rem] flex-1 flex-col items-center gap-3 px-4 py-5 text-center sm:min-w-[9rem] sm:max-w-[11rem]"
+            role="group"
+            aria-label="Catalog sourced membership"
+          >
+            <div
+              className="flex h-20 w-20 shrink-0 items-center justify-center rounded-2xl"
+              style={MOVIE_FILE_STATE_SOURCED_LOGO_WELL}
+            >
+              <img
+                src={sourcedTile.logo.src}
+                alt={sourcedTile.logo.alt}
+                decoding="async"
+                className={
+                  sourcedTile.logo.src === tmdbSquareLogo
+                    ? "h-12 w-auto max-w-[4.75rem] object-contain"
+                    : sourcedTile.logo.wide
+                      ? "h-7 w-auto max-w-[4.5rem] object-contain"
+                      : "h-12 w-12 object-contain"
+                }
+              />
+            </div>
+            <div className="movie-file-state-tile-title font-semibold font-headline">{sourcedTile.title}</div>
+            <div className="movie-file-state-tile-status text-[16px] font-bold font-headline leading-snug">
+              {sourcedTile.status}
+            </div>
+          </div>
+        ) : null}
         {linkRows.map((row, idx) => {
           const status = movieArrInstanceStatus(row);
           return (

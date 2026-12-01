@@ -3994,11 +3994,20 @@ def _build_library_payload(
                     it["catalog_badge"] = ", ".join(f"{c['source_name']} #{c['rank']}" for c in chips[:3])
                 else:
                     it["catalog_badge"] = None
+                if it.get("is_catalog_sourced") and tid:
+                    from services.catalog_add import get_add_sticky
+
+                    it["catalog_add_sticky"] = get_add_sticky(
+                        media_type="movie", canonical_id=str(tid)
+                    )
+                else:
+                    it["catalog_add_sticky"] = None
         except Exception:
             for it in items:
                 it.setdefault("catalog_memberships", [])
                 it.setdefault("catalog_badge", None)
                 it.setdefault("is_catalog_sourced", False)
+                it.setdefault("catalog_add_sticky", None)
 
         items.sort(
             key=lambda item: (
@@ -4533,8 +4542,28 @@ def _movie_detail_payload(movie_id: int) -> dict[str, Any] | JSONResponse:
         tag_instance_key = movie.instance_key
         tag_payload = movie.radarr_payload_raw
         movie_pk = int(movie.id)
+        movie_tmdb = int(movie.tmdbid or 0) or None
+        movie_instance_key = movie.instance_key
     finally:
         session.close()
+
+    from services.catalog_identity import is_reserved_instance_key
+    from services.catalog_sources import memberships_for_tmdb
+    from services.catalog_add import get_add_sticky
+
+    sourced = is_reserved_instance_key(movie_instance_key)
+    chips = memberships_for_tmdb(int(movie_tmdb)) if movie_tmdb else []
+    payload["is_catalog_sourced"] = sourced
+    payload["catalog_memberships"] = chips
+    if chips and sourced:
+        top = chips[0]
+        payload["catalog_badge"] = f"Sourced · {top['source_name']} #{top['rank']}"
+    elif chips:
+        payload["catalog_badge"] = ", ".join(f"{c['source_name']} #{c['rank']}" for c in chips[:3])
+    else:
+        payload["catalog_badge"] = None
+    sticky = get_add_sticky(media_type="movie", canonical_id=str(movie_tmdb)) if movie_tmdb else None
+    payload["catalog_add_sticky"] = sticky
 
     payload["radarr_tags"] = _arr_tag_labels_for_payload(
         instance_key=tag_instance_key,

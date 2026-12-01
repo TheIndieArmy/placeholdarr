@@ -66,6 +66,40 @@ export function DeterminationExplainModal(props: {
               {props.result.summary}
             </p>
           ) : null}
+          {props.result?.catalog?.is_catalog_sourced ? (
+            <div
+              className={`mt-3 rounded-lg border px-3 py-2 text-[12px] leading-relaxed ${
+                isLight ? "border-sky-200 bg-sky-50 text-slate-700" : "border-sky-500/30 bg-sky-500/10 text-slate-300"
+              }`}
+            >
+              <div className={`font-medium ${isLight ? "text-slate-800" : "text-sky-100"}`}>
+                Catalog sourced
+                {props.result.catalog.instance_key ? (
+                  <span className="font-normal text-slate-500"> · {props.result.catalog.instance_key}</span>
+                ) : null}
+              </div>
+              {props.result.catalog.list_summary ? (
+                <p className="mt-0.5">{props.result.catalog.list_summary}</p>
+              ) : null}
+              {props.result.catalog.ignore_lookahead ? (
+                <p className="mt-0.5">This list ignores Coming Soon lookahead.</p>
+              ) : null}
+            </div>
+          ) : props.result?.catalog?.memberships?.length ? (
+            <div
+              className={`mt-3 rounded-lg border px-3 py-2 text-[12px] leading-relaxed ${
+                isLight ? "border-slate-200 bg-slate-50 text-slate-700" : "border-[#424753]/40 bg-[#1e2430] text-slate-300"
+              }`}
+            >
+              <div className="font-medium">Also on catalog lists</div>
+              <p className="mt-0.5">
+                {props.result.catalog.memberships
+                  .slice(0, 3)
+                  .map((m) => `${m.source_name} #${m.rank}`)
+                  .join(" · ")}
+              </p>
+            </div>
+          ) : null}
         </div>
 
         <div className="px-5 py-4 max-h-[min(60vh,420px)] overflow-y-auto">

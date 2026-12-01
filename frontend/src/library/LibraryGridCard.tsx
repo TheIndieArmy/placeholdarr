@@ -264,8 +264,8 @@ function stackCard(
   const details: string[] = [];
   if (item.year) details.push(String(item.year));
   details.push(item.type === "series" ? "Series" : "Film");
-  if (item.catalog_badge) details.push(item.catalog_badge);
-  else if (item.instance_label) details.push(item.instance_label);
+  // Catalog provenance lives on detail / chips; keep ticket meta to year · type (and Arr label when not sourced).
+  if (!item.is_catalog_sourced && item.instance_label) details.push(item.instance_label);
 
   const stackColor = stackThemeColor(opts.isLight, opts.accent);
 

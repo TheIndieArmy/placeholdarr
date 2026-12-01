@@ -111,6 +111,44 @@ def sql_movie_future_outside_lookahead(Movie: Any) -> ColumnElement:
     )
 
 
+def _preferred_movie_target_date(movie: Movie) -> date | None:
+    preferred = str(getattr(settings, "PREFERRED_MOVIE_DATE_TYPE", "inCinemas") or "inCinemas").strip()
+    mapping = {
+        "inCinemas": "theater_release_date",
+        "digitalRelease": "digital_release_date",
+        "physicalRelease": "physical_release_date",
+    }
+    field = mapping.get(preferred, "theater_release_date")
+    target = getattr(movie, field, None)
+    if isinstance(target, datetime):
+        return target.date()
+    if isinstance(target, date):
+        return target
+    return None
+
+
+def movie_row_release_still_future(movie: Movie, *, now_date: date | None = None) -> bool:
+    """True when preferred release date (or year) is still after today.
+
+    Used for catalog_sourced stubs that already have placeholders (so they are not
+    ``outside_lookahead`` unresolved), but should still appear on the Library Future shelf.
+    """
+    eff = now_date or local_today()
+    if bool(getattr(movie, "has_file", False)):
+        return False
+    target_date = _preferred_movie_target_date(movie)
+    if target_date is not None:
+        return target_date > eff
+    release_status = str(getattr(movie, "radarr_release_status", None) or "").strip().lower()
+    if release_status == "released":
+        return False
+    try:
+        year = int(getattr(movie, "year", 0) or 0)
+    except (TypeError, ValueError):
+        year = 0
+    return bool(year and year > eff.year)
+
+
 def movie_row_is_future_outside_lookahead(movie: Movie, *, now_date: date | None = None) -> bool:
     """Python mirror of :func:`sql_movie_future_outside_lookahead` for API row building."""
     eff = now_date or local_today()
@@ -120,14 +158,7 @@ def movie_row_is_future_outside_lookahead(movie: Movie, *, now_date: date | None
         return False
 
     lk = _lookahead_int()
-    preferred = str(getattr(settings, "PREFERRED_MOVIE_DATE_TYPE", "inCinemas") or "inCinemas").strip()
-    mapping = {
-        "inCinemas": "theater_release_date",
-        "digitalRelease": "digital_release_date",
-        "physicalRelease": "physical_release_date",
-    }
-    field = mapping.get(preferred, "theater_release_date")
-    target_date = getattr(movie, field, None)
+    target_date = _preferred_movie_target_date(movie)
     release_status = getattr(movie, "radarr_release_status", None)
 
     if lk < 0:

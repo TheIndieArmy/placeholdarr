@@ -37,6 +37,17 @@ class CatalogDismissBody(BaseModel):
     canonical_id: str = Field(..., min_length=1)
 
 
+class CatalogAddBody(BaseModel):
+    """Keep (UI) or retry add. Defaults: unmonitored, no search."""
+
+    tmdb_id: int = Field(..., ge=1)
+    monitored: bool = False
+    search: bool = False
+    clear_sticky: bool = False
+    title: str | None = None
+    year: int | None = None
+
+
 class CatalogSyncBody(BaseModel):
     source_id: int | None = None
 
@@ -134,6 +145,24 @@ def catalog_sources_undo_dismiss(body: CatalogDismissBody):
         result = svc.undo_dismiss(media_type=body.media_type, canonical_id=body.canonical_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse(content=result)
+
+
+@router.post("/add")
+def catalog_sources_add(body: CatalogAddBody):
+    """Keep: add sourced title to the list Radarr target (default unmonitored, no search)."""
+    from services.catalog_add import add_sourced_movie_to_arr
+
+    result = add_sourced_movie_to_arr(
+        tmdb_id=int(body.tmdb_id),
+        monitored=bool(body.monitored),
+        search=bool(body.search),
+        trigger="ui",
+        clear_sticky_first=bool(body.clear_sticky),
+        title=body.title,
+        year=body.year,
+    )
+    # Always 200 with ok/status so the UI can show sticky / in-flight without fetchJson throw.
     return JSONResponse(content=result)
 
 

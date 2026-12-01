@@ -8,7 +8,7 @@ export const LIBRARY_VERSION_POLL_MS = 60_000;
 export type LibraryShelfKey = "movies" | "tv";
 
 /** Bump when library list item shape changes (forces shelf refetch). */
-export const LIBRARY_ITEMS_SCHEMA_VERSION = 4;
+export const LIBRARY_ITEMS_SCHEMA_VERSION = 5;
 
 export type LibraryShelfCache = {
   items: LibraryItem[];

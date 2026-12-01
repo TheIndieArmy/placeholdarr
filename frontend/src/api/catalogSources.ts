@@ -179,6 +179,48 @@ export function undoDismissCatalogTitle(canonicalId: string, mediaType = "movie"
   });
 }
 
+export type CatalogAddResult = {
+  ok: boolean;
+  status?: string;
+  error?: string | null;
+  tmdb_id?: number;
+  instance_key?: string | null;
+  source_id?: number | null;
+  source_name?: string | null;
+  monitored?: boolean;
+  search?: boolean;
+  trigger?: string;
+  warnings?: string[];
+  sticky?: {
+    status: string;
+    error?: string | null;
+    expires_at?: string | null;
+  };
+};
+
+/** Keep: add sourced title to list Radarr (default unmonitored, no search). */
+export function addCatalogTitleToArr(body: {
+  tmdb_id: number;
+  monitored?: boolean;
+  search?: boolean;
+  clear_sticky?: boolean;
+  title?: string | null;
+  year?: number | null;
+}) {
+  return fetchJson<CatalogAddResult>("/api/catalog-sources/add", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      tmdb_id: body.tmdb_id,
+      monitored: body.monitored ?? false,
+      search: body.search ?? false,
+      clear_sticky: body.clear_sticky ?? false,
+      title: body.title ?? null,
+      year: body.year ?? null,
+    }),
+  });
+}
+
 export function previewCatalogSource(body: {
   source_type: string;
   media_type?: string;
