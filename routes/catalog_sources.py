@@ -16,7 +16,7 @@ router = APIRouter(prefix="/api/catalog-sources", tags=["catalog-sources"])
 
 class CatalogSourceCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
-    source_type: str = "tmdb_trending"
+    source_type: str = "tmdb_trending_week"
     media_type: str = "movie"
     enabled: bool = True
     cap_n: int = 50
@@ -53,7 +53,7 @@ class CatalogSyncBody(BaseModel):
 
 
 class CatalogPreviewBody(BaseModel):
-    source_type: str = "tmdb_trending"
+    source_type: str = "tmdb_trending_week"
     media_type: str = "movie"
     cap_n: int = 50
     config: dict[str, Any] = Field(default_factory=dict)

@@ -605,6 +605,16 @@ async def dashboard_calendar_page():
     return _serve_dashboard_index()
 
 
+@router.get("/catalog", response_class=HTMLResponse)
+async def dashboard_catalog_page():
+    return _serve_dashboard_index()
+
+
+@router.get("/catalog/{path:path}", response_class=HTMLResponse)
+async def dashboard_catalog_nested(path: str):
+    return _serve_dashboard_index()
+
+
 @router.get("/collections", response_class=HTMLResponse)
 async def dashboard_collections_page():
     return _serve_dashboard_index()

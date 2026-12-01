@@ -32,6 +32,7 @@ import {
 } from "./api/dashboard";
 import { getCollectionPlexSections } from "./api/collections";
 import { DestinationMapEditor } from "./settings/DestinationMapEditor";
+import { CatalogPanel } from "./catalog/CatalogPanel";
 import { CatalogSourcesSettings } from "./settings/CatalogSourcesSettings";
 import { PathMappingsEditor } from "./settings/PathMappingsEditor";
 import type { IntegrationsStatusResponse, LastPlaybackSummary, PlexSectionOption } from "./types/api";
@@ -2298,6 +2299,16 @@ export function App() {
       );
     }
 
+    if (currentTab === "catalog") {
+      return (
+        <CatalogPanel
+          values={fieldValues}
+          accentHex={brandAccent.hex}
+          onOpenCatalogSettings={() => tryNavigate("/settings/catalog-sources")}
+        />
+      );
+    }
+
     if (currentTab === "collections") {
       return (
         <CollectionsPanel
@@ -2395,6 +2406,7 @@ export function App() {
           onOpenArrIntegrations={() => tryNavigate("/settings/arr-integrations")}
           onOpenPlayback={() => tryNavigate("/settings/playback")}
           onOpenMediaIntegrations={() => tryNavigate("/settings/media-integrations")}
+          onOpenCatalog={() => tryNavigate("/catalog")}
           onLogout={async () => {
             const status = await logoutAuth();
             setAuthStatus(status);
@@ -3120,6 +3132,7 @@ export function App() {
                     ) : null}
 
                     {[
+                      { icon: "lists", label: "Catalog", path: "/catalog", beta: false },
                       { icon: "video_library", label: "Collections", path: "/collections", beta: false },
                       { icon: "calendar_month", label: "Calendar", path: "/calendar", beta: false },
                       { icon: "terminal", label: "Logs", path: "/logs", beta: false },
@@ -10887,6 +10900,7 @@ function SettingsPanel(props: {
   onOpenArrIntegrations?: () => void;
   onOpenPlayback?: () => void;
   onOpenMediaIntegrations?: () => void;
+  onOpenCatalog?: () => void;
 }) {
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; message: string }>>({});
   const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
@@ -11823,14 +11837,15 @@ function SettingsPanel(props: {
                     values={props.values}
                     accentHex={accent.hex}
                     onChange={(key, value) => handleSettingsValueChange(key, value)}
+                    onOpenCatalog={props.onOpenCatalog}
                     fieldsSlot={
                       <SettingsDensityFrame
                         legend="Catalog sources"
                         intro={
                           <p>
-                            Bring TMDB lists (Trending, Popular, and more) into your placeholder library. Titles already
-                            in Radarr stay on those lists and keep using their Radarr placeholder. Pin and Never still
-                            apply only to Radarr titles.
+                            Plumbing for sourced placeholders: enable Catalog, choose the destination folder and Plex
+                            section, and set the global placeholder cap. Manage TMDB lists on the Catalog page. Pin and
+                            Never still apply only to Radarr titles.
                           </p>
                         }
                       >
@@ -15970,6 +15985,7 @@ function getTabFromPath(pathname: string): DashboardTab {
   if (pathname === "/setup" || pathname.startsWith("/setup/")) return "setup";
   if (pathname.startsWith("/library")) return "library";
   if (pathname.startsWith("/activity")) return "activity";
+  if (pathname.startsWith("/catalog")) return "catalog";
   if (pathname.startsWith("/collections")) return "collections";
   if (pathname.startsWith("/calendar")) return "calendar";
   if (pathname.startsWith("/errors") || pathname.startsWith("/logs")) return "logs";

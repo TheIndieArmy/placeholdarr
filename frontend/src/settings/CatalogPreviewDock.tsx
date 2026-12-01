@@ -164,9 +164,10 @@ export function CatalogPreviewDock(props: {
   );
 }
 
-function CatalogPreviewLegend() {
+export function CatalogPreviewLegend(props?: { prefix?: string }) {
   return (
-    <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-500">
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500">
+      {props?.prefix ? <span className="text-slate-600">{props.prefix}</span> : null}
       <span className="inline-flex items-center gap-1">
         <span className="inline-block h-2.5 w-2.5 rounded-sm outline outline-2 outline-emerald-400/80" /> In Radarr
       </span>

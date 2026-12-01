@@ -14,25 +14,54 @@ def is_reserved_key(key: Any) -> bool:
     return is_reserved_instance_key(key)
 
 SOURCE_TYPES_V1 = (
-    {"value": "tmdb_trending", "label": "TMDB Trending"},
+    {"value": "tmdb_trending_day", "label": "TMDB Trending (today)"},
+    {"value": "tmdb_trending_week", "label": "TMDB Trending (this week)"},
     {"value": "tmdb_popular", "label": "TMDB Popular"},
     {"value": "tmdb_discover", "label": "TMDB Discover"},
 )
+
+# Pre-split single Trending type → week feed.
+_LEGACY_SOURCE_TYPE_ALIASES = {
+    "tmdb_trending": "tmdb_trending_week",
+}
+
+DEFAULT_SOURCE_TYPE = "tmdb_trending_week"
+
+
+def canonicalize_source_type(source_type: Any) -> str:
+    st = str(source_type or DEFAULT_SOURCE_TYPE).strip().lower() or DEFAULT_SOURCE_TYPE
+    return _LEGACY_SOURCE_TYPE_ALIASES.get(st, st)
+
 
 MEDIA_TYPES_V1 = (
     {"value": "movie", "label": "Movies"},
 )
 
 
+def _normalize_config_object(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Normalize nested config keys we own; leave the rest intact."""
+    out = dict(cfg)
+    if "plex_collection" in out or out.get("plex_collection") is not None:
+        from services.catalog_plex_collection import normalize_plex_collection_config
+
+        out["plex_collection"] = normalize_plex_collection_config(out.get("plex_collection"))
+    return out
+
+
 def _source_to_dict(row: CatalogSource) -> dict[str, Any]:
     return {
         "id": int(row.id),
         "name": str(row.name or ""),
-        "source_type": str(row.source_type or "tmdb_trending"),
+        "source_type": canonicalize_source_type(row.source_type),
         "media_type": str(row.media_type or "movie"),
         "enabled": bool(row.enabled),
         "cap_n": int(row.cap_n or 50),
         "config": dict(row.config or {}) if isinstance(row.config, dict) else {},
+        "plex_collection_keys": (
+            dict(row.plex_collection_keys)
+            if isinstance(getattr(row, "plex_collection_keys", None), dict)
+            else None
+        ),
         "last_run_at": row.last_run_at.isoformat() if row.last_run_at else None,
         "last_run_summary": row.last_run_summary if isinstance(row.last_run_summary, dict) else None,
         "created_at": row.created_at.isoformat() if row.created_at else None,
@@ -48,10 +77,10 @@ def _preview_items_from_members(
     session,
     source_id: int,
     *,
-    limit: int = 12,
+    limit: int = 20,
 ) -> list[dict[str, Any]]:
     """First N memberships with stub_state for list-row filmstrips."""
-    lim = max(1, min(int(limit or 12), 24))
+    lim = max(1, min(int(limit or 20), 24))
     rows = (
         session.query(CatalogSourceMember)
         .filter(CatalogSourceMember.source_id == int(source_id))
@@ -106,12 +135,19 @@ def _preview_items_from_members(
     return out
 
 
-def list_sources(*, include_preview: bool = True, preview_limit: int = 12) -> list[dict[str, Any]]:
+def list_sources(*, include_preview: bool = True, preview_limit: int = 20) -> list[dict[str, Any]]:
     session = get_session()
     try:
         rows = session.query(CatalogSource).order_by(CatalogSource.id.asc()).all()
+        rewritten = False
         out = []
         for r in rows:
+            # Quietly rewrite pre-split tmdb_trending → tmdb_trending_week.
+            raw_st = str(r.source_type or "").strip().lower()
+            canon = canonicalize_source_type(raw_st)
+            if raw_st and raw_st != canon:
+                r.source_type = canon
+                rewritten = True
             d = _source_to_dict(r)
             if include_preview:
                 d["preview_items"] = _preview_items_from_members(
@@ -119,6 +155,8 @@ def list_sources(*, include_preview: bool = True, preview_limit: int = 12) -> li
                 )
                 d["preview_source"] = "membership" if d["preview_items"] else "none"
             out.append(d)
+        if rewritten:
+            session.commit()
         return out
     finally:
         session.close()
@@ -128,7 +166,7 @@ def preview_list(payload: dict[str, Any]) -> dict[str, Any]:
     """Dry-run TMDB preview for the editor / unsynced list rows."""
     from services.catalog_sync import preview_catalog_list
 
-    source_type = str(payload.get("source_type") or "tmdb_trending")
+    source_type = canonicalize_source_type(payload.get("source_type"))
     try:
         cap_n = int(payload.get("cap_n") or 50)
     except Exception as exc:
@@ -169,7 +207,7 @@ def _normalize_payload(payload: dict[str, Any], *, partial: bool = False) -> dic
             raise ValueError("name must be 200 characters or fewer")
         out["name"] = name
     if not partial or "source_type" in payload:
-        st = str(payload.get("source_type") or "tmdb_trending").strip().lower()
+        st = canonicalize_source_type(payload.get("source_type"))
         allowed = {x["value"] for x in SOURCE_TYPES_V1}
         if st not in allowed:
             raise ValueError(f"source_type must be one of {sorted(allowed)}")
@@ -194,7 +232,7 @@ def _normalize_payload(payload: dict[str, Any], *, partial: bool = False) -> dic
         if cfg is None:
             out["config"] = {}
         elif isinstance(cfg, dict):
-            out["config"] = cfg
+            out["config"] = _normalize_config_object(cfg)
         else:
             raise ValueError("config must be an object")
     return out
@@ -216,22 +254,47 @@ def create_source(payload: dict[str, Any]) -> dict[str, Any]:
 def update_source(source_id: int, payload: dict[str, Any]) -> dict[str, Any]:
     data = _normalize_payload(payload, partial=True)
     session = get_session()
+    teardown = False
     try:
         row = session.get(CatalogSource, int(source_id))
         if row is None:
             raise LookupError("source not found")
+        from services.catalog_plex_collection import plex_collection_prefs
+
+        prev_enabled = bool(row.enabled)
+        prev_plex = plex_collection_prefs(row.config)
         for k, v in data.items():
             setattr(row, k, v)
         session.add(row)
         session.commit()
         session.refresh(row)
-        return _source_to_dict(row)
+        next_enabled = bool(row.enabled)
+        next_plex = plex_collection_prefs(row.config)
+        was_maintaining = prev_enabled and bool(prev_plex.get("enabled"))
+        still_maintaining = next_enabled and bool(next_plex.get("enabled"))
+        teardown = was_maintaining and not still_maintaining
+        out = _source_to_dict(row)
     finally:
         session.close()
+
+    if teardown:
+        from services.catalog_plex_collection import teardown_catalog_source_plex_collection
+
+        # Source row still exists; clear the shelf when Maintain / list enable turns off.
+        teardown_catalog_source_plex_collection(int(source_id), force=False)
+        refreshed = get_source(int(source_id))
+        if refreshed is not None:
+            out = refreshed
+    return out
 
 
 def delete_source(source_id: int) -> dict[str, Any]:
     """Delete a source and retire orphaned sourced stubs."""
+    from services.catalog_plex_collection import teardown_catalog_source_plex_collection
+
+    # Tear down owned Plex collection while ratingKeys / config still exist.
+    plex_teardown = teardown_catalog_source_plex_collection(int(source_id), force=True)
+
     session = get_session()
     orphan_ids: list[str] = []
     try:
@@ -260,6 +323,7 @@ def delete_source(source_id: int) -> dict[str, Any]:
         "name": name,
         "memberships_removed": int(member_count),
         "sourced_stubs_removed": int(stubs_removed),
+        "plex_collection": plex_teardown,
         "note": "List removed. Titles only on this list had their sourced placeholders cleared.",
     }
 

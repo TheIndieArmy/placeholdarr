@@ -882,7 +882,7 @@ class CatalogSource(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     name = Column(String(200), nullable=False)
-    source_type = Column(String(64), nullable=False, default="tmdb_trending")
+    source_type = Column(String(64), nullable=False, default="tmdb_trending_week")
     # movie | show (TV stubs later)
     media_type = Column(String(16), nullable=False, default="movie")
     enabled = Column(Boolean, nullable=False, default=True)
@@ -890,6 +890,8 @@ class CatalogSource(Base):
     cap_n = Column(Integer, nullable=False, default=50)
     # Provider-specific filters / locale / list ids.
     config = Column(JSON, nullable=False, default=dict)
+    # Stored Plex ratingKeys for optional linked collection: {sectionId: {title: ratingKey}}.
+    plex_collection_keys = Column(JSON, nullable=True)
     last_run_at = Column(DateTime(timezone=True), nullable=True)
     last_run_summary = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, server_default=text("now()"))

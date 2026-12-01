@@ -36,17 +36,17 @@ export function CatalogListRowFilmstrip(props: {
   maxItems?: number;
 }) {
   const width = props.posterWidth ?? 36;
-  const max = props.maxItems ?? 12;
+  const max = props.maxItems ?? 20;
   const items = (props.items || []).slice(0, max);
 
   if (props.loading) {
     return (
-      <div className="flex gap-1.5 overflow-hidden py-1">
+      <div className="flex gap-1.5 overflow-hidden py-1" aria-busy="true" aria-label="Refreshing list">
         {Array.from({ length: 8 }).map((_, i) => (
           <div
             key={i}
             className="shrink-0 animate-pulse rounded-md bg-[#1e2430] border border-[#424753]/30"
-            style={{ width, aspectRatio: "2 / 3" }}
+            style={{ width, aspectRatio: "2 / 3", animationDelay: `${i * 40}ms` }}
           />
         ))}
       </div>
@@ -61,7 +61,7 @@ export function CatalogListRowFilmstrip(props: {
 
   return (
     <div className="flex gap-1.5 overflow-x-auto overflow-y-hidden py-1 scrollbar-thin">
-      {items.map((item) => {
+      {items.map((item, index) => {
         const key = item.tmdb_id ?? item.canonical_id ?? item.rank;
         const title = item.title || `Rank ${item.rank}`;
         const year = item.year ? ` (${item.year})` : "";
@@ -69,8 +69,8 @@ export function CatalogListRowFilmstrip(props: {
           <div
             key={String(key)}
             title={`#${item.rank} ${title}${year}${notStubbedLabel(item.not_stubbed_reason) ? ` · ${notStubbedLabel(item.not_stubbed_reason)}` : item.stub_state ? ` · ${item.stub_state}` : ""}`}
-            className={`relative shrink-0 overflow-hidden rounded-md bg-[#1e2430] ${stubOutlineClass(item.stub_state || "pending", item.not_stubbed_reason)}`}
-            style={{ width, aspectRatio: "2 / 3" }}
+            className={`catalog-poster-in relative shrink-0 overflow-hidden rounded-md bg-[#1e2430] ${stubOutlineClass(item.stub_state || "pending", item.not_stubbed_reason)}`}
+            style={{ width, aspectRatio: "2 / 3", animationDelay: `${Math.min(index, 11) * 28}ms` }}
           >
             {item.poster_url ? (
               <img

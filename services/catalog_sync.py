@@ -80,51 +80,54 @@ def fetch_tmdb_items_for_params(
 
     cfg = config if isinstance(config, dict) else {}
     cap = max(1, min(int(cap_n or 50), 500))
-    # Over-fetch slightly so language filter can still fill top N when possible.
+    # Over-fetch a bit for headroom; locale filters use Discover with_original_language
+    # so exact top-N stays honest without client-side language post-filter.
     fetch_limit = min(500, max(cap * 3, cap + 40))
     region = str(cfg.get("region") or "ALL").strip().upper() or "ALL"
     lang = str(cfg.get("original_language") or "").strip().lower()
-    st = str(source_type or "tmdb_trending").strip().lower()
+    region_arg = None if region == "ALL" else region
+    lang_arg = lang or None
 
-    if st == "tmdb_trending":
-        window = str(cfg.get("window") or "week").strip().lower()
-        if window not in ("day", "week"):
-            window = "week"
-        items = tmdb_client.fetch_trending("movie", window=window, limit=fetch_limit)
-    elif st == "tmdb_popular":
-        items = tmdb_client.fetch_popular("movie", limit=fetch_limit)
-        if region and region != "ALL":
-            try:
-                items = tmdb_client._fetch_paged(  # noqa: SLF001
-                    "/movie/popular",
-                    {"region": region},
-                    "movie",
-                    fetch_limit,
-                )
-            except Exception:
-                pass
-    elif st == "tmdb_discover":
-        watch_region = None if region == "ALL" else region
-        items = tmdb_client.fetch_discover(
+    from services.catalog_sources import canonicalize_source_type
+
+    st = canonicalize_source_type(source_type)
+
+    if st == "tmdb_trending_day":
+        # Pure TMDB /trending/.../day feed. No region or original-language filter.
+        return tmdb_client.fetch_trending("movie", window="day", limit=fetch_limit)
+
+    if st == "tmdb_trending_week":
+        # Pure TMDB /trending/.../week feed. No region or original-language filter.
+        return tmdb_client.fetch_trending("movie", window="week", limit=fetch_limit)
+
+    if st == "tmdb_popular":
+        # Popular via Discover so region + with_original_language keep exact top-N honest
+        # (same spirit as Seerr Popular; TMDB documents /movie/popular as Discover-like).
+        return tmdb_client.fetch_discover(
             "movie",
-            watch_region=watch_region,
+            region=region_arg,
+            original_language=lang_arg,
+            sort_by="popularity.desc",
+            limit=fetch_limit,
+        )
+
+    if st == "tmdb_discover":
+        return tmdb_client.fetch_discover(
+            "movie",
+            region=region_arg,
+            watch_region=region_arg,
+            original_language=lang_arg,
             sort_by=str(cfg.get("sort_by") or "popularity.desc"),
             limit=fetch_limit,
         )
-    else:
-        raise RuntimeError(f"Unsupported source_type: {st}")
 
-    if lang:
-        filtered = [it for it in items if str(it.get("original_language") or "").lower() == lang]
-        if filtered:
-            items = filtered
-    return items
+    raise RuntimeError(f"Unsupported source_type: {st}")
 
 
 def _fetch_source_items(source: CatalogSource) -> list[dict[str, Any]]:
     cfg = source.config if isinstance(source.config, dict) else {}
     return fetch_tmdb_items_for_params(
-        source_type=str(source.source_type or "tmdb_trending"),
+        source_type=str(source.source_type or "tmdb_trending_week"),
         cap_n=int(source.cap_n or 50),
         config=cfg,
         media_type=str(source.media_type or "movie"),
@@ -614,6 +617,7 @@ def _run_catalog_sync_unlocked(*, source_id: int | None, trigger: str) -> dict[s
     session = get_session()
     summaries: list[dict[str, Any]] = []
     materialize_ids: list[int] = []
+    plex_source_ids: list[int] = []
     try:
         q = session.query(CatalogSource).filter(CatalogSource.enabled == True)  # noqa: E712
         if source_id is not None:
@@ -633,6 +637,11 @@ def _run_catalog_sync_unlocked(*, source_id: int | None, trigger: str) -> dict[s
             )
             summaries.append(summary)
         session.commit()
+        plex_source_ids = [
+            int(s.get("source_id"))
+            for s in summaries
+            if s.get("ok") and s.get("source_id") is not None
+        ]
     except Exception as exc:
         session.rollback()
         logger.error(f"catalog_sync failed: {exc}", extra={"emoji_type": "error"})
@@ -641,12 +650,34 @@ def _run_catalog_sync_unlocked(*, source_id: int | None, trigger: str) -> dict[s
         session.close()
 
     _materialize_movie_ids(list(dict.fromkeys(materialize_ids)))
+
+    plex_results: list[dict[str, Any]] = []
+    if plex_source_ids:
+        try:
+            from services.catalog_plex_collection import sync_plex_collections_for_sources
+
+            plex_results = sync_plex_collections_for_sources(plex_source_ids)
+            by_id = {int(r["source_id"]): r for r in plex_results if r.get("source_id") is not None}
+            for summary in summaries:
+                sid = summary.get("source_id")
+                if sid is None:
+                    continue
+                plex = by_id.get(int(sid))
+                if plex is not None:
+                    summary["plex_collection"] = plex
+        except Exception as exc:
+            logger.warning(
+                f"catalog_sync plex collection follow-up failed: {exc}",
+                extra={"emoji_type": "warning"},
+            )
+
     return {
         "ok": True,
         "sources": len(summaries),
         "summaries": summaries,
         "materialize_queued": len(set(materialize_ids)),
         "trigger": trigger,
+        "plex_collections": plex_results,
     }
 
 

@@ -319,6 +319,8 @@ def fetch_discover(
     year_to: Optional[int] = None,
     provider_ids: Optional[list[int]] = None,
     watch_region: Optional[str] = None,
+    region: Optional[str] = None,
+    original_language: Optional[str] = None,
     min_vote_average: Optional[float] = None,
     sort_by: str = "popularity.desc",
     limit: int = 100,
@@ -328,7 +330,16 @@ def fetch_discover(
         params["with_genres"] = ",".join(str(g) for g in genre_ids)
     if provider_ids:
         params["with_watch_providers"] = "|".join(str(p) for p in provider_ids)
-        params["watch_region"] = (watch_region or "US").upper()
+        params["watch_region"] = (watch_region or region or "US").upper()
+    elif watch_region:
+        # Catalog Discover may pass a watch region without providers; keep for future provider filters.
+        params["watch_region"] = str(watch_region).upper()
+    region_code = str(region or "").strip().upper()
+    if region_code and region_code != "ALL":
+        params["region"] = region_code
+    lang = str(original_language or "").strip().lower()
+    if lang:
+        params["with_original_language"] = lang
     if min_vote_average is not None:
         params["vote_average.gte"] = min_vote_average
         params["vote_count.gte"] = 25

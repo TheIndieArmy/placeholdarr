@@ -1,4 +1,12 @@
-export type DashboardTab = "activity" | "library" | "collections" | "calendar" | "logs" | "settings" | "setup";
+export type DashboardTab =
+  | "activity"
+  | "library"
+  | "catalog"
+  | "collections"
+  | "calendar"
+  | "logs"
+  | "settings"
+  | "setup";
 
 export type ActivitySubPage = "placeholders" | "tasks" | "operations" | "watchlist";
 

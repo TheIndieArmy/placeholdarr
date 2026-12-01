@@ -20,11 +20,13 @@ export type CatalogSourceRow = {
   enabled: boolean;
   cap_n: number;
   config: Record<string, unknown>;
+  /** Stored Plex ratingKeys for optional linked collection. */
+  plex_collection_keys?: Record<string, Record<string, string>> | null;
   last_run_at: string | null;
   last_run_summary: Record<string, unknown> | null;
   created_at: string | null;
   updated_at: string | null;
-  /** First ~12 memberships for list-row filmstrip (empty until sync). */
+  /** First ~20 memberships for list-row filmstrip (empty until sync). */
   preview_items?: CatalogPreviewItem[];
   preview_source?: "membership" | "none" | "tmdb";
 };
@@ -52,6 +54,7 @@ export type CatalogSourceReadiness = {
   source_count: number;
   run_available: boolean;
   run_note: string;
+  sync_running?: boolean;
   suggested_dest?: { dest_folder: string; plex_section_id: number };
   region_options?: CatalogLocaleOption[];
   language_options?: CatalogLocaleOption[];

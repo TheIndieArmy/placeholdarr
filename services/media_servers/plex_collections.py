@@ -179,8 +179,20 @@ def membership_mask(
     return present
 
 
-def ownership_labels(recipe_id: int, set_value: str | None = None) -> list[str]:
-    """Labels applied to Placeholdarr-managed Plex collections."""
+def ownership_labels(
+    recipe_id: int | None = None,
+    set_value: str | None = None,
+    *,
+    catalog_source_id: int | None = None,
+) -> list[str]:
+    """Labels applied to Placeholdarr-managed Plex collections.
+
+    Provide exactly one of ``recipe_id`` or ``catalog_source_id``.
+    """
+    if catalog_source_id is not None:
+        return [OWNERSHIP_LABEL, f"placeholdarr-catalog-{int(catalog_source_id)}"]
+    if recipe_id is None:
+        raise ValueError("Provide recipe_id or catalog_source_id")
     labels = [OWNERSHIP_LABEL, f"placeholdarr-recipe-{int(recipe_id)}"]
     if set_value:
         slug = _slug_value(set_value)
@@ -229,6 +241,36 @@ def is_owned_by_recipe(collection, recipe_id: int) -> bool:
     return needle in collection_label_names(collection)
 
 
+def is_owned_by_catalog(collection, catalog_source_id: int) -> bool:
+    """True when this collection carries the catalog-source ownership label."""
+    needle = f"placeholdarr-catalog-{int(catalog_source_id)}"
+    return needle in collection_label_names(collection)
+
+
+def _is_owned_by_caller(
+    collection,
+    *,
+    recipe_id: int | None,
+    catalog_source_id: int | None,
+) -> bool:
+    if catalog_source_id is not None:
+        return is_owned_by_catalog(collection, int(catalog_source_id))
+    if recipe_id is not None:
+        return is_owned_by_recipe(collection, int(recipe_id))
+    return False
+
+
+def _require_owner(*, recipe_id: int | None, catalog_source_id: int | None) -> None:
+    if (recipe_id is None) == (catalog_source_id is None):
+        raise ValueError("Provide exactly one of recipe_id or catalog_source_id")
+
+
+def _owner_log_token(*, recipe_id: int | None, catalog_source_id: int | None) -> str:
+    if catalog_source_id is not None:
+        return f"catalog={int(catalog_source_id)}"
+    return f"recipe={int(recipe_id)}"
+
+
 def _collection_item_count(collection) -> int:
     try:
         count = getattr(collection, "childCount", None)
@@ -259,10 +301,13 @@ def describe_title_conflict(
     section_id: int,
     section_title: str,
     collection_title: str,
-    recipe_id: int | None,
+    recipe_id: int | None = None,
+    catalog_source_id: int | None = None,
 ) -> dict[str, Any]:
     owned = is_owned_collection(collection)
-    owned_by_this = bool(recipe_id is not None and is_owned_by_recipe(collection, int(recipe_id)))
+    owned_by_this = _is_owned_by_caller(
+        collection, recipe_id=recipe_id, catalog_source_id=catalog_source_id
+    )
     reason = "ours" if owned_by_this else ("other_recipe" if owned else "unlabeled")
     return {
         "title": collection_title.strip(),
@@ -340,9 +385,18 @@ def desired_ownership_summary(existing_summary: str | None = None) -> str:
     return f"{current}\n\n{OWNERSHIP_SUMMARY}"
 
 
-def ensure_ownership_markers(collection, recipe_id: int, set_value: str | None = None) -> None:
+def ensure_ownership_markers(
+    collection,
+    recipe_id: int | None = None,
+    set_value: str | None = None,
+    *,
+    catalog_source_id: int | None = None,
+) -> None:
     """Apply hidden labels (API) and a visible summary line (Plex UI)."""
-    wanted = ownership_labels(recipe_id, set_value)
+    _require_owner(recipe_id=recipe_id, catalog_source_id=catalog_source_id)
+    wanted = ownership_labels(
+        recipe_id, set_value, catalog_source_id=catalog_source_id
+    )
     existing = collection_label_names(collection)
     missing = [label for label in wanted if label.lower() not in existing]
     if missing:
@@ -546,7 +600,8 @@ def sync_collection(
     collection_title: str,
     items: list[Any],
     *,
-    recipe_id: int,
+    recipe_id: int | None = None,
+    catalog_source_id: int | None = None,
     set_value: str | None = None,
     known_rating_key: str | None = None,
     adopt_unlabeled: bool = False,
@@ -556,8 +611,13 @@ def sync_collection(
 
     Never creates a same-title twin in a library. Unlabeled same-title shelves
     are adopted only when ``adopt_unlabeled`` is true (membership then follows
-    the recipe and non-matching items are removed).
+    the caller and non-matching items are removed).
+
+    Provide exactly one of ``recipe_id`` or ``catalog_source_id``.
     """
+    _require_owner(recipe_id=recipe_id, catalog_source_id=catalog_source_id)
+    owner_token = _owner_log_token(recipe_id=recipe_id, catalog_source_id=catalog_source_id)
+    owner_noun = "catalog list" if catalog_source_id is not None else "recipe"
     plex = get_plex_server()
     if not plex:
         raise PlexCollectionsError("Plex is not configured or unreachable")
@@ -582,28 +642,32 @@ def sync_collection(
                     section_title=section_title,
                     collection_title=collection_title,
                     recipe_id=recipe_id,
+                    catalog_source_id=catalog_source_id,
                 )
                 raise CollectionTitleConflict(
                     f"Plex already has a collection named {collection_title!r} in "
-                    f"{section_title!r}. Rename this recipe or adopt the existing collection.",
+                    f"{section_title!r}. Rename this {owner_noun} or adopt the existing collection.",
                     conflicts=[conflict],
                 )
             existing = unlabeled
             adopted = True
         else:
-            # Another Placeholdarr recipe may already own this title.
+            # Another Placeholdarr owner may already manage this title.
             for other in find_collections_by_title(section, collection_title):
-                if is_owned_collection(other) and not is_owned_by_recipe(other, recipe_id):
+                if is_owned_collection(other) and not _is_owned_by_caller(
+                    other, recipe_id=recipe_id, catalog_source_id=catalog_source_id
+                ):
                     conflict = describe_title_conflict(
                         other,
                         section_id=int(section_id),
                         section_title=section_title,
                         collection_title=collection_title,
                         recipe_id=recipe_id,
+                        catalog_source_id=catalog_source_id,
                     )
                     raise CollectionTitleConflict(
                         f"Collection {collection_title!r} in {section_title!r} is already "
-                        f"managed by another Placeholdarr recipe. Rename this recipe.",
+                        f"managed by another Placeholdarr {owner_noun}. Rename this {owner_noun}.",
                         conflicts=[conflict],
                     )
 
@@ -626,14 +690,16 @@ def sync_collection(
             raise PlexCollectionsError(
                 f"Failed to create collection {collection_title!r} in section {section_id}: {exc}"
             ) from exc
-        ensure_ownership_markers(created, recipe_id, set_value)
+        ensure_ownership_markers(
+            created, recipe_id, set_value, catalog_source_id=catalog_source_id
+        )
         _apply_custom_item_order(created, items)
         # Create-time only: never re-apply on later membership syncs.
         apply_collection_visibility(created, visible_on)
         rating_key = str(getattr(created, "ratingKey", "") or "") or None
         logger.info(
             f"Collections: created Plex collection {collection_title!r} "
-            f"(section={section_id}, items={len(items)}, recipe={recipe_id})",
+            f"(section={section_id}, items={len(items)}, {owner_token})",
             extra={"emoji_type": "info"},
         )
         return {
@@ -646,7 +712,9 @@ def sync_collection(
             "skipped_unlabeled": False,
         }
 
-    ensure_ownership_markers(existing, recipe_id, set_value)
+    ensure_ownership_markers(
+        existing, recipe_id, set_value, catalog_source_id=catalog_source_id
+    )
 
     try:
         current_items = existing.items()
@@ -677,7 +745,7 @@ def sync_collection(
     logger.info(
         f"Collections: {'adopted' if adopted else 'synced'} Plex collection {collection_title!r} "
         f"(section={section_id}, added={len(to_add)}, removed={len(to_remove)}, "
-        f"total={len(target_keys)}, recipe={recipe_id})",
+        f"total={len(target_keys)}, {owner_token})",
         extra={"emoji_type": "info"},
     )
     return {
@@ -696,14 +764,18 @@ def delete_collection(
     section_type: str,
     collection_title: str,
     *,
-    recipe_id: int,
+    recipe_id: int | None = None,
+    catalog_source_id: int | None = None,
     set_value: str | None = None,
     known_rating_key: str | None = None,
 ) -> dict[str, Any]:
     """Delete a Placeholdarr-owned Plex collection if it exists.
 
     Unlabeled same-title collections are left alone.
+    Provide exactly one of ``recipe_id`` or ``catalog_source_id``.
     """
+    _require_owner(recipe_id=recipe_id, catalog_source_id=catalog_source_id)
+    owner_token = _owner_log_token(recipe_id=recipe_id, catalog_source_id=catalog_source_id)
     plex = get_plex_server()
     if not plex:
         raise PlexCollectionsError("Plex is not configured or unreachable")
@@ -730,7 +802,7 @@ def delete_collection(
         ) from exc
     logger.info(
         f"Collections: deleted Plex collection {collection_title!r} "
-        f"(section={section_id}, recipe={recipe_id})",
+        f"(section={section_id}, {owner_token})",
         extra={"emoji_type": "info"},
     )
     return {
