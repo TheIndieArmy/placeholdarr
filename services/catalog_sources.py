@@ -148,66 +148,175 @@ def list_source_type_options() -> list[dict[str, str]]:
     return [dict(x) for x in SOURCE_TYPES_V1]
 
 
+def _movie_ownership_sets(session, tmdb_ids: list[int]) -> tuple[set[int], set[int]]:
+    """Return (arr_owned, sourced) tmdb id sets for live Movie rows."""
+    arr_owned: set[int] = set()
+    sourced: set[int] = set()
+    if not tmdb_ids:
+        return arr_owned, sourced
+    for tid, key in (
+        session.query(Movie.tmdbid, Movie.instance_key)
+        .filter(
+            Movie.tmdbid.in_(tuple(tmdb_ids)),
+            Movie.is_deleted == False,  # noqa: E712
+        )
+        .all()
+    ):
+        tid_i = int(tid)
+        if is_reserved_key(key):
+            sourced.add(tid_i)
+        else:
+            arr_owned.add(tid_i)
+    return arr_owned, sourced
+
+
+def _prune_days_for_source(source: CatalogSource | None) -> int:
+    cfg = source.config if source is not None and isinstance(source.config, dict) else {}
+    try:
+        days = int(cfg.get("prune_days") or 7)
+    except Exception:
+        days = 7
+    return max(1, min(90, days))
+
+
+def _prune_hint_for_member(m: CatalogSourceMember, prune_days: int) -> str | None:
+    if m.missing_since is None:
+        return None
+    # Prune also needs enough successful syncs; avoid a hard countdown.
+    try:
+        from datetime import datetime, timezone
+
+        since = m.missing_since
+        if since.tzinfo is None:
+            since = since.replace(tzinfo=timezone.utc)
+        elapsed = (datetime.now(timezone.utc) - since).total_seconds() / 86400.0
+        remaining = max(0, int(prune_days - elapsed + 0.999))
+        if remaining <= 0:
+            return "waiting on sync"
+        return f"eligible in ~{remaining}d"
+    except Exception:
+        return "waiting on sync"
+
+
+def _member_preview_dict(
+    m: CatalogSourceMember,
+    *,
+    arr_owned: set[int],
+    sourced: set[int],
+    prune_days: int = 7,
+) -> dict[str, Any]:
+    """Asset + lifecycle fields; stub_state kept deprecated for one release."""
+    tid = int(m.canonical_id) if str(m.canonical_id).isdigit() else 0
+    lifecycle = "leaving" if m.missing_since is not None else "active"
+    asset_reason = str(m.not_stubbed_reason) if m.not_stubbed_reason else None
+    if asset_reason:
+        asset = "none"
+    elif tid in arr_owned:
+        asset = "arr"
+    elif tid in sourced:
+        asset = "sourced"
+    else:
+        asset = "none"
+
+    # Deprecated combined field (Leaving unreachable when stub exists — keep for old clients).
+    if asset_reason:
+        stub_state = "not_stubbed"
+    elif asset == "arr":
+        stub_state = "arr"
+    elif asset == "sourced":
+        stub_state = "sourced"
+    elif lifecycle == "leaving":
+        stub_state = "leaving"
+    else:
+        stub_state = "pending"
+
+    last_rank = int(m.rank) if m.rank is not None else None
+    return {
+        "rank": None if lifecycle == "leaving" else last_rank,
+        "last_rank": last_rank if lifecycle == "leaving" else None,
+        "tmdb_id": tid or None,
+        "canonical_id": str(m.canonical_id),
+        "title": m.title,
+        "year": m.year,
+        "poster_url": m.poster_url,
+        "not_stubbed_reason": m.not_stubbed_reason,
+        "asset": asset,
+        "asset_reason": asset_reason,
+        "lifecycle": lifecycle,
+        "leaving_since": m.missing_since.isoformat() if m.missing_since else None,
+        "missing_since": m.missing_since.isoformat() if m.missing_since else None,
+        "prune_hint": _prune_hint_for_member(m, prune_days),
+        "stub_state": stub_state,
+    }
+
+
+def _preview_groups_from_members(
+    session,
+    source_id: int,
+    *,
+    active_limit: int = 20,
+    dropped_limit: int = 12,
+) -> dict[str, Any]:
+    """Active (by rank) + dropped-off (by missing_since) groups for filmstrips."""
+    act_lim = max(1, min(int(active_limit or 20), 24))
+    drop_lim = max(0, min(int(dropped_limit or 12), 24))
+    source = session.get(CatalogSource, int(source_id))
+    prune_days = _prune_days_for_source(source)
+
+    active_q = (
+        session.query(CatalogSourceMember)
+        .filter(
+            CatalogSourceMember.source_id == int(source_id),
+            CatalogSourceMember.missing_since.is_(None),
+        )
+        .order_by(CatalogSourceMember.rank.asc())
+    )
+    active_total = active_q.count()
+    active_rows = active_q.limit(act_lim).all()
+
+    dropped_q = (
+        session.query(CatalogSourceMember)
+        .filter(
+            CatalogSourceMember.source_id == int(source_id),
+            CatalogSourceMember.missing_since.isnot(None),
+        )
+        .order_by(CatalogSourceMember.missing_since.asc())
+    )
+    dropped_total = dropped_q.count()
+    dropped_rows = dropped_q.limit(drop_lim).all() if drop_lim else []
+
+    tmdb_ids = [
+        int(m.canonical_id)
+        for m in (*active_rows, *dropped_rows)
+        if str(m.canonical_id).isdigit()
+    ]
+    arr_owned, sourced = _movie_ownership_sets(session, tmdb_ids)
+    active_items = [
+        _member_preview_dict(m, arr_owned=arr_owned, sourced=sourced, prune_days=prune_days)
+        for m in active_rows
+    ]
+    dropped_items = [
+        _member_preview_dict(m, arr_owned=arr_owned, sourced=sourced, prune_days=prune_days)
+        for m in dropped_rows
+    ]
+    return {
+        "preview_items": active_items,
+        "preview_dropped_off": dropped_items,
+        "preview_active_total": int(active_total),
+        "preview_dropped_off_total": int(dropped_total),
+    }
+
+
 def _preview_items_from_members(
     session,
     source_id: int,
     *,
     limit: int = 20,
 ) -> list[dict[str, Any]]:
-    """First N memberships with stub_state for list-row filmstrips."""
-    lim = max(1, min(int(limit or 20), 24))
-    rows = (
-        session.query(CatalogSourceMember)
-        .filter(CatalogSourceMember.source_id == int(source_id))
-        .order_by(CatalogSourceMember.rank.asc())
-        .limit(lim)
-        .all()
-    )
-    if not rows:
-        return []
-    tmdb_ids = [int(m.canonical_id) for m in rows if str(m.canonical_id).isdigit()]
-    arr_owned: set[int] = set()
-    sourced: set[int] = set()
-    if tmdb_ids:
-        for tid, key in (
-            session.query(Movie.tmdbid, Movie.instance_key)
-            .filter(
-                Movie.tmdbid.in_(tuple(tmdb_ids)),
-                Movie.is_deleted == False,  # noqa: E712
-            )
-            .all()
-        ):
-            tid_i = int(tid)
-            if is_reserved_key(key):
-                sourced.add(tid_i)
-            else:
-                arr_owned.add(tid_i)
-    out: list[dict[str, Any]] = []
-    for m in rows:
-        tid = int(m.canonical_id) if str(m.canonical_id).isdigit() else 0
-        if m.not_stubbed_reason:
-            stub_state = "not_stubbed"
-        elif tid in arr_owned:
-            stub_state = "arr"
-        elif tid in sourced:
-            stub_state = "sourced"
-        elif m.missing_since is not None:
-            stub_state = "leaving"
-        else:
-            stub_state = "pending"
-        out.append(
-            {
-                "rank": int(m.rank),
-                "tmdb_id": tid or None,
-                "canonical_id": str(m.canonical_id),
-                "title": m.title,
-                "year": m.year,
-                "poster_url": m.poster_url,
-                "not_stubbed_reason": m.not_stubbed_reason,
-                "stub_state": stub_state,
-            }
-        )
-    return out
+    """Backward-compatible: active membership sample only."""
+    return _preview_groups_from_members(session, source_id, active_limit=limit, dropped_limit=0)[
+        "preview_items"
+    ]
 
 
 def list_sources(*, include_preview: bool = True, preview_limit: int = 20) -> list[dict[str, Any]]:
@@ -225,10 +334,15 @@ def list_sources(*, include_preview: bool = True, preview_limit: int = 20) -> li
                 rewritten = True
             d = _source_to_dict(r)
             if include_preview:
-                d["preview_items"] = _preview_items_from_members(
-                    session, int(r.id), limit=preview_limit
+                groups = _preview_groups_from_members(
+                    session, int(r.id), active_limit=preview_limit, dropped_limit=12
                 )
-                d["preview_source"] = "membership" if d["preview_items"] else "none"
+                d.update(groups)
+                d["preview_source"] = (
+                    "membership"
+                    if (groups["preview_items"] or groups["preview_dropped_off"])
+                    else "none"
+                )
             out.append(d)
         if rewritten:
             session.commit()
@@ -403,21 +517,122 @@ def delete_source(source_id: int) -> dict[str, Any]:
     }
 
 
+def _leaving_soon_tmdb_ids(session) -> set[int]:
+    """Title-level Leaving soon: sourced stub will not survive list prune.
+
+    Requires a live catalog_sourced stub, no Arr row, no active memberships,
+    at least one dropped-off membership, and no sticky in-flight/failed add.
+    """
+    from datetime import datetime, timezone
+
+    from services.catalog_identity import reserved_instance_keys_for_sql
+    from services.postgres.models import CatalogAddSticky
+
+    reserved = reserved_instance_keys_for_sql()
+    sourced_ids = {
+        int(tid)
+        for (tid,) in session.query(Movie.tmdbid)
+        .filter(
+            Movie.instance_key == CATALOG_SOURCED_INSTANCE_KEY,
+            Movie.is_deleted == False,  # noqa: E712
+            Movie.tmdbid.isnot(None),
+        )
+        .all()
+        if tid is not None
+    }
+    if not sourced_ids:
+        return set()
+
+    arr_ids = {
+        int(tid)
+        for (tid,) in session.query(Movie.tmdbid)
+        .filter(
+            Movie.tmdbid.in_(tuple(sourced_ids)),
+            Movie.is_deleted == False,  # noqa: E712
+            ~Movie.instance_key.in_(reserved),
+        )
+        .distinct()
+        .all()
+        if tid is not None
+    }
+    candidates = sourced_ids - arr_ids
+    if not candidates:
+        return set()
+
+    active_ids = {
+        int(cid)
+        for (cid,) in session.query(CatalogSourceMember.canonical_id)
+        .filter(
+            CatalogSourceMember.media_type == "movie",
+            CatalogSourceMember.canonical_id.in_(tuple(str(t) for t in candidates)),
+            CatalogSourceMember.missing_since.is_(None),
+        )
+        .distinct()
+        .all()
+        if cid and str(cid).isdigit()
+    }
+    dropped_ids = {
+        int(cid)
+        for (cid,) in session.query(CatalogSourceMember.canonical_id)
+        .filter(
+            CatalogSourceMember.media_type == "movie",
+            CatalogSourceMember.canonical_id.in_(tuple(str(t) for t in candidates)),
+            CatalogSourceMember.missing_since.isnot(None),
+        )
+        .distinct()
+        .all()
+        if cid and str(cid).isdigit()
+    }
+    leaving = dropped_ids - active_ids
+    if not leaving:
+        return set()
+
+    now = datetime.now(timezone.utc)
+    sticky_ids = {
+        int(cid)
+        for (cid,) in session.query(CatalogAddSticky.canonical_id)
+        .filter(
+            CatalogAddSticky.media_type == "movie",
+            CatalogAddSticky.canonical_id.in_(tuple(str(t) for t in leaving)),
+            CatalogAddSticky.status.in_(("in_flight", "failed")),
+            CatalogAddSticky.expires_at > now,
+        )
+        .all()
+        if cid and str(cid).isdigit()
+    }
+    return leaving - sticky_ids
+
+
 def stub_totals() -> dict[str, Any]:
-    """Split counts for Settings."""
+    """Split counts for Catalog overview / Settings."""
     from services.catalog_identity import reserved_instance_keys_for_sql
 
     session = get_session()
     try:
-        members = session.query(CatalogSourceMember).count()
-        leaving = (
+        # Distinct titles with at least one active membership.
+        on_lists_now = (
+            session.query(CatalogSourceMember.canonical_id)
+            .filter(
+                CatalogSourceMember.media_type == "movie",
+                CatalogSourceMember.missing_since.is_(None),
+            )
+            .distinct()
+            .count()
+        )
+        # Membership-scoped dropped-off rows (for diagnostics; UI prefers Leaving soon).
+        dropped_off_memberships = (
             session.query(CatalogSourceMember)
             .filter(CatalogSourceMember.missing_since.isnot(None))
             .count()
         )
         not_stubbed = (
-            session.query(CatalogSourceMember)
-            .filter(CatalogSourceMember.not_stubbed_reason.isnot(None))
+            session.query(CatalogSourceMember.canonical_id)
+            .filter(
+                CatalogSourceMember.media_type == "movie",
+                CatalogSourceMember.missing_since.is_(None),
+                CatalogSourceMember.not_stubbed_reason.isnot(None),
+            )
+            .distinct()
             .count()
         )
         sourced_stubs = (
@@ -433,37 +648,46 @@ def stub_totals() -> dict[str, Any]:
             .filter(CatalogDismiss.undone_at.is_(None))
             .count()
         )
-        # Distinct membership canonical ids that have a live Arr movie row.
         reserved = reserved_instance_keys_for_sql()
-        member_tmdb = [
+        active_member_tmdb = [
             int(r[0])
             for r in session.query(CatalogSourceMember.canonical_id)
-            .filter(CatalogSourceMember.media_type == "movie")
+            .filter(
+                CatalogSourceMember.media_type == "movie",
+                CatalogSourceMember.missing_since.is_(None),
+            )
             .distinct()
             .all()
             if r[0] and str(r[0]).isdigit()
         ]
         covered = 0
-        if member_tmdb:
+        if active_member_tmdb:
             covered = (
                 session.query(Movie.tmdbid)
                 .filter(
-                    Movie.tmdbid.in_(tuple(member_tmdb)),
+                    Movie.tmdbid.in_(tuple(active_member_tmdb)),
                     Movie.is_deleted == False,  # noqa: E712
                     ~Movie.instance_key.in_(reserved),
                 )
                 .distinct()
                 .count()
             )
+        leaving_soon = len(_leaving_soon_tmdb_ids(session))
+        # Legacy key `members` kept as active distinct titles for older clients.
+        members = int(on_lists_now)
     finally:
         session.close()
 
     return {
         "members": int(members),
+        "on_lists_now": int(on_lists_now),
         "covered_by_arr": int(covered),
         "not_stubbed": int(not_stubbed),
         "sourced_stubs": int(sourced_stubs),
-        "leaving": int(leaving),
+        # Stub-survival Leaving soon (Overview / Library filter).
+        "leaving": int(leaving_soon),
+        "leaving_soon": int(leaving_soon),
+        "dropped_off_memberships": int(dropped_off_memberships),
         "dismissed": int(dismissed),
     }
 
@@ -514,68 +738,60 @@ def remove_all_sourced_stubs(*, confirm: bool = False) -> dict[str, Any]:
 
 
 def list_source_members(source_id: int, *, limit: int = 200) -> dict[str, Any]:
-    """Membership preview for Settings (rank, Arr vs sourced vs not-stubbed)."""
+    """Membership preview (asset + lifecycle; active then dropped-off)."""
     session = get_session()
     try:
         source = session.get(CatalogSource, int(source_id))
         if source is None:
             raise LookupError("source not found")
         lim = max(1, min(int(limit or 200), 500))
-        rows = (
+        prune_days = _prune_days_for_source(source)
+        active_rows = (
             session.query(CatalogSourceMember)
-            .filter(CatalogSourceMember.source_id == int(source_id))
+            .filter(
+                CatalogSourceMember.source_id == int(source_id),
+                CatalogSourceMember.missing_since.is_(None),
+            )
             .order_by(CatalogSourceMember.rank.asc())
             .limit(lim)
             .all()
         )
+        remaining = max(0, lim - len(active_rows))
+        dropped_rows = (
+            session.query(CatalogSourceMember)
+            .filter(
+                CatalogSourceMember.source_id == int(source_id),
+                CatalogSourceMember.missing_since.isnot(None),
+            )
+            .order_by(CatalogSourceMember.missing_since.asc())
+            .limit(remaining)
+            .all()
+            if remaining
+            else []
+        )
+        rows = [*active_rows, *dropped_rows]
         tmdb_ids = [int(m.canonical_id) for m in rows if str(m.canonical_id).isdigit()]
-        arr_owned: set[int] = set()
-        sourced: set[int] = set()
-        if tmdb_ids:
-            for tid, key in (
-                session.query(Movie.tmdbid, Movie.instance_key)
-                .filter(
-                    Movie.tmdbid.in_(tuple(tmdb_ids)),
-                    Movie.is_deleted == False,  # noqa: E712
-                )
-                .all()
-            ):
-                tid_i = int(tid)
-                if is_reserved_key(key):
-                    sourced.add(tid_i)
-                else:
-                    arr_owned.add(tid_i)
+        arr_owned, sourced = _movie_ownership_sets(session, tmdb_ids)
         members = []
         for m in rows:
-            tid = int(m.canonical_id) if str(m.canonical_id).isdigit() else 0
-            if m.not_stubbed_reason:
-                stub_state = "not_stubbed"
-            elif tid in arr_owned:
-                stub_state = "arr"
-            elif tid in sourced:
-                stub_state = "sourced"
-            elif m.missing_since is not None:
-                stub_state = "leaving"
-            else:
-                stub_state = "pending"
-            members.append(
-                {
-                    "id": int(m.id),
-                    "rank": int(m.rank),
-                    "canonical_id": str(m.canonical_id),
-                    "tmdb_id": tid or None,
-                    "title": m.title,
-                    "year": m.year,
-                    "poster_url": m.poster_url,
-                    "not_stubbed_reason": m.not_stubbed_reason,
-                    "missing_since": m.missing_since.isoformat() if m.missing_since else None,
-                    "stub_state": stub_state,
-                }
+            item = _member_preview_dict(
+                m, arr_owned=arr_owned, sourced=sourced, prune_days=prune_days
             )
+            item["id"] = int(m.id)
+            members.append(item)
         return {
             "source": _source_to_dict(source),
             "members": members,
             "count": len(members),
+            "active_count": len(active_rows),
+            "dropped_off_count": (
+                session.query(CatalogSourceMember)
+                .filter(
+                    CatalogSourceMember.source_id == int(source_id),
+                    CatalogSourceMember.missing_since.isnot(None),
+                )
+                .count()
+            ),
         }
     finally:
         session.close()
@@ -679,7 +895,10 @@ def undo_dismiss(*, media_type: str = "movie", canonical_id: str) -> dict[str, A
 
 
 def memberships_for_tmdb(tmdb_id: int) -> list[dict[str, Any]]:
-    """Library badge chips: list name + rank for a TMDB id."""
+    """Library chips: active and dropped-off memberships for a TMDB id.
+
+    Active first (by source id / rank), then dropped-off (by missing_since).
+    """
     session = get_session()
     try:
         rows = (
@@ -688,23 +907,82 @@ def memberships_for_tmdb(tmdb_id: int) -> list[dict[str, Any]]:
             .filter(
                 CatalogSourceMember.media_type == "movie",
                 CatalogSourceMember.canonical_id == str(int(tmdb_id)),
-                CatalogSourceMember.missing_since.is_(None),
             )
-            .order_by(CatalogSourceMember.rank.asc())
+            .order_by(CatalogSource.id.asc(), CatalogSourceMember.rank.asc())
             .all()
         )
-        out = []
+        active: list[dict[str, Any]] = []
+        dropped: list[dict[str, Any]] = []
         for mem, src in rows:
-            out.append(
-                {
-                    "source_id": int(src.id),
-                    "source_name": str(src.name or ""),
-                    "source_type": str(src.source_type or ""),
-                    "rank": int(mem.rank),
-                    "not_stubbed_reason": mem.not_stubbed_reason,
-                }
+            prune_days = _prune_days_for_source(src)
+            lifecycle = "leaving" if mem.missing_since is not None else "active"
+            last_rank = int(mem.rank) if mem.rank is not None else None
+            entry = {
+                "source_id": int(src.id),
+                "source_name": str(src.name or ""),
+                "source_type": str(src.source_type or ""),
+                "lifecycle": lifecycle,
+                "rank": None if lifecycle == "leaving" else last_rank,
+                "last_rank": last_rank if lifecycle == "leaving" else None,
+                "leaving_since": mem.missing_since.isoformat() if mem.missing_since else None,
+                "prune_hint": _prune_hint_for_member(mem, prune_days),
+                "not_stubbed_reason": mem.not_stubbed_reason,
+            }
+            if lifecycle == "leaving":
+                dropped.append(entry)
+            else:
+                active.append(entry)
+        dropped.sort(key=lambda e: e.get("leaving_since") or "")
+        return [*active, *dropped]
+    finally:
+        session.close()
+
+
+def title_catalog_flags_for_tmdb(tmdb_id: int) -> dict[str, Any]:
+    """Title-level Catalog flags for Library list/detail payloads."""
+    from services.catalog_identity import reserved_instance_keys_for_sql
+
+    session = get_session()
+    try:
+        tid = int(tmdb_id)
+        reserved = reserved_instance_keys_for_sql()
+        has_sourced = (
+            session.query(Movie.id)
+            .filter(
+                Movie.tmdbid == tid,
+                Movie.instance_key == CATALOG_SOURCED_INSTANCE_KEY,
+                Movie.is_deleted == False,  # noqa: E712
             )
-        return out
+            .first()
+            is not None
+        )
+        has_arr = (
+            session.query(Movie.id)
+            .filter(
+                Movie.tmdbid == tid,
+                Movie.is_deleted == False,  # noqa: E712
+                ~Movie.instance_key.in_(reserved),
+            )
+            .first()
+            is not None
+        )
+        mems = (
+            session.query(CatalogSourceMember.missing_since)
+            .filter(
+                CatalogSourceMember.media_type == "movie",
+                CatalogSourceMember.canonical_id == str(tid),
+            )
+            .all()
+        )
+        has_active = any(m[0] is None for m in mems)
+        has_dropped = any(m[0] is not None for m in mems)
+        leaving_soon_ids = _leaving_soon_tmdb_ids(session) if has_sourced and has_dropped else set()
+        return {
+            "not_in_arr": bool(has_sourced and not has_arr),
+            "on_list_active": bool(has_active),
+            "leaving_soon": tid in leaving_soon_ids,
+            "has_dropped_off": bool(has_dropped),
+        }
     finally:
         session.close()
 

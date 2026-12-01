@@ -49,11 +49,12 @@ export function MovieDetailView(props: {
           </p>
         ) : null}
 
-        {(payload.catalog_badge || memberships.length > 0) && (
+        {(payload.catalog_badge || memberships.length > 0 || payload.leaving_soon) && (
           <div className="mb-4">
             <CatalogMembershipChips
               memberships={memberships}
               badge={payload.catalog_badge}
+              leavingSoon={Boolean(payload.leaving_soon)}
               isLight={isLight}
             />
           </div>

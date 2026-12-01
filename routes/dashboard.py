@@ -3958,6 +3958,12 @@ def _build_library_payload(
             from services.postgres.models import CatalogSource, CatalogSourceMember
             from services.catalog_identity import is_reserved_instance_key
 
+            from services.catalog_sources import (
+                _leaving_soon_tmdb_ids,
+                _prune_days_for_source,
+                _prune_hint_for_member,
+            )
+
             movie_tmdbs = [
                 int(it["tmdb_id"])
                 for it in items
@@ -3970,25 +3976,42 @@ def _build_library_payload(
                     .join(CatalogSource, CatalogSource.id == CatalogSourceMember.source_id)
                     .filter(
                         CatalogSourceMember.media_type == "movie",
-                        CatalogSourceMember.canonical_id.in_(tuple(str(t) for t in movie_tmdbs)),
-                        CatalogSourceMember.missing_since.is_(None),
+                        CatalogSourceMember.canonical_id.in_(
+                            tuple(str(t) for t in movie_tmdbs)
+                        ),
                     )
-                    .order_by(CatalogSourceMember.rank.asc())
+                    .order_by(CatalogSource.id.asc(), CatalogSourceMember.rank.asc())
                     .all()
                 )
                 for mem, src in mem_rows:
                     tid = int(mem.canonical_id) if str(mem.canonical_id).isdigit() else 0
                     if not tid:
                         continue
+                    prune_days = _prune_days_for_source(src)
+                    lifecycle = "leaving" if mem.missing_since is not None else "active"
+                    last_rank = int(mem.rank) if mem.rank is not None else None
                     memberships_by_tmdb[tid].append(
                         {
                             "source_id": int(src.id),
                             "source_name": str(src.name or ""),
                             "source_type": str(src.source_type or ""),
-                            "rank": int(mem.rank),
+                            "lifecycle": lifecycle,
+                            "rank": None if lifecycle == "leaving" else last_rank,
+                            "last_rank": last_rank if lifecycle == "leaving" else None,
+                            "leaving_since": (
+                                mem.missing_since.isoformat() if mem.missing_since else None
+                            ),
+                            "prune_hint": _prune_hint_for_member(mem, prune_days),
                             "not_stubbed_reason": mem.not_stubbed_reason,
                         }
                     )
+                for tid, chips in memberships_by_tmdb.items():
+                    active = [c for c in chips if c.get("lifecycle") != "leaving"]
+                    dropped = [c for c in chips if c.get("lifecycle") == "leaving"]
+                    dropped.sort(key=lambda c: c.get("leaving_since") or "")
+                    memberships_by_tmdb[tid] = [*active, *dropped]
+
+            leaving_soon_ids = _leaving_soon_tmdb_ids(session) if movie_tmdbs else set()
             for it in items:
                 if it.get("type") != "movie":
                     continue
@@ -3997,13 +4020,28 @@ def _build_library_payload(
                 it["catalog_memberships"] = chips
                 if "is_catalog_sourced" not in it:
                     it["is_catalog_sourced"] = is_reserved_instance_key(it.get("instance_key"))
-                if chips and it.get("is_catalog_sourced"):
-                    top = chips[0]
-                    it["catalog_badge"] = f"Sourced · {top['source_name']} #{top['rank']}"
+                active_chips = [c for c in chips if c.get("lifecycle") != "leaving"]
+                if active_chips and it.get("is_catalog_sourced"):
+                    top = active_chips[0]
+                    rank_bit = f" #{top['rank']}" if top.get("rank") is not None else ""
+                    it["catalog_badge"] = f"Sourced · {top['source_name']}{rank_bit}"
+                elif active_chips:
+                    it["catalog_badge"] = ", ".join(
+                        f"{c['source_name']}"
+                        + (f" #{c['rank']}" if c.get("rank") is not None else "")
+                        for c in active_chips[:3]
+                    )
                 elif chips:
-                    it["catalog_badge"] = ", ".join(f"{c['source_name']} #{c['rank']}" for c in chips[:3])
+                    top = chips[0]
+                    it["catalog_badge"] = f"Dropped off · {top['source_name']}"
                 else:
                     it["catalog_badge"] = None
+                it["leaving_soon"] = bool(tid and tid in leaving_soon_ids)
+                it["not_in_arr"] = bool(it.get("is_catalog_sourced"))
+                it["on_list_active"] = bool(active_chips)
+                it["catalog_list_ids"] = sorted(
+                    {int(c["source_id"]) for c in chips if c.get("source_id")}
+                )
                 if it.get("is_catalog_sourced") and tid:
                     from services.catalog_add import get_add_sticky
 
@@ -4018,6 +4056,10 @@ def _build_library_payload(
                 it.setdefault("catalog_badge", None)
                 it.setdefault("is_catalog_sourced", False)
                 it.setdefault("catalog_add_sticky", None)
+                it.setdefault("leaving_soon", False)
+                it.setdefault("not_in_arr", False)
+                it.setdefault("on_list_active", False)
+                it.setdefault("catalog_list_ids", [])
 
         items.sort(
             key=lambda item: (
@@ -4558,20 +4600,34 @@ def _movie_detail_payload(movie_id: int) -> dict[str, Any] | JSONResponse:
         session.close()
 
     from services.catalog_identity import is_reserved_instance_key
-    from services.catalog_sources import memberships_for_tmdb
+    from services.catalog_sources import memberships_for_tmdb, title_catalog_flags_for_tmdb
     from services.catalog_add import get_add_sticky
 
     sourced = is_reserved_instance_key(movie_instance_key)
     chips = memberships_for_tmdb(int(movie_tmdb)) if movie_tmdb else []
+    flags = title_catalog_flags_for_tmdb(int(movie_tmdb)) if movie_tmdb else {}
     payload["is_catalog_sourced"] = sourced
     payload["catalog_memberships"] = chips
-    if chips and sourced:
-        top = chips[0]
-        payload["catalog_badge"] = f"Sourced · {top['source_name']} #{top['rank']}"
+    active_chips = [c for c in chips if c.get("lifecycle") != "leaving"]
+    if active_chips and sourced:
+        top = active_chips[0]
+        rank_bit = f" #{top['rank']}" if top.get("rank") is not None else ""
+        payload["catalog_badge"] = f"Sourced · {top['source_name']}{rank_bit}"
+    elif active_chips:
+        payload["catalog_badge"] = ", ".join(
+            f"{c['source_name']}" + (f" #{c['rank']}" if c.get("rank") is not None else "")
+            for c in active_chips[:3]
+        )
     elif chips:
-        payload["catalog_badge"] = ", ".join(f"{c['source_name']} #{c['rank']}" for c in chips[:3])
+        payload["catalog_badge"] = f"Dropped off · {chips[0]['source_name']}"
     else:
         payload["catalog_badge"] = None
+    payload["leaving_soon"] = bool(flags.get("leaving_soon"))
+    payload["not_in_arr"] = bool(flags.get("not_in_arr", sourced))
+    payload["on_list_active"] = bool(flags.get("on_list_active"))
+    payload["catalog_list_ids"] = sorted(
+        {int(c["source_id"]) for c in chips if c.get("source_id")}
+    )
     sticky = get_add_sticky(media_type="movie", canonical_id=str(movie_tmdb)) if movie_tmdb else None
     payload["catalog_add_sticky"] = sticky
 

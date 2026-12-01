@@ -13,28 +13,64 @@ const btnClass =
 export function CatalogMembershipChips(props: {
   memberships?: LibraryCatalogMembership[] | null;
   badge?: string | null;
+  leavingSoon?: boolean;
   isLight?: boolean;
 }) {
   const chips = props.memberships || [];
-  if (!chips.length && !props.badge) return null;
+  if (!chips.length && !props.badge && !props.leavingSoon) return null;
   return (
     <div className="flex flex-wrap gap-2">
+      {props.leavingSoon ? (
+        <span
+          className={`rounded-md border px-2.5 py-1 text-[12px] ${
+            props.isLight
+              ? "border-amber-300 bg-amber-50 text-amber-900"
+              : "border-amber-400/40 bg-amber-500/10 text-amber-100"
+          }`}
+          title="Sourced stub will be removed after prune"
+        >
+          Leaving soon
+        </span>
+      ) : null}
       {chips.length
-        ? chips.map((c) => (
-            <span
-              key={`${c.source_id}-${c.rank}`}
-              className={`rounded-md border px-2.5 py-1 text-[12px] ${
-                props.isLight
-                  ? "border-slate-200 bg-slate-50 text-slate-700"
-                  : "border-[#424753]/50 bg-[#1e2430] text-slate-300"
-              }`}
-            >
-              {c.source_name} #{c.rank}
-              {c.not_stubbed_reason ? (
-                <span className="text-slate-500"> · {c.not_stubbed_reason.replace(/_/g, " ")}</span>
-              ) : null}
-            </span>
-          ))
+        ? chips.map((c) => {
+            const dropped = c.lifecycle === "leaving";
+            const label = dropped
+              ? `Dropped off ${c.source_name}`
+              : c.rank != null
+                ? `${c.source_name} #${c.rank}`
+                : c.source_name;
+            const tip = dropped
+              ? [
+                  c.last_rank != null ? `Was #${c.last_rank}` : null,
+                  c.prune_hint || null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")
+              : c.not_stubbed_reason
+                ? c.not_stubbed_reason.replace(/_/g, " ")
+                : undefined;
+            return (
+              <span
+                key={`${c.source_id}-${c.lifecycle || "active"}-${c.rank ?? c.last_rank ?? "x"}`}
+                title={tip}
+                className={`rounded-md border px-2.5 py-1 text-[12px] ${
+                  dropped
+                    ? props.isLight
+                      ? "border-amber-200 bg-amber-50/80 text-amber-800 opacity-80"
+                      : "border-amber-400/30 bg-amber-500/5 text-amber-200/90 opacity-80"
+                    : props.isLight
+                      ? "border-slate-200 bg-slate-50 text-slate-700"
+                      : "border-[#424753]/50 bg-[#1e2430] text-slate-300"
+                }`}
+              >
+                {label}
+                {!dropped && c.not_stubbed_reason ? (
+                  <span className="text-slate-500"> · {c.not_stubbed_reason.replace(/_/g, " ")}</span>
+                ) : null}
+              </span>
+            );
+          })
         : props.badge ? (
             <span
               className={`rounded-md border px-2.5 py-1 text-[12px] ${

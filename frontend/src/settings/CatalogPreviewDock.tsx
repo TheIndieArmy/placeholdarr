@@ -172,7 +172,7 @@ export function CatalogPreviewLegend(props?: { prefix?: string }) {
         <span className="inline-block h-2.5 w-2.5 rounded-sm outline outline-2 outline-emerald-400/80" /> In Radarr
       </span>
       <span className="inline-flex items-center gap-1">
-        <span className="inline-block h-2.5 w-2.5 rounded-sm outline outline-1 outline-sky-400/50" /> Placeholder
+        <span className="inline-block h-2.5 w-2.5 rounded-sm outline outline-1 outline-sky-400/50" /> Sourced stub
       </span>
       <span className="inline-flex items-center gap-1">
         <span className="inline-block h-2.5 w-2.5 rounded-sm outline outline-2 outline-dashed outline-violet-400/80" />{" "}
@@ -182,10 +182,7 @@ export function CatalogPreviewLegend(props?: { prefix?: string }) {
         <span className="inline-block h-2.5 w-2.5 rounded-sm outline outline-2 outline-dashed outline-slate-500/80" />{" "}
         Skipped
       </span>
-      <span className="inline-flex items-center gap-1">
-        <span className="inline-block h-2.5 w-2.5 rounded-sm outline outline-2 outline-dashed outline-amber-400/80" />{" "}
-        Leaving
-      </span>
+      <span className="text-slate-600">Dropped off is a separate strip group, not an outline color.</span>
     </div>
   );
 }
@@ -220,13 +217,14 @@ function notStubbedLabel(reason?: string | null): string | null {
 
 function CatalogSheetPoster(props: { item: CatalogPreviewItem }) {
   const item = props.item;
-  const title = item.title || `Rank ${item.rank}`;
+  const title = item.title || (item.rank != null ? `Rank ${item.rank}` : "Title");
   const skipLabel = notStubbedLabel(item.not_stubbed_reason);
+  const rankLabel = item.rank != null ? `#${item.rank}` : item.last_rank != null ? `was #${item.last_rank}` : "";
   return (
     <div className="min-w-0">
       <div
         className={`relative aspect-[2/3] w-full overflow-hidden rounded-md bg-[#1e2430] ${stubOutlineClass(item.stub_state || "pending", item.not_stubbed_reason)}`}
-        title={`#${item.rank} ${title}${item.year ? ` (${item.year})` : ""}${skipLabel ? ` · ${skipLabel}` : ""}`}
+        title={`${rankLabel ? `${rankLabel} ` : ""}${title}${item.year ? ` (${item.year})` : ""}${skipLabel ? ` · ${skipLabel}` : ""}`}
       >
         {item.poster_url ? (
           <img src={item.poster_url} alt="" loading="lazy" className="h-full w-full object-cover" />
@@ -240,9 +238,11 @@ function CatalogSheetPoster(props: { item: CatalogPreviewItem }) {
             Outside lookahead
           </span>
         ) : null}
-        <span className="absolute bottom-0 left-0 right-0 bg-black/65 px-1 py-0.5 text-[10px] font-headline tabular-nums text-white/90">
-          #{item.rank}
-        </span>
+        {rankLabel ? (
+          <span className="absolute bottom-0 left-0 right-0 bg-black/65 px-1 py-0.5 text-[10px] font-headline tabular-nums text-white/90">
+            {rankLabel}
+          </span>
+        ) : null}
       </div>
       <p className="mt-1 truncate text-[11px] text-slate-400">{title}</p>
     </div>

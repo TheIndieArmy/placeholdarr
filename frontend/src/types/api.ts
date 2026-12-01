@@ -224,7 +224,13 @@ export interface LibraryCatalogMembership {
   source_id: number;
   source_name: string;
   source_type: string;
-  rank: number;
+  /** active | leaving (leaving = dropped off this list). */
+  lifecycle?: "active" | "leaving" | string;
+  /** Null when dropped off. */
+  rank?: number | null;
+  last_rank?: number | null;
+  leaving_since?: string | null;
+  prune_hint?: string | null;
   not_stubbed_reason?: string | null;
 }
 
@@ -260,6 +266,12 @@ export interface LibraryItem {
   /** Membership chips / badge text from catalog sources. */
   catalog_memberships?: LibraryCatalogMembership[];
   catalog_badge?: string | null;
+  /** Stub will be removed after prune (title-level). */
+  leaving_soon?: boolean;
+  /** Sourced stub with no live Arr row. */
+  not_in_arr?: boolean;
+  on_list_active?: boolean;
+  catalog_list_ids?: number[];
   /** Sticky failed / in-flight Keep or play-to-add. */
   catalog_add_sticky?: CatalogAddSticky | null;
   arr_link?: string | null;

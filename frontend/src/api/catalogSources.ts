@@ -1,13 +1,23 @@
 import { fetchJson } from "./client";
 
 export type CatalogPreviewItem = {
-  rank: number;
+  /** Null when dropped off this list (no current rank). */
+  rank: number | null;
+  last_rank?: number | null;
   tmdb_id: number | null;
   canonical_id?: string;
   title: string | null;
   year: number | null;
   poster_url: string | null;
   not_stubbed_reason?: string | null;
+  /** arr | sourced | none */
+  asset?: string;
+  asset_reason?: string | null;
+  /** active | leaving (leaving = dropped off this list) */
+  lifecycle?: string;
+  leaving_since?: string | null;
+  prune_hint?: string | null;
+  /** @deprecated Prefer asset + lifecycle. */
   stub_state: string;
   missing_since?: string | null;
 };
@@ -26,17 +36,25 @@ export type CatalogSourceRow = {
   last_run_summary: Record<string, unknown> | null;
   created_at: string | null;
   updated_at: string | null;
-  /** First ~20 memberships for list-row filmstrip (empty until sync). */
+  /** Active memberships sample for list-row filmstrip. */
   preview_items?: CatalogPreviewItem[];
+  /** Dropped-off (prune queue) sample for the same strip. */
+  preview_dropped_off?: CatalogPreviewItem[];
+  preview_active_total?: number;
+  preview_dropped_off_total?: number;
   preview_source?: "membership" | "none" | "tmdb";
 };
 
 export type CatalogSourceTotals = {
   members: number;
+  on_lists_now?: number;
   covered_by_arr: number;
   not_stubbed: number;
   sourced_stubs: number;
+  /** Stub-survival Leaving soon (not per-list dropped-off). */
   leaving: number;
+  leaving_soon?: number;
+  dropped_off_memberships?: number;
   dismissed: number;
 };
 

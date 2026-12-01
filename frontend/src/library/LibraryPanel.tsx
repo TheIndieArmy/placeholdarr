@@ -20,7 +20,14 @@ import {
   type LibrarySortKey,
 } from "./librarySort";
 
-export type LibraryShelfFilter = "all" | "placeholders" | "future" | "missing";
+export type LibraryShelfFilter =
+  | "all"
+  | "placeholders"
+  | "future"
+  | "missing"
+  | "leaving_soon"
+  | "not_in_arr"
+  | "on_lists";
 
 function renderLibraryItems(
   items: LibraryItem[],
@@ -92,6 +99,9 @@ export function LibraryPanel(props: {
     { id: "placeholders", label: "Placeholders" },
     { id: "future", label: "Future" },
     { id: "missing", label: "Missing" },
+    { id: "on_lists", label: "On TMDB lists" },
+    { id: "not_in_arr", label: "Not in Arr" },
+    { id: "leaving_soon", label: "Leaving soon" },
   ];
   const totalMissing = props.items.filter((i) => i.has_missing).length;
 

@@ -172,10 +172,25 @@ const LIBRARY_TV_FILTER_KEY = "placeholdarr:library-shelf-filter:tv";
 /** Legacy single key (pre split movies / TV pages). */
 const LIBRARY_FILTER_STORAGE_KEY_LEGACY = "placeholdarr:library-filter";
 
-export type LibraryShelfFilter = "all" | "placeholders" | "future" | "missing";
+export type LibraryShelfFilter =
+  | "all"
+  | "placeholders"
+  | "future"
+  | "missing"
+  | "leaving_soon"
+  | "not_in_arr"
+  | "on_lists";
 
 function isLibraryShelfFilter(v: string | null): v is LibraryShelfFilter {
-  return v === "all" || v === "placeholders" || v === "future" || v === "missing";
+  return (
+    v === "all" ||
+    v === "placeholders" ||
+    v === "future" ||
+    v === "missing" ||
+    v === "leaving_soon" ||
+    v === "not_in_arr" ||
+    v === "on_lists"
+  );
 }
 
 function readStoredShelfFilter(storageKey: string): LibraryShelfFilter {
@@ -1814,6 +1829,15 @@ export function App() {
         if (shelfFilter === "placeholders") return item.has_placeholder;
         if (shelfFilter === "future") return item.is_future;
         if (shelfFilter === "missing") return item.has_missing;
+        if (shelfFilter === "leaving_soon") return Boolean(item.leaving_soon);
+        if (shelfFilter === "not_in_arr") return Boolean(item.not_in_arr ?? item.is_catalog_sourced);
+        if (shelfFilter === "on_lists") {
+          return Boolean(
+            item.on_list_active ||
+              (item.catalog_memberships && item.catalog_memberships.length > 0) ||
+              (item.catalog_list_ids && item.catalog_list_ids.length > 0),
+          );
+        }
         return true;
       });
   }, [activeShelfCache?.items, libraryShelfKey, libraryShelfFilters]);

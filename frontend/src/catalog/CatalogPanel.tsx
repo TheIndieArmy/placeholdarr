@@ -28,11 +28,11 @@ import { CatalogPreviewLegend } from "../settings/CatalogPreviewDock";
 function TotalsStrip(props: { totals: CatalogSourceTotals | null }) {
   const t = props.totals;
   const cells = [
-    { label: "On lists", value: t?.members ?? 0 },
+    { label: "On lists now", value: t?.on_lists_now ?? t?.members ?? 0 },
     { label: "In Radarr", value: t?.covered_by_arr ?? 0 },
     { label: "Skipped", value: t?.not_stubbed ?? 0 },
-    { label: "Placeholders", value: t?.sourced_stubs ?? 0 },
-    { label: "Leaving soon", value: t?.leaving ?? 0 },
+    { label: "Sourced stubs", value: t?.sourced_stubs ?? 0 },
+    { label: "Leaving soon", value: t?.leaving_soon ?? t?.leaving ?? 0 },
   ];
   return (
     <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
@@ -149,7 +149,12 @@ function CatalogSourceListRow(props: {
   }, [needLive, s.id, s.source_type, s.cap_n, region, originalLanguage, discoverConfigKey]);
 
   const filmstripItems = membership.length ? membership : liveItems;
+  const filmstripDropped = membership.length ? s.preview_dropped_off || [] : [];
   const filmstripLoading = props.refreshing || (needLive && liveLoading);
+  const activeTotal = membership.length
+    ? (s.preview_active_total ?? membership.length)
+    : liveItems.length;
+  const droppedTotal = membership.length ? (s.preview_dropped_off_total ?? filmstripDropped.length) : 0;
 
   return (
     <div className="rounded-lg border border-[#424753]/35 bg-[#0f1419]/80 px-4 py-3 space-y-2">
@@ -167,9 +172,8 @@ function CatalogSourceListRow(props: {
           {s.last_run_at ? (
             <div className="text-[12px] text-slate-500 mt-0.5">
               Last sync {new Date(s.last_run_at).toLocaleString()}
-              {s.last_run_summary && typeof s.last_run_summary.members === "number"
-                ? ` · ${s.last_run_summary.members} on list`
-                : ""}
+              {` · ${activeTotal} on list`}
+              {droppedTotal > 0 ? ` · ${droppedTotal} dropped off` : ""}
             </div>
           ) : null}
           {incomplete ? (
@@ -213,6 +217,9 @@ function CatalogSourceListRow(props: {
       </div>
       <CatalogListRowFilmstrip
         items={filmstripItems}
+        droppedOff={filmstripDropped}
+        activeTotal={activeTotal}
+        droppedOffTotal={droppedTotal}
         loading={filmstripLoading}
         emptyHint={
           !filmstripLoading && needLive && !liveLoading
@@ -512,8 +519,9 @@ export function CatalogPanel(props: {
         </div>
         <TotalsStrip totals={totals} />
         <p className="text-[12px] text-slate-500">
-          Placeholders are live sourced stubs. Leaving soon are titles waiting to drop off after prune. Run sync after
-          saving lists.
+          Sourced stubs are Catalog-made placeholders. Leaving soon means the stub will be removed after prune (not
+          in Arr, not still on another list). Per-list strips use dropped off for titles that fell out of that list&apos;s
+          top N. Run sync after saving lists.
         </p>
       </div>
 
