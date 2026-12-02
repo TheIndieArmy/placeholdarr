@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Collection
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -14,17 +14,17 @@ from services.source_of_truth.scheduled_sync import (
     run_scheduled_full_sync,
 )
 from services.task_schedule import (
-    any_calendar_mode,
     describe_schedule,
     get_schedule_for_task,
     next_occurrence_after,
     normalize_schedule,
     schedule_enabled,
     schedule_interval_hours,
-    smallest_interval_hours_among,
 )
 from services.task_schedule_state import (
+    CATCH_UP_MINUTES,
     bump_next_run_after_run,
+    clear_persisted_next_run,
     get_persisted_next_run,
     persist_next_run,
     resolve_next_run_time,
@@ -85,68 +85,82 @@ def _job_id_for(task_key: str) -> str | None:
     return None
 
 
-def _collections_parent_schedule() -> dict[str, Any]:
-    """Effective schedule used to tick the collections APScheduler job.
+class _CollectionsSoonestTrigger(BaseTrigger):
+    """Wake at the earliest recipe due time (no fixed hourly parent poll)."""
 
-    Global Collections sync schedule is the default for recipes that follow it.
-    Recipes with their own enabled schedule still keep this job alive when the
-    global schedule is disabled (follow-global recipes stay manual-only then).
-    """
-    global_sched = get_schedule_for_task("collections_sync")
+    def get_next_fire_time(self, previous_fire_time, now):
+        if now is None:
+            return None
+        from services.collections.schedule_planning import collections_soonest_next_run
 
-    explicit_recipe_schedules: list[dict[str, Any]] = []
+        nxt = collections_soonest_next_run(now=now)
+        if nxt is None:
+            return None
+        if nxt.tzinfo is None:
+            nxt = nxt.replace(tzinfo=timezone.utc)
+        # APScheduler needs a strictly future fire time.
+        if nxt <= now:
+            nxt = now + timedelta(seconds=30)
+        if previous_fire_time is not None and nxt <= previous_fire_time:
+            nxt = previous_fire_time + timedelta(seconds=30)
+        return nxt
+
+
+def _remove_collections_job() -> None:
+    sched_obj = _ensure_scheduler()
     try:
-        from services.collections.engine import enabled_recipe_schedules
-
-        for raw in enabled_recipe_schedules():
-            if not isinstance(raw, dict):
-                continue
-            try:
-                sched = normalize_schedule(raw)
-            except ValueError:
-                continue
-            if schedule_enabled(sched):
-                explicit_recipe_schedules.append(sched)
+        if sched_obj.get_job(JOB_ID_COLLECTIONS):
+            sched_obj.remove_job(JOB_ID_COLLECTIONS)
     except Exception:
         pass
 
-    candidates: list[dict[str, Any]] = []
-    if schedule_enabled(global_sched):
-        candidates.append(global_sched)
-        candidates.extend(explicit_recipe_schedules)
-    else:
-        candidates = list(explicit_recipe_schedules)
 
-    if not candidates:
-        return global_sched
+def _start_collections_sync_job(*, ignore_persisted: bool = False) -> None:
+    """Schedule collections_sync from soonest-due recipe/global times (#207)."""
+    from services.collections.schedule_planning import (
+        collections_job_should_run,
+        collections_soonest_next_run,
+        collections_tasks_schedule_label,
+    )
 
-    if any_calendar_mode(candidates):
-        # Hourly tick; per-recipe due gating decides who actually runs.
-        return {
-            "enabled": True,
-            "mode": "interval",
-            "interval_hours": 1,
-            "time": None,
-            "weekdays": None,
-            "weekday": None,
-            "monthday": None,
-            "cron": None,
-        }
+    if not collections_job_should_run():
+        logger.info("Collections sync scheduler disabled")
+        _remove_collections_job()
+        return
 
-    smallest = smallest_interval_hours_among(candidates)
-    if smallest and smallest > 0:
-        hours = schedule_interval_hours(global_sched) or smallest
-        return {
-            "enabled": True,
-            "mode": "interval",
-            "interval_hours": min(hours, smallest) if hours else smallest,
-            "time": None,
-            "weekdays": None,
-            "weekday": None,
-            "monthday": None,
-            "cron": None,
-        }
-    return candidates[0]
+    if ignore_persisted:
+        clear_persisted_next_run("collections_sync")
+
+    now = datetime.now(timezone.utc)
+    nxt = collections_soonest_next_run(now=now)
+    if nxt is None:
+        logger.info("Collections sync scheduler has no due candidates")
+        _remove_collections_job()
+        return
+    if nxt.tzinfo is None:
+        nxt = nxt.replace(tzinfo=timezone.utc)
+    if nxt <= now:
+        nxt = now + timedelta(minutes=CATCH_UP_MINUTES)
+
+    persist_next_run("collections_sync", nxt)
+    scheduler = _ensure_scheduler()
+    try:
+        scheduler.add_job(
+            _run_collections_sync_scheduled,
+            trigger=_CollectionsSoonestTrigger(),
+            id=JOB_ID_COLLECTIONS,
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            next_run_time=nxt,
+        )
+        logger.info(
+            "Collections sync scheduler started: %s, next_run=%s",
+            collections_tasks_schedule_label(),
+            nxt.isoformat(),
+        )
+    except Exception:
+        logger.exception("Failed to start scheduler for Collections sync")
 
 
 def _trigger_for_schedule(sched: dict[str, Any]):
@@ -259,9 +273,46 @@ def reschedule_task_after_completion(task_key: str, *, completed_at: datetime | 
     if key == "watchlist_sync":
         return
     if key == "collections_sync":
-        sched = _collections_parent_schedule()
-    else:
-        sched = get_schedule_for_task(key)
+        from services.collections.schedule_planning import (
+            collections_job_should_run,
+            collections_soonest_next_run,
+        )
+
+        if not collections_job_should_run():
+            _remove_collections_job()
+            return
+        when = completed_at or datetime.now(timezone.utc)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        nxt = collections_soonest_next_run(now=when)
+        if nxt is None:
+            _remove_collections_job()
+            return
+        if nxt.tzinfo is None:
+            nxt = nxt.replace(tzinfo=timezone.utc)
+        if nxt <= when:
+            nxt = when + timedelta(minutes=CATCH_UP_MINUTES)
+        persist_next_run(key, nxt)
+        if _scheduler is None:
+            return
+        try:
+            job = _scheduler.get_job(JOB_ID_COLLECTIONS)
+            if job:
+                _scheduler.modify_job(
+                    JOB_ID_COLLECTIONS,
+                    trigger=_CollectionsSoonestTrigger(),
+                    next_run_time=nxt,
+                )
+                logger.info(
+                    "Rescheduled collections_sync after completion: next_run=%s",
+                    nxt.isoformat(),
+                    extra={"emoji_type": "info"},
+                )
+        except Exception:
+            logger.exception("Failed to reschedule job %s", JOB_ID_COLLECTIONS)
+        return
+
+    sched = get_schedule_for_task(key)
     if not schedule_enabled(sched):
         return
     nxt = bump_next_run_after_run(key, sched, completed_at=completed_at)
@@ -296,17 +347,10 @@ def _run_calendar_sync_scheduled():
 def refresh_collections_schedule() -> None:
     """Re-apply the collections job after recipe schedule overrides change.
 
-    Always drops the persisted next-run so a far-future global tick cannot stick
-    after the parent cadence switches to hourly (calendar recipe overrides).
+    Always drops the persisted next-run so a stale far-future clock cannot stick
+    after recipe or global schedule edits (#207).
     """
-    _start_scheduled_job(
-        "collections_sync",
-        _collections_parent_schedule(),
-        _run_collections_sync_scheduled,
-        "Collections sync",
-        job_id=JOB_ID_COLLECTIONS,
-        ignore_persisted=True,
-    )
+    _start_collections_sync_job(ignore_persisted=True)
 
 
 def refresh_all_schedules(*, reset_next_run_for: Collection[str] | None = None) -> None:
@@ -343,14 +387,7 @@ def schedule_all_syncs(*, reset_next_run_for: Collection[str] | None = None):
         ignore_persisted="lite_sync" in reset,
     )
 
-    _start_scheduled_job(
-        "collections_sync",
-        _collections_parent_schedule(),
-        _run_collections_sync_scheduled,
-        "Collections sync",
-        job_id=JOB_ID_COLLECTIONS,
-        ignore_persisted="collections_sync" in reset,
-    )
+    _start_collections_sync_job(ignore_persisted="collections_sync" in reset)
 
     _start_scheduled_job(
         "calendar_sync",
@@ -450,12 +487,55 @@ def get_scheduled_task_metadata() -> dict[str, Any]:
             out[task_key]["next_run"] = nxt if nxt else None
             continue
 
-        # Collections job may run on a faster parent tick than the global setting
-        # (hourly when any enabled recipe uses a calendar cadence).
         if task_key == "collections_sync":
-            raw_sched = _collections_parent_schedule()
-        else:
+            from services.collections.schedule_planning import (
+                collections_job_should_run,
+                collections_soonest_next_run,
+                collections_tasks_schedule_label,
+            )
+
             raw_sched = get_schedule_for_task(task_key)
+            try:
+                sched = normalize_schedule(raw_sched)
+            except ValueError:
+                sched = {
+                    "enabled": False,
+                    "mode": "interval",
+                    "interval_hours": None,
+                    "time": None,
+                    "weekdays": None,
+                    "weekday": None,
+                    "monthday": None,
+                    "cron": None,
+                }
+            hours = schedule_interval_hours(sched) if str(sched.get("mode")) == "interval" else 0
+            out[task_key]["interval_hours"] = hours
+            out[task_key]["enabled"] = collections_job_should_run()
+            out[task_key]["schedule"] = sched
+            out[task_key]["schedule_label"] = collections_tasks_schedule_label()
+            out[task_key]["timezone"] = tz_name
+
+            soonest = collections_soonest_next_run()
+            if soonest is not None:
+                if soonest.tzinfo is None:
+                    soonest = soonest.replace(tzinfo=timezone.utc)
+                out[task_key]["next_run"] = soonest.astimezone(timezone.utc).isoformat()
+
+            if _scheduler is not None:
+                try:
+                    job = _scheduler.get_job(JOB_ID_COLLECTIONS)
+                    if job and job.next_run_time:
+                        nrt = job.next_run_time
+                        if getattr(nrt, "tzinfo", None) is None:
+                            nrt = nrt.replace(tzinfo=timezone.utc)
+                        iso = nrt.astimezone(timezone.utc).isoformat()
+                        out[task_key]["next_run"] = iso
+                        persist_next_run(task_key, nrt)
+                except Exception:
+                    pass
+            continue
+
+        raw_sched = get_schedule_for_task(task_key)
         try:
             sched = normalize_schedule(raw_sched)
         except ValueError:

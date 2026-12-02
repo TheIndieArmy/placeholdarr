@@ -9,8 +9,14 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+### Changed
+
+- **Collections sync schedule**: The collections job wakes at the soonest recipe due time instead of an hourly parent poll, so Daily/Weekly times match Settings like other syncs (#207).
+
 ### Fixed
 
+- **Collections Tasks label**: Activity → Tasks shows the configured Collections sync schedule (and recipe override count) instead of “Every hour” when Settings is Daily/Weekly (#207).
+- **Collections empty ticks**: Scheduled wakes with no due recipes finish as skipped instead of DONE / 0:00 history rows (#207).
 - **Import grace DetachedInstanceError**: Countdown ticks no longer fail after updating status because the worker reads `job.id` on a session the handler already released (#204).
 - **Series-added DetachedInstanceError**: Episode IDs are captured before the poster-language session close so Sonarr SeriesAdd no longer retries on detached Episode rows (#204).
 - **Large collection create**: First-time Plex collection create (and membership adds) send rating keys in chunks of 150 so oversized `uri` query strings no longer 400 (#202).
