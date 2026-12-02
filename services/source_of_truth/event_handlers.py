@@ -369,6 +369,12 @@ def process_series_add_event(payload: dict[str, Any], instance: str | None = Non
             for sn, srow in season_rows_by_number.items()
             if getattr(srow, "id", None)
         }
+        # Capture before close: episode rows are not expunged; reading ep.id after
+        # session.close() raises DetachedInstanceError (#204).
+        missing_episode_ids = [
+            int(ep.id) for ep in missing_placeholder_episode_rows if getattr(ep, "id", None)
+        ]
+        episode_ids = [int(ep.id) for ep in touched_episode_rows if getattr(ep, "id", None)]
         session.expunge(series_row)
         for srow in list(season_rows_by_number.values()):
             try:
@@ -391,9 +397,6 @@ def process_series_add_event(payload: dict[str, Any], instance: str | None = Non
             sn: session.merge(srow) for sn, srow in season_rows_by_number.items()
         }
 
-        missing_episode_ids = [
-            int(ep.id) for ep in missing_placeholder_episode_rows if getattr(ep, "id", None)
-        ]
         if missing_episode_ids:
             stale_rows = (
                 session.query(Placeholder)
@@ -417,7 +420,6 @@ def process_series_add_event(payload: dict[str, Any], instance: str | None = Non
                 session.add(row)
 
         session.flush()
-        episode_ids = [int(ep.id) for ep in touched_episode_rows if getattr(ep, "id", None)]
         stats["episodes_touched"] = len(episode_ids)
         session.commit()
 
@@ -849,7 +851,13 @@ def process_episode_imported_event(payload: dict[str, Any], instance: str | None
             gd = g if isinstance(g, dict) else {}
             ph_count = int(gd.get("placeholder_count", 0) or 0)
             active_n = int(gd.get("active_placeholder_count", 0) or 0)
-            if ph_count <= 0:
+            if gd.get("density_coalesced"):
+                result_reason = (
+                    "Episode import detected - no episode placeholder; "
+                    "season/series density finalize coalesced (import grace skipped)."
+                )
+                status_label = "Density Coalesced"
+            elif ph_count <= 0:
                 result_reason = "Episode import detected - no linked placeholders to retire; grace timer not scheduled."
                 status_label = "No Action"
             else:
