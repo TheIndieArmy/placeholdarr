@@ -870,6 +870,21 @@ def _obsolete_teardown_still_warranted(
     return False
 
 
+def _release_owned_session_before_fs(session, owns_session: bool):
+    """Close owned sessions after the pre-FS commit so disk I/O does not pin a pool slot (#208).
+
+    Shared-session callers keep their checkout (bulk chunk loops). Returns
+    ``(session, owns_session)`` for the rest of the function / ``finally``.
+    """
+    if not owns_session or session is None:
+        return session, owns_session
+    try:
+        session.close()
+    except Exception:
+        pass
+    return None, False
+
+
 def apply_movie_materialization(
     movie_id: int,
     session=None,
@@ -916,6 +931,7 @@ def apply_movie_materialization(
                     enqueue_art=ensure_art,
                 )
             placeholder_id = int(placeholder_row.id) if placeholder_row and getattr(placeholder_row, "id", None) else None
+            movie_pk = int(movie.id)
 
             # Persist canonical determination so the next materialization pass does not
             # re-select this row while determination==needs_placeholder (already fixed in DB).
@@ -928,6 +944,7 @@ def apply_movie_materialization(
             session.add(movie)
             # Commit before FS so a later shared-session rollback cannot leave orphan files.
             session.commit()
+            session, owns_session = _release_owned_session_before_fs(session, owns_session)
             created = ensure_placeholder_file(
                 target_path, dummy_file_path=_dummy_file_path_for_variant(_initial_variant)
             )
@@ -945,7 +962,7 @@ def apply_movie_materialization(
                 "deleted": False,
                 "nfo_written": nfo_written,
                 "path": target_path,
-                "movie_id": movie.id,
+                "movie_id": movie_pk,
                 "placeholder_id": placeholder_id,
             }
 
@@ -993,6 +1010,7 @@ def apply_movie_materialization(
             _sync_content_placeholder_status(session, movie_id=movie.id, episode_id=None)
             session.add(movie)
             session.commit()
+            session, owns_session = _release_owned_session_before_fs(session, owns_session)
             cleanup_result = cleanup_movie_placeholder_files(
                 candidate_paths=disk_paths,
                 defer_empty_folder_delete=bool(defer_empty_folder_delete),
@@ -1014,12 +1032,13 @@ def apply_movie_materialization(
         return {"ok": True, "action": "noop", "movie_id": movie.id}
     except Exception as e:
         try:
-            session.rollback()
+            if session is not None:
+                session.rollback()
         except Exception:
             pass
         return {"ok": False, "reason": str(e), "movie_id": movie_id}
     finally:
-        if owns_session:
+        if owns_session and session is not None:
             session.close()
 
 
@@ -1079,6 +1098,7 @@ def apply_episode_materialization(
                     enqueue_art=ensure_art,
                 )
             placeholder_id = int(placeholder_row.id) if placeholder_row and getattr(placeholder_row, "id", None) else None
+            episode_pk = int(episode.id)
 
             if bool(getattr(episode, "has_file", False)) or bool(getattr(episode, "is_deleted", False)):
                 episode.determination = DETERMINATION_NOT_NEEDED
@@ -1089,6 +1109,7 @@ def apply_episode_materialization(
             session.add(episode)
             # Commit before FS so a later shared-session rollback cannot leave orphan files.
             session.commit()
+            session, owns_session = _release_owned_session_before_fs(session, owns_session)
             created = ensure_placeholder_file(
                 target_path, dummy_file_path=_dummy_file_path_for_variant(_initial_variant)
             )
@@ -1111,7 +1132,7 @@ def apply_episode_materialization(
                 "nfo_written": nfo_written,
                 "series_nfo_written": series_nfo_written,
                 "path": target_path,
-                "episode_id": episode.id,
+                "episode_id": episode_pk,
                 "placeholder_id": placeholder_id,
             }
 
@@ -1125,15 +1146,11 @@ def apply_episode_materialization(
             if not locked:
                 return {"ok": False, "reason": "episode_not_found", "episode_id": episode_id}
             episode = locked
+            # Episode row lock covers Arr delete-then-readd races. Do not FOR UPDATE the
+            # series row: series Never/Pinned tears down many episodes and a series lock
+            # convoys other API checkouts onto long pool holds (#208).
             if series is not None and getattr(series, "id", None) is not None:
-                locked_series = (
-                    session.query(Series)
-                    .filter(Series.id == int(series.id))
-                    .with_for_update()
-                    .first()
-                )
-                if locked_series is not None:
-                    series = locked_series
+                series = session.get(Series, int(series.id)) or series
             # Stale guard is for Arr delete-then-quick-readd only. Never / calendar
             # and other live-title obsolete reasons still warrant teardown.
             if not _obsolete_teardown_still_warranted(session, episode=episode, series=series):
@@ -1168,6 +1185,7 @@ def apply_episode_materialization(
             _sync_content_placeholder_status(session, movie_id=None, episode_id=episode.id)
             session.add(episode)
             session.commit()
+            session, owns_session = _release_owned_session_before_fs(session, owns_session)
             cleanup_result = cleanup_episode_placeholder_files(
                 None,
                 season=season,
@@ -1192,12 +1210,13 @@ def apply_episode_materialization(
         return {"ok": True, "action": "noop", "episode_id": episode.id}
     except Exception as e:
         try:
-            session.rollback()
+            if session is not None:
+                session.rollback()
         except Exception:
             pass
         return {"ok": False, "reason": str(e), "episode_id": episode_id}
     finally:
-        if owns_session:
+        if owns_session and session is not None:
             session.close()
 
 

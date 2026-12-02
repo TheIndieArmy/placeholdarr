@@ -17,6 +17,8 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 - **Collections Tasks label**: Activity → Tasks shows the configured Collections sync schedule (and recipe override count) instead of “Every hour” when Settings is Daily/Weekly (#207).
 - **Collections empty ticks**: Scheduled wakes with no due recipes finish as skipped instead of DONE / 0:00 history rows (#207).
+- **Never/Pinned policy-fast DB holds**: Library Never/Pinned apply uses short determination sessions and materialization that releases the pool connection before FS create/teardown (#208).
+- **Episode obsolete series lock**: Episode placeholder teardown no longer `FOR UPDATE`s the series row, so series Never no longer convoys other API checkouts onto long pool holds (#208).
 - **Import grace DetachedInstanceError**: Countdown ticks no longer fail after updating status because the worker reads `job.id` on a session the handler already released (#204).
 - **Series-added DetachedInstanceError**: Episode IDs are captured before the poster-language session close so Sonarr SeriesAdd no longer retries on detached Episode rows (#204).
 - **Large collection create**: First-time Plex collection create (and membership adds) send rating keys in chunks of 150 so oversized `uri` query strings no longer 400 (#202).

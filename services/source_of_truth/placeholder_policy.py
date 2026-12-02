@@ -272,7 +272,11 @@ def _schedule_media_refresh_for_policy_action(
 
 
 def apply_movie_placeholder_policy_fast(movie_id: int) -> dict[str, Any]:
-    """Create/remove movie placeholder from current pinned/never flags (no Arr reconcile)."""
+    """Create/remove movie placeholder from current pinned/never flags (no Arr reconcile).
+
+    Uses a short determination session, then materialization with its own session so
+    FS create/teardown does not hold a pooled connection (#208).
+    """
     session = get_session()
     try:
         movie = session.query(Movie).filter(Movie.id == int(movie_id)).first()
@@ -287,52 +291,14 @@ def apply_movie_placeholder_policy_fast(movie_id: int) -> dict[str, Any]:
         movie.determination = target
         movie.determination_updated_at = func.now()
         session.add(movie)
+        session.commit()
         if target not in (DETERMINATION_NEEDS, DETERMINATION_OBSOLETE):
-            session.commit()
             return {
                 "ok": True,
                 "action": "noop",
                 "job_id": None,
                 **_entity_state_snapshot(movie),
             }
-        out = apply_movie_materialization(
-            int(movie_id),
-            session=session,
-            activity_reason=_ACTIVITY_REASON,
-            defer_empty_folder_delete=True,
-            ensure_art=False,
-        )
-        if not out.get("ok", True):
-            session.rollback()
-            return {
-                "ok": False,
-                "message": str(out.get("reason") or "Placeholder update failed"),
-                "job_id": None,
-            }
-        session.commit()
-        session.refresh(movie)
-        from services.source_of_truth.calendar_phase import refresh_pinned_entity_calendar_status
-
-        refresh_pinned_entity_calendar_status(session, movie)
-        session.commit()
-        _enqueue_policy_art([out.get("placeholder_id")])
-        action = str(out.get("action") or "noop")
-        _schedule_media_refresh_for_policy_action(
-            action=action,
-            path=out.get("path"),
-            refresh_paths=list(out.get("refresh_paths") or []),
-            deferred_folder_deletes=list(out.get("deferred_folder_deletes") or []),
-            has_movies=True,
-            has_episodes=False,
-        )
-        return {
-            "ok": True,
-            "action": action,
-            "path": out.get("path"),
-            "refresh_paths": list(out.get("refresh_paths") or []),
-            "job_id": None,
-            **_entity_state_snapshot(movie),
-        }
     except Exception as exc:
         try:
             session.rollback()
@@ -342,9 +308,69 @@ def apply_movie_placeholder_policy_fast(movie_id: int) -> dict[str, Any]:
     finally:
         session.close()
 
+    out = apply_movie_materialization(
+        int(movie_id),
+        session=None,
+        activity_reason=_ACTIVITY_REASON,
+        defer_empty_folder_delete=True,
+        ensure_art=False,
+    )
+    if not out.get("ok", True):
+        return {
+            "ok": False,
+            "message": str(out.get("reason") or "Placeholder update failed"),
+            "job_id": None,
+        }
+
+    session = get_session()
+    try:
+        movie = session.query(Movie).filter(Movie.id == int(movie_id)).first()
+        if not movie:
+            return {
+                "ok": False,
+                "message": "Movie not found after materialization",
+                "job_id": None,
+            }
+        from services.source_of_truth.calendar_phase import refresh_pinned_entity_calendar_status
+
+        refresh_pinned_entity_calendar_status(session, movie)
+        session.commit()
+        snapshot = _entity_state_snapshot(movie)
+    except Exception as exc:
+        try:
+            session.rollback()
+        except Exception:
+            pass
+        return {"ok": False, "message": str(exc), "job_id": None}
+    finally:
+        session.close()
+
+    _enqueue_policy_art([out.get("placeholder_id")])
+    action = str(out.get("action") or "noop")
+    _schedule_media_refresh_for_policy_action(
+        action=action,
+        path=out.get("path"),
+        refresh_paths=list(out.get("refresh_paths") or []),
+        deferred_folder_deletes=list(out.get("deferred_folder_deletes") or []),
+        has_movies=True,
+        has_episodes=False,
+    )
+    return {
+        "ok": True,
+        "action": action,
+        "path": out.get("path"),
+        "refresh_paths": list(out.get("refresh_paths") or []),
+        "job_id": None,
+        **snapshot,
+    }
+
 
 def apply_episode_placeholder_policy_fast(episode_id: int) -> dict[str, Any]:
-    """Create/remove episode placeholder from effective policy (series gate + episode flags)."""
+    """Create/remove episode placeholder from effective policy (series gate + episode flags).
+
+    Uses a short determination session, then materialization with its own session so
+    FS create/teardown does not hold a pooled connection (#208).
+    """
     session = get_session()
     try:
         episode = session.query(Episode).filter(Episode.id == int(episode_id)).first()
@@ -387,50 +413,14 @@ def apply_episode_placeholder_policy_fast(episode_id: int) -> dict[str, Any]:
         episode.determination = target
         episode.determination_updated_at = func.now()
         session.add(episode)
+        session.commit()
         if target not in (DETERMINATION_NEEDS, DETERMINATION_OBSOLETE):
-            session.commit()
             return {
                 "ok": True,
                 "action": "noop",
                 "job_id": None,
                 **_entity_state_snapshot(episode),
             }
-        out = apply_episode_materialization(
-            int(episode_id),
-            session=session,
-            activity_reason=_ACTIVITY_REASON,
-            ensure_art=False,
-        )
-        if not out.get("ok", True):
-            session.rollback()
-            return {
-                "ok": False,
-                "message": str(out.get("reason") or "Placeholder update failed"),
-                "job_id": None,
-            }
-        session.commit()
-        session.refresh(episode)
-        from services.source_of_truth.calendar_phase import refresh_pinned_entity_calendar_status
-
-        refresh_pinned_entity_calendar_status(session, episode)
-        session.commit()
-        _enqueue_policy_art([out.get("placeholder_id")])
-        action = str(out.get("action") or "noop")
-        _schedule_media_refresh_for_policy_action(
-            action=action,
-            path=out.get("path"),
-            refresh_paths=list(out.get("refresh_paths") or []),
-            has_movies=False,
-            has_episodes=True,
-        )
-        return {
-            "ok": True,
-            "action": action,
-            "path": out.get("path"),
-            "refresh_paths": list(out.get("refresh_paths") or []),
-            "job_id": None,
-            **_entity_state_snapshot(episode),
-        }
     except Exception as exc:
         try:
             session.rollback()
@@ -439,6 +429,60 @@ def apply_episode_placeholder_policy_fast(episode_id: int) -> dict[str, Any]:
         return {"ok": False, "message": str(exc), "job_id": None}
     finally:
         session.close()
+
+    out = apply_episode_materialization(
+        int(episode_id),
+        session=None,
+        activity_reason=_ACTIVITY_REASON,
+        ensure_art=False,
+    )
+    if not out.get("ok", True):
+        return {
+            "ok": False,
+            "message": str(out.get("reason") or "Placeholder update failed"),
+            "job_id": None,
+        }
+
+    session = get_session()
+    try:
+        episode = session.query(Episode).filter(Episode.id == int(episode_id)).first()
+        if not episode:
+            return {
+                "ok": False,
+                "message": "Episode not found after materialization",
+                "job_id": None,
+            }
+        from services.source_of_truth.calendar_phase import refresh_pinned_entity_calendar_status
+
+        refresh_pinned_entity_calendar_status(session, episode)
+        session.commit()
+        snapshot = _entity_state_snapshot(episode)
+    except Exception as exc:
+        try:
+            session.rollback()
+        except Exception:
+            pass
+        return {"ok": False, "message": str(exc), "job_id": None}
+    finally:
+        session.close()
+
+    _enqueue_policy_art([out.get("placeholder_id")])
+    action = str(out.get("action") or "noop")
+    _schedule_media_refresh_for_policy_action(
+        action=action,
+        path=out.get("path"),
+        refresh_paths=list(out.get("refresh_paths") or []),
+        has_movies=False,
+        has_episodes=True,
+    )
+    return {
+        "ok": True,
+        "action": action,
+        "path": out.get("path"),
+        "refresh_paths": list(out.get("refresh_paths") or []),
+        "job_id": None,
+        **snapshot,
+    }
 
 
 def _episode_ids_for_series(session, series_id: int) -> list[int]:
