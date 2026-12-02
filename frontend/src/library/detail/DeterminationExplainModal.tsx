@@ -95,7 +95,11 @@ export function DeterminationExplainModal(props: {
               <p className="mt-0.5">
                 {props.result.catalog.memberships
                   .slice(0, 3)
-                  .map((m) => `${m.source_name} #${m.rank}`)
+                  .map((m) =>
+                    m.lifecycle === "leaving" || m.rank == null
+                      ? `${m.source_name} · Dropped off`
+                      : `${m.source_name} #${m.rank}`,
+                  )
                   .join(" · ")}
               </p>
             </div>

@@ -629,14 +629,31 @@ export function LibraryReconcileControl(props: {
   label: string;
   startReconcile: () => Promise<EntityReconcileStartResponse>;
   buttonClassName?: string;
+  /** Fired once when a reconcile started from this control finishes successfully. */
+  onComplete?: () => void;
 }) {
   const { status, runReconcile } = useLibraryReconcile();
+  const waitingRef = useRef(false);
+  const wasBusyRef = useRef(status.busy);
+  const onCompleteRef = useRef(props.onComplete);
+  onCompleteRef.current = props.onComplete;
+
+  useEffect(() => {
+    const wasBusy = wasBusyRef.current;
+    wasBusyRef.current = status.busy;
+    if (!waitingRef.current || wasBusy !== true || status.busy) return;
+    waitingRef.current = false;
+    if (status.kind === "success") {
+      onCompleteRef.current?.();
+    }
+  }, [status.busy, status.kind]);
 
   return (
     <button
       type="button"
       disabled={status.busy}
       onClick={() => {
+        waitingRef.current = true;
         void runReconcile(props.startReconcile);
       }}
       className={

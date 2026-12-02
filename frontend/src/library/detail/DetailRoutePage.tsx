@@ -167,6 +167,9 @@ export function DetailRoutePage(props: {
             <LibraryReconcileControl
               label="Refresh placeholder"
               startReconcile={() => refreshMoviePlaceholder(payload.id)}
+              onComplete={() => {
+                void reloadDetail({ silent: true });
+              }}
             />
           </div>
         </>
@@ -186,6 +189,9 @@ export function DetailRoutePage(props: {
             <LibraryReconcileControl
               label="Refresh series placeholders"
               startReconcile={() => refreshSeriesPlaceholder(payload.id)}
+              onComplete={() => {
+                void reloadDetail({ silent: true });
+              }}
             />
           </div>
         </>

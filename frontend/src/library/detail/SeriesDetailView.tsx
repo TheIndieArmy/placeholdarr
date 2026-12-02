@@ -261,6 +261,7 @@ export function SeriesDetailView(props: {
                                 label="Refresh"
                                 startReconcile={() => refreshEpisodePlaceholder(ep.id)}
                                 buttonClassName="text-[11px] uppercase tracking-wider text-slate-400 hover:text-slate-200 disabled:opacity-50"
+                                onComplete={props.onPolicyApplied}
                               />
                             }
                           />

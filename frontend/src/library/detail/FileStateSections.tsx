@@ -36,6 +36,13 @@ function catalogSourceLogo(sourceType?: string | null): { src: string; alt: stri
   return { src: tmdbSquareLogo, alt: "The Movie Database (TMDB)", wide: true };
 }
 
+function catalogMembershipStatusLine(m: LibraryCatalogMembership): string {
+  if (m.lifecycle === "leaving" || m.rank == null) {
+    return `${m.source_name} · Dropped off`;
+  }
+  return `${m.source_name} #${m.rank}`;
+}
+
 function catalogSourcedStatus(
   memberships: LibraryCatalogMembership[] | undefined,
   badge?: string | null,
@@ -45,12 +52,16 @@ function catalogSourcedStatus(
   if (chips.length === 1) {
     return {
       title: "Sourced",
-      status: `${chips[0].source_name} #${chips[0].rank}`,
+      status: catalogMembershipStatusLine(chips[0]),
       logo,
     };
   }
   if (chips.length > 1) {
-    return { title: "Sourced", status: `On ${chips.length} lists`, logo };
+    const active = chips.filter((c) => c.lifecycle !== "leaving" && c.rank != null).length;
+    if (active === 0) {
+      return { title: "Sourced", status: `Dropped off ${chips.length} lists`, logo };
+    }
+    return { title: "Sourced", status: `On ${active} list${active === 1 ? "" : "s"}`, logo };
   }
   if (badge) {
     return { title: "Sourced", status: badge.replace(/^Sourced\s*·\s*/i, "") || badge, logo };
