@@ -586,8 +586,8 @@ export function CatalogSourceEditor(props: {
               <div>
                 <div className="text-[12px] uppercase tracking-widest text-slate-500">Discover filters</div>
                 <p className="text-[12px] text-slate-500 mt-1">
-                  Applied server-side on TMDB Discover so the exact top N matches these filters. Genre top-N list
-                  presets come later; here you shape one Discover feed.
+                  Applied server-side on TMDB Discover so the exact top N matches these filters. For one list per
+                  genre, use Add → Set on the Catalog page.
                 </p>
               </div>
               <label className="block space-y-1">

@@ -17,7 +17,7 @@ SOURCE_TYPES_V1 = (
     {"value": "tmdb_trending_day", "label": "TMDB Trending (today)"},
     {"value": "tmdb_trending_week", "label": "TMDB Trending (this week)"},
     {"value": "tmdb_popular", "label": "TMDB Popular"},
-    {"value": "tmdb_discover", "label": "TMDB Discover"},
+    {"value": "tmdb_discover", "label": "Discover (custom filters)"},
 )
 
 # Pre-split single Trending type → week feed.

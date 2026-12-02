@@ -24,6 +24,8 @@ import {
 } from "../settings/CatalogSourceEditor";
 import { CatalogListRowFilmstrip } from "../settings/CatalogListRowFilmstrip";
 import { CatalogPreviewLegend } from "../settings/CatalogPreviewDock";
+import { CatalogAddChooser } from "./CatalogAddChooser";
+import { CatalogSetWizard } from "./CatalogSetWizard";
 
 function TotalsStrip(props: { totals: CatalogSourceTotals | null }) {
   const t = props.totals;
@@ -260,7 +262,8 @@ export function CatalogPanel(props: {
   const [instancesLoading, setInstancesLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [editing, setEditing] = useState<"add" | CatalogSourceRow | null>(null);
+  /** null = list view; chooser = Add modal; add = one list; add-set = set wizard; row = edit. */
+  const [editing, setEditing] = useState<"chooser" | "add" | "add-set" | CatalogSourceRow | null>(null);
   const [syncRunning, setSyncRunning] = useState(false);
   /** null = idle; "all" = overview sync; number = one list. */
   const [syncScope, setSyncScope] = useState<"all" | number | null>(null);
@@ -405,7 +408,55 @@ export function CatalogPanel(props: {
     if (!hasDest) missingPlumbing.push("Destination folder is not set");
   }
 
-  if (editing !== null) {
+  if (editing === "add-set") {
+    return (
+      <div className={enabled ? "" : "opacity-90"}>
+        {actionMsg ? <p className="mb-3 text-[13px] text-slate-300">{actionMsg}</p> : null}
+        <CatalogSetWizard
+          accentHex={props.accentHex}
+          busy={busy || syncRunning}
+          regionOptions={regionOptions}
+          languageOptions={languageOptions}
+          instances={instances}
+          instancesLoading={instancesLoading}
+          existingSources={sources}
+          defaultPlexSectionId={defaultPlexSectionId}
+          onCancel={() => setEditing(null)}
+          onCreate={async (items, syncChoice) => {
+            setBusy(true);
+            setActionMsg(null);
+            try {
+              for (const item of items) {
+                await createCatalogSource({
+                  name: item.name,
+                  source_type: item.source_type,
+                  enabled: item.enabled,
+                  cap_n: item.cap_n,
+                  config: item.config as unknown as Record<string, unknown>,
+                });
+              }
+              setEditing(null);
+              await refresh();
+              if (syncChoice === "now") {
+                setActionMsg(
+                  `Created ${items.length} list${items.length === 1 ? "" : "s"}. Syncing…`,
+                );
+                await startSync();
+              } else {
+                setActionMsg(
+                  `Created ${items.length} list${items.length === 1 ? "" : "s"}. Run sync when you are ready.`,
+                );
+              }
+            } finally {
+              setBusy(false);
+            }
+          }}
+        />
+      </div>
+    );
+  }
+
+  if (editing === "add" || (editing !== null && editing !== "chooser")) {
     const initial = editing === "add" ? null : editing;
     return (
       <div className={`space-y-4 ${enabled ? "" : "opacity-90"}`}>
@@ -437,6 +488,8 @@ export function CatalogPanel(props: {
               : [
                   { value: "tmdb_trending_day", label: "TMDB Trending (today)" },
                   { value: "tmdb_trending_week", label: "TMDB Trending (this week)" },
+                  { value: "tmdb_popular", label: "TMDB Popular" },
+                  { value: "tmdb_discover", label: "Discover (custom filters)" },
                 ]
           }
           regionOptions={regionOptions}
@@ -539,18 +592,32 @@ export function CatalogPanel(props: {
             className="rounded-lg px-4 py-2 text-[13px] font-headline uppercase tracking-wider text-white/90 disabled:cursor-not-allowed disabled:opacity-50"
             style={{ backgroundColor: `${accent}26`, border: `1px solid ${accent}66` }}
             disabled={!enabled || busy}
-            onClick={() => setEditing("add")}
+            onClick={() => setEditing("chooser")}
           >
-            Add list
+            Add
           </button>
         </div>
 
         {loadError ? <p className="text-[13px] text-red-400">{loadError}</p> : null}
-        {actionMsg ? <p className="text-[13px] text-red-300">{actionMsg}</p> : null}
+        {actionMsg ? (
+          <p className={`text-[13px] ${actionMsg.toLowerCase().includes("fail") ? "text-red-300" : "text-slate-300"}`}>
+            {actionMsg}
+          </p>
+        ) : null}
+
+        {editing === "chooser" ? (
+          <CatalogAddChooser
+            accentHex={props.accentHex}
+            busy={busy}
+            onCancel={() => setEditing(null)}
+            onChooseList={() => setEditing("add")}
+            onChooseSet={() => setEditing("add-set")}
+          />
+        ) : null}
 
         {sources.length === 0 ? (
           <div className="rounded-xl border border-dashed border-[#424753]/50 bg-[#0f1419]/50 px-4 py-8 text-center text-[14px] text-slate-500">
-            No lists yet. Add TMDB Trending (today or this week) or Popular to get started.
+            No lists yet. Add a list or a genre set to get started.
           </div>
         ) : (
           <div className="space-y-3">
