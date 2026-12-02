@@ -9,9 +9,24 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+## Pre-release
+
+## Released
+
+## [0.13.7] - 2026-12-02
+
+### Summary
+
+- **Collections sync schedule**: Daily/Weekly times drive the real next run instead of an hourly parent poll (#207).
+- **Never/Pinned pool holds**: Series Never teardown releases DB connections before disk work and stops locking the series row across episodes (#208).
+- **Large collection create**: Oversized Plex collection create/add requests are chunked so shelves no longer 400 (#202).
+- **Density pack imports**: Season/series density skips empty import-grace and coalesces rematerialize (#199).
+- **Session-release follow-ups**: Import grace and SeriesAdd no longer hit DetachedInstanceError after releasing the worker session (#204).
+
 ### Changed
 
 - **Collections sync schedule**: The collections job wakes at the soonest recipe due time instead of an hourly parent poll, so Daily/Weekly times match Settings like other syncs (#207).
+- **Frontend react-router**: Bump `react-router-dom` from 7.18.2 to 7.18.7 (#206).
 
 ### Fixed
 
@@ -23,10 +38,6 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 - **Series-added DetachedInstanceError**: Episode IDs are captured before the poster-language session close so Sonarr SeriesAdd no longer retries on detached Episode rows (#204).
 - **Large collection create**: First-time Plex collection create (and membership adds) send rating keys in chunks of 150 so oversized `uri` query strings no longer 400 (#202).
 - **Season/series density pack imports**: Episodes with no linked placeholders skip the import-grace countdown and coalesce one density rematerialize per series instead of per-episode finalize (#199).
-
-## Pre-release
-
-## Released
 
 ## [0.13.6] - 2026-11-23
 
