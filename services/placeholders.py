@@ -228,6 +228,7 @@ def sanitize_filename(value: str | None) -> str:
     text = (value or "unknown").strip()
     text = re.sub(r'[<>:"/\\|?*]', "", text)
     text = re.sub(r"\s+", " ", text).strip()
+    text = text.lstrip(".")
     return text or "unknown"
 
 

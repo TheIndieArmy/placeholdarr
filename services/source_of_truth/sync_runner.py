@@ -275,6 +275,7 @@ def _sanitize_name(value: str | None) -> str:
     text = str(value or "").strip()
     text = re.sub(r'[<>:"/\\|?*]', "", text)
     text = re.sub(r"\s+", " ", text).strip()
+    text = text.lstrip(".")
     return text or "unknown"
 
 
