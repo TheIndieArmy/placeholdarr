@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import filecmp
 import tempfile
@@ -10,6 +9,14 @@ from typing import Any
 from xml.sax.saxutils import escape
 
 from core.config import settings
+from services.media_filenames import (
+    episode_file_basename,
+    fit_path_basename,
+    movie_file_basename,
+    movie_folder_segment,
+    sanitize_media_name,
+    series_folder_segment,
+)
 from services.messages.context import build_projection_context
 from services.status_projection import project_summary, project_title
 
@@ -225,15 +232,11 @@ def resolve_calendar_variant_dummy_path(variant: str) -> str:
 
 
 def sanitize_filename(value: str | None) -> str:
-    text = (value or "unknown").strip()
-    text = re.sub(r'[<>:"/\\|?*]', "", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    text = text.lstrip(".")
-    return text or "unknown"
+    return sanitize_media_name(value)
 
 
 def movie_placeholder_path(movie: Any) -> str:
-    title = sanitize_filename(getattr(movie, "title", None))
+    title = getattr(movie, "title", None)
     year = getattr(movie, "year", None)
 
     from services.library_destinations import dest_folder_for_instance
@@ -246,18 +249,19 @@ def movie_placeholder_path(movie: Any) -> str:
         arr_path=arr_path if isinstance(arr_path, str) else None,
     )
     tmdb_or_id = getattr(movie, "tmdbid", None) or getattr(movie, "id", None)
-    default_folder = os.path.join(root, f"{title} ({year}) {{tmdb-{tmdb_or_id}}}" if year else f"{title} {{tmdb-{tmdb_or_id}}}")
+    default_folder = os.path.join(root, movie_folder_segment(title, year, tmdb_or_id))
     folder = getattr(movie, "placeholder_folder", None) or default_folder
 
-    year_part = f" ({year})" if year else ""
-    filename = f"{title}{year_part}.mp4"
-    return os.path.join(folder, filename)
+    filename = movie_file_basename(title, year)
+    return fit_path_basename(os.path.join(folder, filename))
 
 
 def episode_placeholder_path(episode: Any, season: Any, series: Any) -> str:
-    series_title = sanitize_filename(getattr(series, "title", None))
-    episode_title = sanitize_filename(getattr(episode, "title", None))
+    series_title = getattr(series, "title", None)
+    episode_title = getattr(episode, "title", None)
     year = getattr(series, "year", None)
+    season_number = int(getattr(season, "season_number", 0))
+    episode_number = int(getattr(episode, "episode_number", 0))
 
     from services.library_destinations import dest_folder_for_instance
 
@@ -269,8 +273,8 @@ def episode_placeholder_path(episode: Any, season: Any, series: Any) -> str:
         arr_path=arr_path if isinstance(arr_path, str) else None,
     )
     tvdb_or_id = getattr(series, "tvdbid", None) or getattr(series, "id", None)
-    series_folder = f"{series_title} ({year}) {{tvdb-{tvdb_or_id}}}" if year else f"{series_title} {{tvdb-{tvdb_or_id}}}"
-    season_folder = f"Season {int(getattr(season, 'season_number', 0)):02d}"
+    series_folder = series_folder_segment(series_title, year, tvdb_or_id)
+    season_folder = f"Season {season_number:02d}"
 
     default_folder = os.path.join(root, series_folder, season_folder)
     folder = (
@@ -280,18 +284,13 @@ def episode_placeholder_path(episode: Any, season: Any, series: Any) -> str:
         or default_folder
     )
 
-    year_part = f" ({year})" if year else ""
-    filename = (
-        f"{series_title}{year_part} - "
-        f"s{int(getattr(season, 'season_number', 0)):02d}e{int(getattr(episode, 'episode_number', 0)):02d} - "
-        f"{episode_title}.mp4"
-    )
-    return os.path.join(folder, filename)
+    filename = episode_file_basename(series_title, year, season_number, episode_number, episode_title)
+    return fit_path_basename(os.path.join(folder, filename))
 
 
 def series_density_stub_path(series: Any) -> str:
     """Playable series-density stub: always Season 01 / s01e01 under the series folder."""
-    series_title = sanitize_filename(getattr(series, "title", None))
+    series_title = getattr(series, "title", None)
     year = getattr(series, "year", None)
 
     from services.library_destinations import dest_folder_for_instance
@@ -304,22 +303,19 @@ def series_density_stub_path(series: Any) -> str:
         arr_path=arr_path if isinstance(arr_path, str) else None,
     )
     tvdb_or_id = getattr(series, "tvdbid", None) or getattr(series, "id", None)
-    series_folder_name = (
-        f"{series_title} ({year}) {{tvdb-{tvdb_or_id}}}" if year else f"{series_title} {{tvdb-{tvdb_or_id}}}"
-    )
+    series_folder_name = series_folder_segment(series_title, year, tvdb_or_id)
     pinned = str(getattr(series, "placeholder_folder", None) or "").strip()
     series_folder = pinned if pinned else os.path.join(root, series_folder_name)
     season_dir = os.path.join(series_folder, "Season 01")
-    year_part = f" ({year})" if year else ""
     from services.source_of_truth.tv_density import DENSITY_PLACEHOLDER_TITLE
 
-    filename = f"{series_title}{year_part} - s01e01 - {DENSITY_PLACEHOLDER_TITLE}.mp4"
-    return os.path.join(season_dir, filename)
+    filename = episode_file_basename(series_title, year, 1, 1, DENSITY_PLACEHOLDER_TITLE)
+    return fit_path_basename(os.path.join(season_dir, filename))
 
 
 def season_density_stub_path(series: Any, season: Any) -> str:
     """Playable season-density placeholder: sNNe01 under that season's folder."""
-    series_title = sanitize_filename(getattr(series, "title", None))
+    series_title = getattr(series, "title", None)
     year = getattr(series, "year", None)
     season_number = int(getattr(season, "season_number", 0) or 0)
 
@@ -333,19 +329,16 @@ def season_density_stub_path(series: Any, season: Any) -> str:
         arr_path=arr_path if isinstance(arr_path, str) else None,
     )
     tvdb_or_id = getattr(series, "tvdbid", None) or getattr(series, "id", None)
-    series_folder_name = (
-        f"{series_title} ({year}) {{tvdb-{tvdb_or_id}}}" if year else f"{series_title} {{tvdb-{tvdb_or_id}}}"
-    )
+    series_folder_name = series_folder_segment(series_title, year, tvdb_or_id)
     pinned_series = str(getattr(series, "placeholder_folder", None) or "").strip()
     series_folder = pinned_series if pinned_series else os.path.join(root, series_folder_name)
     season_folder_name = f"Season {season_number:02d}"
     pinned_season = str(getattr(season, "placeholder_folder", None) or "").strip()
     season_dir = pinned_season if pinned_season else os.path.join(series_folder, season_folder_name)
-    year_part = f" ({year})" if year else ""
     from services.source_of_truth.tv_density import DENSITY_PLACEHOLDER_TITLE
 
-    filename = f"{series_title}{year_part} - s{season_number:02d}e01 - {DENSITY_PLACEHOLDER_TITLE}.mp4"
-    return os.path.join(season_dir, filename)
+    filename = episode_file_basename(series_title, year, season_number, 1, DENSITY_PLACEHOLDER_TITLE)
+    return fit_path_basename(os.path.join(season_dir, filename))
 
 
 def ensure_placeholder_file(
@@ -433,7 +426,7 @@ def _atomic_write_text(path: str, content: str) -> bool:
 
     fd, tmp_path = tempfile.mkstemp(
         dir=parent,
-        prefix=f".{os.path.basename(path)}.",
+        prefix=".placeholdarr_atomic_",
         suffix=".tmp",
         text=True,
     )
@@ -991,10 +984,10 @@ def ensure_series_nfo(series: Any, folder: str | None = None) -> bool:
             instance_key=instance_key,
             arr_path=arr_path if isinstance(arr_path, str) else None,
         )
-        title = sanitize_filename(getattr(series, "title", None))
+        title = getattr(series, "title", None)
         year = getattr(series, "year", None)
         tvdb_or_id = getattr(series, "tvdbid", None) or getattr(series, "id", None)
-        series_folder = f"{title} ({year}) {{tvdb-{tvdb_or_id}}}" if year else f"{title} {{tvdb-{tvdb_or_id}}}"
+        series_folder = series_folder_segment(title, year, tvdb_or_id)
         if not root:
             return False
         target_folder = os.path.join(root, series_folder)
