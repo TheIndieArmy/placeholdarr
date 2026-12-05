@@ -351,6 +351,15 @@ NOTICES: tuple[WhatsNewNotice, ...] = (
         requires_ack=True,
     ),
     WhatsNewNotice(
+        id="placeholder-naming-0-13-8",
+        since_version="0.13.8",
+        title="Placeholder naming fixes",
+        body=(
+            "Titles that start with dots no longer create hidden folders Plex can miss. "
+            "Very long episode names no longer fail when sidecar metadata files are written."
+        ),
+    ),
+    WhatsNewNotice(
         id="collections-schedules-0-13-7",
         since_version="0.13.7",
         title="Honest Collections schedules",

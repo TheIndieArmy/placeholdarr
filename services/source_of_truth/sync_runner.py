@@ -272,10 +272,9 @@ def _derive_episode_arr_status(entry: Dict, episode_file: Dict) -> str | None:
 
 
 def _sanitize_name(value: str | None) -> str:
-    text = str(value or "").strip()
-    text = re.sub(r'[<>:"/\\|?*]', "", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text or "unknown"
+    from services.media_filenames import sanitize_media_name
+
+    return sanitize_media_name(value)
 
 
 def _movie_library_root(*, instance_key: str | None = None) -> str:
@@ -327,9 +326,9 @@ def _resolve_instance_identity(arr_type: str, instance_key: str | None) -> tuple
 
 
 def _movie_folder_name(title: str, year: int, tmdbid: int) -> str:
-    if year:
-        return f"{_sanitize_name(title)} ({year}) {{tmdb-{tmdbid}}}"
-    return f"{_sanitize_name(title)} {{tmdb-{tmdbid}}}"
+    from services.media_filenames import movie_folder_segment
+
+    return movie_folder_segment(title, year, tmdbid)
 
 
 def _season_poster_url_from_series_entry(series_entry: Dict, season_number: int) -> str | None:
@@ -383,9 +382,9 @@ def _extract_poster_url(entry: Dict) -> str | None:
 
 
 def _series_folder_name(title: str, year: int, tvdbid: int) -> str:
-    if year:
-        return f"{_sanitize_name(title)} ({year}) {{tvdb-{tvdbid}}}"
-    return f"{_sanitize_name(title)} {{tvdb-{tvdbid}}}"
+    from services.media_filenames import series_folder_segment
+
+    return series_folder_segment(title, year, tvdbid)
 
 
 def _placeholder_movie_folder(
