@@ -13,6 +13,21 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## Released
 
+## [0.13.8] - 2026-12-05
+
+### Summary
+
+Placeholder paths behave better on Linux: dot-prefixed titles stay visible to Plex, and very long TV names no longer break metadata writes.
+
+### Changed
+
+- **Frontend lockfile**: Bump transitive `postcss-selector-parser` to 6.1.6 (Dependabot #27).
+
+### Fixed
+
+- **Leading-dot titles**: Strip leading dots from sanitized placeholder folder and file names so Linux and Plex treat them as visible media (#214).
+- **Long episode titles**: Cap generated path components to the filesystem UTF-8 byte limit and use short temp files for NFO atomic writes (#215).
+
 ## [0.13.7] - 2026-12-02
 
 ### Summary
