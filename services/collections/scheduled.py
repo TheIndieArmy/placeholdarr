@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from core.logger import logger
 from services.collections.engine import run_all_enabled_recipes
+from services.collections.schedule_planning import collections_tick_did_work
 from services.task_run_history import begin_task_run, finish_task_run, get_working_run, record_skipped_task_run
 
 
@@ -22,14 +23,24 @@ def run_collections_sync(*, trigger: str = "scheduled") -> dict:
 
         global_sched = get_schedule_for_task("collections_sync")
         default_hours = schedule_interval_hours(global_sched) or 24
-        # Manual trigger forces all active recipes; scheduled ticks only run due ones
-        # (the job ticks at the smallest per-recipe interval, so most ticks skip most recipes).
+        # Manual trigger forces all active recipes; scheduled wakes only run due ones
+        # (job next_run is soonest-due across recipes, #207).
         results = run_all_enabled_recipes(force=(trigger == "manual"), default_interval_hours=default_hours)
-        status = "done" if results.get("failed", 0) == 0 else "failed"
-        error_message = None
-        if status == "failed":
-            error_message = f"{results['failed']} of {results['total']} recipe(s) failed"
-        finish_task_run(run_id, status=status, summary={"collections": results}, error_message=error_message)
+
+        if trigger == "scheduled" and not collections_tick_did_work(results):
+            finish_task_run(
+                run_id,
+                status="skipped",
+                summary={"collections": results},
+                error_message="no recipes due",
+            )
+        else:
+            status = "done" if results.get("failed", 0) == 0 else "failed"
+            error_message = None
+            if status == "failed":
+                error_message = f"{results['failed']} of {results['total']} recipe(s) failed"
+            finish_task_run(run_id, status=status, summary={"collections": results}, error_message=error_message)
+
         from services.source_of_truth.scheduler import reschedule_task_after_completion
 
         reschedule_task_after_completion("collections_sync")
