@@ -9,6 +9,13 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+### Fixed
+
+- **Stale TV placeholder files after title changes**: When an episode title or path changes (TBA to real title, dot-prefix strip), the old placeholder is now treated as obsolete and removed, then recreated at the new path (#219).
+- **Duplicate episode placeholders**: Leftover per-episode placeholder files for the same season and episode are cleaned up during the obsolete pass; season and series density stubs are never touched (#219).
+- **Movie placeholder rename**: Movie placeholders at a superseded path follow the same obsolete and recreate flow (#219).
+- **Placeholder presence sync**: Webhook and startup presence checks no longer clear the tracked path while the old file still exists (#219).
+
 ## Pre-release
 
 ## Released
