@@ -1459,6 +1459,22 @@ def run_determination_for_entities_in_session(
     movie_ids = [int(mid) for mid in (movie_ids or []) if mid is not None]
     episode_ids = [int(eid) for eid in (episode_ids or []) if eid is not None]
 
+    try:
+        from services.source_of_truth.placeholder_path_reconcile import (
+            reconcile_placeholder_paths_for_entity_ids,
+        )
+
+        reconcile_placeholder_paths_for_entity_ids(
+            session,
+            movie_ids=movie_ids,
+            episode_ids=episode_ids,
+        )
+    except Exception as exc:
+        logger.warning(
+            f"Placeholder path reconcile before scoped determination failed: {exc}",
+            extra={"emoji_type": "warning"},
+        )
+
     stats = {
         'movies_total': 0,
         'movies_changed': 0,

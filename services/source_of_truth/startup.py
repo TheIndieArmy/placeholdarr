@@ -519,8 +519,13 @@ def _refresh_placeholder_presence_for_entities(*, movie_row_ids: list[int], epis
     try:
         if movie_row_ids:
             movies = session.query(Movie).filter(Movie.id.in_(movie_row_ids)).all()
+            from services.source_of_truth.placeholder_path_reconcile import (
+                reconcile_movie_placeholder_paths_before_presence,
+            )
+
             for movie in movies:
                 stats["movies_checked"] += 1
+                reconcile_movie_placeholder_paths_before_presence(movie)
                 expected_path = movie_placeholder_path(movie)
                 exists = bool(expected_path and os.path.isfile(expected_path))
                 new_path = expected_path if exists else None
@@ -558,8 +563,13 @@ def _refresh_placeholder_presence_for_entities(*, movie_row_ids: list[int], epis
                 .filter(Episode.id.in_(episode_row_ids))
                 .all()
             )
+            from services.source_of_truth.placeholder_path_reconcile import (
+                reconcile_episode_placeholder_paths_before_presence,
+            )
+
             for episode, season, series in rows:
                 stats["episodes_checked"] += 1
+                reconcile_episode_placeholder_paths_before_presence(episode, season, series)
                 expected_path = episode_placeholder_path(episode, season, series)
                 exists = bool(expected_path and os.path.isfile(expected_path))
                 new_path = expected_path if exists else None

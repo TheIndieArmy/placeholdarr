@@ -317,6 +317,11 @@ def process_series_add_event(payload: dict[str, Any], instance: str | None = Non
 
             # Event-scoped FS truth check: if users manually removed placeholder files
             # out-of-band, clear stale DB placeholder flags for this episode before determination.
+            from services.source_of_truth.placeholder_path_reconcile import (
+                reconcile_episode_placeholder_paths_before_presence,
+            )
+
+            reconcile_episode_placeholder_paths_before_presence(ep_row, season_row, series_row)
             expected_path = episode_placeholder_path(ep_row, season_row, series_row)
             exists_on_disk = os.path.isfile(expected_path)
             ep_row.has_placeholder = bool(exists_on_disk)
@@ -522,6 +527,11 @@ def process_movie_add_event(payload: dict[str, Any], instance: str | None = None
 
         # Event-scoped FS truth check: if users manually removed placeholder files
         # out-of-band, clear stale DB placeholder flags for this movie before determination.
+        from services.source_of_truth.placeholder_path_reconcile import (
+            reconcile_movie_placeholder_paths_before_presence,
+        )
+
+        reconcile_movie_placeholder_paths_before_presence(movie_row)
         expected_path = movie_placeholder_path(movie_row)
         exists_on_disk = os.path.isfile(expected_path)
         movie_row.has_placeholder = bool(exists_on_disk)
