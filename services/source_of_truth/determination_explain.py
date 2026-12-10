@@ -478,7 +478,7 @@ def explain_movie_determination(session, movie: Movie) -> dict[str, Any]:
         base = calendar_outcome
 
     # Match determiner: path drift returns obsolete before monitored/sibling/policy.
-    if has_placeholder and _movie_placeholder_path_drifts(movie):
+    if _movie_placeholder_path_drifts(movie):
         base = DETERMINATION_OBSOLETE
         expected = movie_placeholder_path(movie)
         stored = getattr(movie, "placeholder_filepath", None)
@@ -856,7 +856,7 @@ def explain_episode_determination(session, episode: Episode) -> dict[str, Any]:
         base = calendar_outcome
 
     # Match determiner: path drift returns obsolete before monitored/sibling/policy.
-    if has_placeholder and _episode_placeholder_path_drifts(session, episode):
+    if _episode_placeholder_path_drifts(session, episode):
         base = DETERMINATION_OBSOLETE
         expected = (
             episode_placeholder_path(episode, season, series)

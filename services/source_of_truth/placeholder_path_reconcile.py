@@ -1,4 +1,4 @@
-"""Retire superseded placeholder paths and reconcile duplicate on-disk episode files (#219)."""
+"""Placeholder path drift detection, presence resolution, and obsolete cleanup paths (#219)."""
 
 from __future__ import annotations
 
@@ -6,21 +6,42 @@ import os
 import re
 from typing import Any
 
-from core.logger import logger
-from services.postgres.models import Episode, Movie, Season, Series
-from services.placeholders import (
-    episode_placeholder_path,
-    movie_placeholder_path,
-    remove_nfo_sidecar,
-    remove_placeholder_file,
-)
-from services.placeholder_poster_art import remove_placeholder_art_in_dir
+from services.placeholders import episode_placeholder_path, movie_placeholder_path
 from services.source_of_truth.placeholder_cleanup import (
     _looks_like_materialized_movie_placeholder_path,
     _looks_like_materialized_tv_placeholder_filename,
 )
+from services.source_of_truth.tv_density import text_marks_density_placeholder
 
-_EPISODE_MARKER_RE = re.compile(r"\bs(\d{1,3})e(\d{1,3})\b", re.IGNORECASE)
+# Exact ``sXXeYY`` token (not ``s01e01e02`` multi-episode spans).
+_EPISODE_TOKEN_RE = re.compile(r"(?<![a-z0-9])s(\d{1,3})e(\d{1,3})(?![a-z0-9])", re.IGNORECASE)
+
+_DIR_LISTING_CACHE: dict[str, tuple[int, tuple[str, ...]]] = {}
+_DIR_LISTING_CACHE_MAX = 512
+
+
+def _cached_listdir(folder: str) -> tuple[str, ...]:
+    """List a directory, reusing the result while its mtime is unchanged (full-pass cost guard)."""
+    try:
+        mtime_ns = os.stat(folder).st_mtime_ns
+    except OSError:
+        _DIR_LISTING_CACHE.pop(folder, None)
+        return ()
+    cached = _DIR_LISTING_CACHE.get(folder)
+    if cached and cached[0] == mtime_ns:
+        return cached[1]
+    try:
+        names = tuple(os.listdir(folder))
+    except OSError:
+        return ()
+    if len(_DIR_LISTING_CACHE) >= _DIR_LISTING_CACHE_MAX:
+        _DIR_LISTING_CACHE.clear()
+    _DIR_LISTING_CACHE[folder] = (mtime_ns, names)
+    return names
+
+
+def clear_directory_listing_cache() -> None:
+    _DIR_LISTING_CACHE.clear()
 
 
 def normalize_placeholder_path(value: str | None) -> str | None:
@@ -36,65 +57,32 @@ def placeholder_paths_differ(prior: str | None, expected: str | None) -> bool:
     return left != right
 
 
-def retire_placeholder_media_at_path(path: str | None) -> dict[str, Any]:
-    """Remove placeholder media + sidecars at a single path (does not remove directories)."""
-    target = normalize_placeholder_path(path)
-    if not target:
-        return {"retired": False, "path": None}
-    if not os.path.isfile(target):
-        return {"retired": False, "path": target}
-    deleted = remove_placeholder_file(target)
-    nfo_deleted = remove_nfo_sidecar(target)
-    parent = os.path.dirname(target)
-    if parent:
-        remove_placeholder_art_in_dir(parent, media_path=target)
-    return {
-        "retired": bool(deleted),
-        "nfo_deleted": bool(nfo_deleted),
-        "path": target,
-    }
+def _name_is_episode(name: str, season_number: int, episode_number: int) -> bool:
+    """True when the filename carries exactly this season/episode token."""
+    for match in _EPISODE_TOKEN_RE.finditer(name):
+        if int(match.group(1)) == int(season_number) and int(match.group(2)) == int(episode_number):
+            return True
+    return False
 
 
-def retire_superseded_placeholder_path(
-    *,
-    prior_path: str | None,
-    expected_path: str | None,
-) -> dict[str, Any]:
-    """Delete media at prior_path when canonical expected_path moved and prior file still exists."""
-    if not placeholder_paths_differ(prior_path, expected_path):
-        return {"retired": False, "reason": "same_path"}
-    prior = normalize_placeholder_path(prior_path)
-    if not prior or not os.path.isfile(prior):
-        return {"retired": False, "reason": "prior_missing"}
-    result = retire_placeholder_media_at_path(prior)
-    if result.get("retired"):
-        logger.info(
-            f"Retired superseded placeholder at {prior!r} (expected {normalize_placeholder_path(expected_path)!r})",
-            extra={"emoji_type": "info"},
-        )
-    return result
-
-
-def _episode_marker(season_number: int, episode_number: int) -> str:
-    return f"s{int(season_number):02d}e{int(episode_number):02d}"
-
-
-def _list_episode_placeholder_media_in_season(
+def list_episode_placeholder_media_in_season(
     season_dir: str,
     *,
     season_number: int,
     episode_number: int,
 ) -> list[str]:
-    marker = _episode_marker(season_number, episode_number)
-    if not season_dir or not os.path.isdir(season_dir):
+    """Per-episode placeholder media for one episode (excludes season/series density stubs)."""
+    if not season_dir:
         return []
     found: list[str] = []
-    for name in os.listdir(season_dir):
+    for name in _cached_listdir(season_dir):
         if not name.lower().endswith(".mp4"):
             continue
-        if marker not in name.lower():
-            continue
         if not _looks_like_materialized_tv_placeholder_filename(name):
+            continue
+        if text_marks_density_placeholder(name):
+            continue
+        if not _name_is_episode(name, season_number, episode_number):
             continue
         full = os.path.join(season_dir, name)
         if os.path.isfile(full):
@@ -102,46 +90,11 @@ def _list_episode_placeholder_media_in_season(
     return found
 
 
-def reconcile_duplicate_episode_placeholders(
-    episode: Any,
-    season: Any,
-    series: Any,
-) -> dict[str, Any]:
-    """Remove extra placeholder media for one episode in its season folder (keeps canonical path)."""
-    if bool(getattr(episode, "has_file", False)) or bool(getattr(series, "is_deleted", False)):
-        return {"retired_count": 0}
-    canonical = episode_placeholder_path(episode, season, series)
-    canonical_abs = normalize_placeholder_path(canonical)
-    if not canonical_abs:
-        return {"retired_count": 0}
-    season_dir = os.path.dirname(canonical_abs)
-    season_number = int(getattr(season, "season_number", 0) or 0)
-    episode_number = int(getattr(episode, "episode_number", 0) or 0)
-    candidates = _list_episode_placeholder_media_in_season(
-        season_dir,
-        season_number=season_number,
-        episode_number=episode_number,
-    )
-    retired = 0
-    for path in candidates:
-        if normalize_placeholder_path(path) == canonical_abs:
-            continue
-        result = retire_placeholder_media_at_path(path)
-        if result.get("retired"):
-            retired += 1
-            logger.info(
-                f"Reconciled duplicate episode placeholder episode_id={getattr(episode, 'id', None)} "
-                f"removed={path!r} kept={canonical_abs!r}",
-                extra={"emoji_type": "info"},
-            )
-    return {"retired_count": retired, "candidates": len(candidates)}
-
-
-def _list_movie_placeholder_media_in_folder(folder: str) -> list[str]:
-    if not folder or not os.path.isdir(folder):
+def list_movie_placeholder_media_in_folder(folder: str) -> list[str]:
+    if not folder:
         return []
     found: list[str] = []
-    for name in os.listdir(folder):
+    for name in _cached_listdir(folder):
         if not name.lower().endswith(".mp4"):
             continue
         full = os.path.join(folder, name)
@@ -150,87 +103,169 @@ def _list_movie_placeholder_media_in_folder(folder: str) -> list[str]:
     return found
 
 
-def reconcile_duplicate_movie_placeholders(movie: Any) -> dict[str, Any]:
-    if bool(getattr(movie, "has_file", False)) or bool(getattr(movie, "is_deleted", False)):
-        return {"retired_count": 0}
+def _episode_season_context(episode: Any, season: Any, series: Any) -> tuple[str, int, int] | None:
+    canonical = episode_placeholder_path(episode, season, series)
+    canonical_abs = normalize_placeholder_path(canonical)
+    if not canonical_abs:
+        return None
+    season_dir = os.path.dirname(canonical_abs)
+    season_number = int(getattr(season, "season_number", 0) or 0)
+    episode_number = int(getattr(episode, "episode_number", 0) or 0)
+    return season_dir, season_number, episode_number
+
+
+def episode_placeholder_media_on_disk(episode: Any, season: Any, series: Any) -> list[str]:
+    ctx = _episode_season_context(episode, season, series)
+    if not ctx:
+        return []
+    season_dir, season_number, episode_number = ctx
+    return list_episode_placeholder_media_in_season(
+        season_dir,
+        season_number=season_number,
+        episode_number=episode_number,
+    )
+
+
+def movie_placeholder_media_on_disk(movie: Any) -> list[str]:
     canonical = movie_placeholder_path(movie)
     canonical_abs = normalize_placeholder_path(canonical)
     if not canonical_abs:
-        return {"retired_count": 0}
+        return []
     folder = os.path.dirname(canonical_abs)
-    candidates = _list_movie_placeholder_media_in_folder(folder)
-    retired = 0
-    for path in candidates:
-        if normalize_placeholder_path(path) == canonical_abs:
-            continue
-        result = retire_placeholder_media_at_path(path)
-        if result.get("retired"):
-            retired += 1
-            logger.info(
-                f"Reconciled duplicate movie placeholder movie_id={getattr(movie, 'id', None)} "
-                f"removed={path!r} kept={canonical_abs!r}",
-                extra={"emoji_type": "info"},
-            )
-    return {"retired_count": retired, "candidates": len(candidates)}
+    return list_movie_placeholder_media_in_folder(folder)
 
 
-def reconcile_episode_placeholder_paths_before_presence(
+def episode_placeholder_path_obsolete_due(episode: Any, season: Any, series: Any) -> bool:
+    """True when tracked or on-disk placeholder paths no longer match canonical naming."""
+    if bool(getattr(episode, "has_file", False)) or bool(getattr(episode, "is_deleted", False)):
+        return False
+    if bool(getattr(series, "is_deleted", False)):
+        return False
+    expected = normalize_placeholder_path(episode_placeholder_path(episode, season, series))
+    stored = normalize_placeholder_path(getattr(episode, "placeholder_filepath", None))
+    if stored and expected and stored != expected:
+        return True
+    if not (stored or bool(getattr(episode, "has_placeholder", False))):
+        # DB does not believe a placeholder exists: skip the directory scan on full passes.
+        return False
+    on_disk = episode_placeholder_media_on_disk(episode, season, series)
+    if not on_disk:
+        return False
+    if len(on_disk) > 1:
+        return True
+    only = normalize_placeholder_path(on_disk[0])
+    return bool(expected and only and only != expected)
+
+
+def movie_placeholder_path_obsolete_due(movie: Any) -> bool:
+    if bool(getattr(movie, "has_file", False)) or bool(getattr(movie, "is_deleted", False)):
+        return False
+    expected = normalize_placeholder_path(movie_placeholder_path(movie))
+    stored = normalize_placeholder_path(getattr(movie, "placeholder_filepath", None))
+    if stored and expected and stored != expected:
+        return True
+    if not (stored or bool(getattr(movie, "has_placeholder", False))):
+        return False
+    on_disk = movie_placeholder_media_on_disk(movie)
+    if not on_disk:
+        return False
+    if len(on_disk) > 1:
+        return True
+    only = normalize_placeholder_path(on_disk[0])
+    return bool(expected and only and only != expected)
+
+
+def resolve_episode_placeholder_presence(episode: Any, season: Any, series: Any) -> tuple[bool, str | None]:
+    """Filesystem truth for DB flags without clearing a superseded tracked path prematurely."""
+    expected = normalize_placeholder_path(episode_placeholder_path(episode, season, series))
+    prior = normalize_placeholder_path(getattr(episode, "placeholder_filepath", None))
+    exists_expected = bool(expected and os.path.isfile(expected))
+    exists_prior = bool(prior and os.path.isfile(prior))
+
+    if placeholder_paths_differ(prior, expected):
+        if exists_prior:
+            return True, prior
+        if exists_expected:
+            return True, expected
+        on_disk = episode_placeholder_media_on_disk(episode, season, series)
+        if on_disk:
+            return True, normalize_placeholder_path(on_disk[0])
+        return False, None
+
+    if exists_expected:
+        return True, expected
+    if exists_prior:
+        return True, prior
+    on_disk = episode_placeholder_media_on_disk(episode, season, series)
+    if on_disk:
+        return True, normalize_placeholder_path(on_disk[0])
+    return False, None
+
+
+def resolve_movie_placeholder_presence(movie: Any) -> tuple[bool, str | None]:
+    expected = normalize_placeholder_path(movie_placeholder_path(movie))
+    prior = normalize_placeholder_path(getattr(movie, "placeholder_filepath", None))
+    exists_expected = bool(expected and os.path.isfile(expected))
+    exists_prior = bool(prior and os.path.isfile(prior))
+
+    if placeholder_paths_differ(prior, expected):
+        if exists_prior:
+            return True, prior
+        if exists_expected:
+            return True, expected
+        on_disk = movie_placeholder_media_on_disk(movie)
+        if on_disk:
+            return True, normalize_placeholder_path(on_disk[0])
+        return False, None
+
+    if exists_expected:
+        return True, expected
+    if exists_prior:
+        return True, prior
+    on_disk = movie_placeholder_media_on_disk(movie)
+    if on_disk:
+        return True, normalize_placeholder_path(on_disk[0])
+    return False, None
+
+
+def collect_episode_placeholder_cleanup_paths(
     episode: Any,
     season: Any,
     series: Any,
-) -> dict[str, Any]:
-    """Retire tracked superseded path and drop duplicate season-folder placeholders."""
-    prior = str(getattr(episode, "placeholder_filepath", "") or "").strip() or None
-    expected = episode_placeholder_path(episode, season, series)
-    superseded = retire_superseded_placeholder_path(prior_path=prior, expected_path=expected)
-    duplicates = reconcile_duplicate_episode_placeholders(episode, season, series)
-    return {"superseded": superseded, "duplicates": duplicates}
+    candidate_paths: list[str | None],
+) -> list[str]:
+    """Merge tracked paths with every materialized placeholder media file for this episode."""
+    merged: list[str] = []
+    seen: set[str] = set()
+
+    def add(path: str | None) -> None:
+        normalized = normalize_placeholder_path(path)
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            merged.append(normalized)
+
+    for path in candidate_paths:
+        add(path)
+    for path in episode_placeholder_media_on_disk(episode, season, series):
+        add(path)
+    return merged
 
 
-def reconcile_movie_placeholder_paths_before_presence(movie: Any) -> dict[str, Any]:
-    prior = str(getattr(movie, "placeholder_filepath", "") or "").strip() or None
-    expected = movie_placeholder_path(movie)
-    superseded = retire_superseded_placeholder_path(prior_path=prior, expected_path=expected)
-    duplicates = reconcile_duplicate_movie_placeholders(movie)
-    return {"superseded": superseded, "duplicates": duplicates}
+def collect_movie_placeholder_cleanup_paths(
+    movie: Any,
+    candidate_paths: list[str | None],
+) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
 
+    def add(path: str | None) -> None:
+        normalized = normalize_placeholder_path(path)
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            merged.append(normalized)
 
-def reconcile_placeholder_paths_for_entity_ids(
-    session,
-    *,
-    movie_ids: list[int] | None = None,
-    episode_ids: list[int] | None = None,
-) -> dict[str, int]:
-    """Filesystem reconcile for scoped entities (e.g. before determination)."""
-    stats = {
-        "movies_reconciled": 0,
-        "episodes_reconciled": 0,
-        "files_retired": 0,
-    }
-    mids = [int(x) for x in (movie_ids or []) if x is not None]
-    eids = [int(x) for x in (episode_ids or []) if x is not None]
-
-    if mids:
-        for movie in session.query(Movie).filter(Movie.id.in_(mids)).all():
-            stats["movies_reconciled"] += 1
-            result = reconcile_movie_placeholder_paths_before_presence(movie)
-            if result["superseded"].get("retired"):
-                stats["files_retired"] += 1
-            stats["files_retired"] += int(result["duplicates"].get("retired_count") or 0)
-
-    if eids:
-        rows = (
-            session.query(Episode, Season, Series)
-            .join(Season, Episode.season_id == Season.id)
-            .join(Series, Season.series_id == Series.id)
-            .filter(Episode.id.in_(eids))
-            .all()
-        )
-        for episode, season, series in rows:
-            stats["episodes_reconciled"] += 1
-            result = reconcile_episode_placeholder_paths_before_presence(episode, season, series)
-            if result["superseded"].get("retired"):
-                stats["files_retired"] += 1
-            stats["files_retired"] += int(result["duplicates"].get("retired_count") or 0)
-
-    return stats
+    for path in candidate_paths:
+        add(path)
+    for path in movie_placeholder_media_on_disk(movie):
+        add(path)
+    return merged

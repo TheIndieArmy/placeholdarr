@@ -10,7 +10,6 @@ from sqlalchemy import func
 from core.config import settings
 from core.logger import logger
 from services.postgres.db import get_session
-from services.placeholders import episode_placeholder_path, movie_placeholder_path
 from services.postgres.models import ArrState, Episode, Movie, Placeholder, Season, Series
 from services.source_of_truth.arr_api import (
     fetch_radarr_movies,
@@ -520,17 +519,15 @@ def _refresh_placeholder_presence_for_entities(*, movie_row_ids: list[int], epis
         if movie_row_ids:
             movies = session.query(Movie).filter(Movie.id.in_(movie_row_ids)).all()
             from services.source_of_truth.placeholder_path_reconcile import (
-                reconcile_movie_placeholder_paths_before_presence,
+                normalize_placeholder_path,
+                resolve_movie_placeholder_presence,
             )
 
             for movie in movies:
                 stats["movies_checked"] += 1
-                reconcile_movie_placeholder_paths_before_presence(movie)
-                expected_path = movie_placeholder_path(movie)
-                exists = bool(expected_path and os.path.isfile(expected_path))
-                new_path = expected_path if exists else None
+                exists, new_path = resolve_movie_placeholder_presence(movie)
                 if bool(getattr(movie, "has_placeholder", False)) != exists or (
-                    _normalize_path(getattr(movie, "placeholder_filepath", None)) != _normalize_path(new_path)
+                    normalize_placeholder_path(getattr(movie, "placeholder_filepath", None)) != normalize_placeholder_path(new_path)
                 ):
                     movie.has_placeholder = exists
                     movie.placeholder_filepath = new_path
@@ -543,7 +540,7 @@ def _refresh_placeholder_presence_for_entities(*, movie_row_ids: list[int], epis
                     if bool(getattr(row, "has_placeholder", False)) != exists:
                         row.has_placeholder = exists
                         row_changed = True
-                    if exists and new_path and _normalize_path(getattr(row, "path", None)) != _normalize_path(new_path):
+                    if exists and new_path and normalize_placeholder_path(getattr(row, "path", None)) != normalize_placeholder_path(new_path):
                         row.path = new_path
                         row_changed = True
                     if exists and hasattr(row, "lifecycle_status") and str(getattr(row, "lifecycle_status", "") or "").upper() == "MISSING":
@@ -564,17 +561,15 @@ def _refresh_placeholder_presence_for_entities(*, movie_row_ids: list[int], epis
                 .all()
             )
             from services.source_of_truth.placeholder_path_reconcile import (
-                reconcile_episode_placeholder_paths_before_presence,
+                normalize_placeholder_path,
+                resolve_episode_placeholder_presence,
             )
 
             for episode, season, series in rows:
                 stats["episodes_checked"] += 1
-                reconcile_episode_placeholder_paths_before_presence(episode, season, series)
-                expected_path = episode_placeholder_path(episode, season, series)
-                exists = bool(expected_path and os.path.isfile(expected_path))
-                new_path = expected_path if exists else None
+                exists, new_path = resolve_episode_placeholder_presence(episode, season, series)
                 if bool(getattr(episode, "has_placeholder", False)) != exists or (
-                    _normalize_path(getattr(episode, "placeholder_filepath", None)) != _normalize_path(new_path)
+                    normalize_placeholder_path(getattr(episode, "placeholder_filepath", None)) != normalize_placeholder_path(new_path)
                 ):
                     episode.has_placeholder = exists
                     episode.placeholder_filepath = new_path
@@ -587,7 +582,7 @@ def _refresh_placeholder_presence_for_entities(*, movie_row_ids: list[int], epis
                     if bool(getattr(row, "has_placeholder", False)) != exists:
                         row.has_placeholder = exists
                         row_changed = True
-                    if exists and new_path and _normalize_path(getattr(row, "path", None)) != _normalize_path(new_path):
+                    if exists and new_path and normalize_placeholder_path(getattr(row, "path", None)) != normalize_placeholder_path(new_path):
                         row.path = new_path
                         row_changed = True
                     if exists and hasattr(row, "lifecycle_status") and str(getattr(row, "lifecycle_status", "") or "").upper() == "MISSING":

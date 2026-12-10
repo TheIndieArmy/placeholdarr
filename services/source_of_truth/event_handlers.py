@@ -315,24 +315,22 @@ def process_series_add_event(payload: dict[str, Any], instance: str | None = Non
 
             ep_row, ep_created, _ = _upsert_episode(session, ep_fields)
 
-            # Event-scoped FS truth check: if users manually removed placeholder files
-            # out-of-band, clear stale DB placeholder flags for this episode before determination.
             from services.source_of_truth.placeholder_path_reconcile import (
-                reconcile_episode_placeholder_paths_before_presence,
+                resolve_episode_placeholder_presence,
             )
 
-            reconcile_episode_placeholder_paths_before_presence(ep_row, season_row, series_row)
-            expected_path = episode_placeholder_path(ep_row, season_row, series_row)
-            exists_on_disk = os.path.isfile(expected_path)
-            ep_row.has_placeholder = bool(exists_on_disk)
-            ep_row.placeholder_filepath = expected_path if exists_on_disk else None
+            has_placeholder, tracked_path = resolve_episode_placeholder_presence(
+                ep_row, season_row, series_row
+            )
+            ep_row.has_placeholder = bool(has_placeholder)
+            ep_row.placeholder_filepath = tracked_path
             _sync_linked_placeholder_presence(
                 session,
                 episode_id=int(ep_row.id),
-                exists_on_disk=bool(exists_on_disk),
-                expected_path=expected_path,
+                exists_on_disk=bool(has_placeholder),
+                expected_path=tracked_path,
             )
-            if not exists_on_disk:
+            if not has_placeholder:
                 missing_placeholder_episode_rows.append(ep_row)
 
             touched_episode_rows.append(ep_row)
@@ -525,24 +523,20 @@ def process_movie_add_event(payload: dict[str, Any], instance: str | None = None
         session = get_session()
         movie_row = session.merge(movie_row)
 
-        # Event-scoped FS truth check: if users manually removed placeholder files
-        # out-of-band, clear stale DB placeholder flags for this movie before determination.
         from services.source_of_truth.placeholder_path_reconcile import (
-            reconcile_movie_placeholder_paths_before_presence,
+            resolve_movie_placeholder_presence,
         )
 
-        reconcile_movie_placeholder_paths_before_presence(movie_row)
-        expected_path = movie_placeholder_path(movie_row)
-        exists_on_disk = os.path.isfile(expected_path)
-        movie_row.has_placeholder = bool(exists_on_disk)
-        movie_row.placeholder_filepath = expected_path if exists_on_disk else None
+        has_placeholder, tracked_path = resolve_movie_placeholder_presence(movie_row)
+        movie_row.has_placeholder = bool(has_placeholder)
+        movie_row.placeholder_filepath = tracked_path
         _sync_linked_placeholder_presence(
             session,
             movie_id=int(movie_row.id),
-            exists_on_disk=bool(exists_on_disk),
-            expected_path=expected_path,
+            exists_on_disk=bool(has_placeholder),
+            expected_path=tracked_path,
         )
-        if not exists_on_disk:
+        if not has_placeholder:
             stale_rows = (
                 session.query(Placeholder)
                 .filter(Placeholder.movie_id == movie_row.id, Placeholder.has_placeholder == True)  # noqa: E712
