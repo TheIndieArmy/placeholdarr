@@ -13,6 +13,29 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## Released
 
+## [0.13.9] - 2026-12-11
+
+### Summary
+
+Placeholder files now follow episode title changes, and scheduled syncs no longer stop silently or wake Collections every 2 minutes.
+
+### Fixed
+
+- **Stale TV placeholder files after title changes**: When an episode title or path changes (TBA to real title, dot-prefix strip), the old placeholder is now treated as obsolete and removed, then recreated at the new path (#219).
+- **Duplicate episode placeholders**: Leftover per-episode placeholder files for the same season and episode are cleaned up during the obsolete pass; season and series density stubs are never touched (#219).
+- **Movie placeholder rename**: Movie placeholders at a superseded path follow the same obsolete and recreate flow (#219).
+- **Placeholder presence sync**: Webhook and startup presence checks no longer clear the tracked path while the old file still exists (#219).
+- **Scheduler stopped silently after a database error**: A failure while Collections planned its next run (for example a brief DNS outage) could kill the scheduler thread, so Full, Lite, Calendar and Collections syncs never fired again until a restart. The planner now catches those errors and retries in 5 minutes (#221).
+- **Scheduler watchdog**: A background check every minute detects a dead scheduler thread, logs an error, and rebuilds the scheduler with all jobs (#221).
+- **Collections woke every 2 minutes**: Seasonal recipes outside their active window (already handled by keep, clear or delete) no longer count as due, so Collections sleeps until the window opens instead of logging hundreds of empty runs a day (#221).
+- **Collections idle re-arm**: A scheduled Collections run that did no work cannot be scheduled again for at least 15 minutes (#221).
+- **Collections failed or overlapping runs**: A failed run, or a scheduled run skipped because another is still going, now re-arms with the 15 minute floor instead of retrying every 30 seconds. Scheduled overlaps no longer log skipped task rows (#221).
+- **Collections with an invalid global schedule**: Recipes with their own valid schedule keep running when the global Collections schedule is malformed (#221).
+- **Collections database errors**: A transient database error no longer removes the Collections job or breaks the Tasks page and post-run reschedule (#221).
+- **Tasks next-run display**: Viewing Tasks no longer overwrites the saved Collections next-run with the live job time (#221).
+- **Monthly schedule planning**: An unexpected error while planning a monthly run no longer kills the scheduler thread (#221).
+- **Scheduler rebuild safety**: Saving schedules and a watchdog restart no longer race, a failed rebuild is cleaned up and retried after 10 seconds, and the watchdog re-adds a dropped Collections job (#221).
+
 ## [0.13.8] - 2026-12-05
 
 ### Summary

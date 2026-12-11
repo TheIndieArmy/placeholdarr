@@ -91,23 +91,16 @@ def _normalize_placeholder_path(value: str | None) -> str | None:
 
 
 def _movie_placeholder_path_drifts(movie: Movie) -> bool:
-    """True when DB says we have a placeholder file but stored path != canonical path."""
-    if getattr(movie, 'has_file', False) or getattr(movie, 'is_deleted', False):
-        return False
-    stored = getattr(movie, 'placeholder_filepath', None)
-    if not isinstance(stored, str) or not stored.strip():
-        return False
-    expected = movie_placeholder_path(movie)
-    exp = _normalize_placeholder_path(expected)
-    cur = _normalize_placeholder_path(stored)
-    return bool(exp and cur and exp != cur)
+    """True when placeholder media on disk no longer matches canonical naming (#219)."""
+    from services.source_of_truth.placeholder_path_reconcile import movie_placeholder_path_obsolete_due
+
+    return movie_placeholder_path_obsolete_due(movie)
 
 
 def _episode_placeholder_path_drifts(session, episode: Episode) -> bool:
+    from services.source_of_truth.placeholder_path_reconcile import episode_placeholder_path_obsolete_due
+
     if getattr(episode, 'has_file', False) or getattr(episode, 'is_deleted', False):
-        return False
-    stored = getattr(episode, 'placeholder_filepath', None)
-    if not isinstance(stored, str) or not stored.strip():
         return False
     season = session.query(Season).filter(Season.id == episode.season_id).first()
     if not season:
@@ -115,10 +108,7 @@ def _episode_placeholder_path_drifts(session, episode: Episode) -> bool:
     series = session.query(Series).filter(Series.id == season.series_id).first()
     if not series:
         return False
-    expected = episode_placeholder_path(episode, season, series)
-    exp = _normalize_placeholder_path(expected)
-    cur = _normalize_placeholder_path(stored)
-    return bool(exp and cur and exp != cur)
+    return episode_placeholder_path_obsolete_due(episode, season, series)
 
 
 _ACQUIRING_DISPLAY_STATUSES = frozenset(

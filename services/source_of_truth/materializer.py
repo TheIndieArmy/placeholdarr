@@ -997,6 +997,11 @@ def apply_movie_materialization(
             )
             if getattr(movie, "placeholder_filepath", None):
                 candidate_paths.append(movie.placeholder_filepath)
+            from services.source_of_truth.placeholder_path_reconcile import (
+                collect_movie_placeholder_cleanup_paths,
+            )
+
+            candidate_paths = collect_movie_placeholder_cleanup_paths(movie, candidate_paths)
             first_path = next((p for p in candidate_paths if p), None)
             disk_paths = filter_movie_disk_cleanup_paths(session, movie, candidate_paths)
             movie_pk = int(movie.id)
@@ -1168,6 +1173,13 @@ def apply_episode_materialization(
             )
             if getattr(episode, "placeholder_filepath", None):
                 candidate_paths.append(episode.placeholder_filepath)
+            from services.source_of_truth.placeholder_path_reconcile import (
+                collect_episode_placeholder_cleanup_paths,
+            )
+
+            candidate_paths = collect_episode_placeholder_cleanup_paths(
+                episode, season, series, candidate_paths
+            )
             first_path = next((p for p in candidate_paths if p), None)
             episode_pk = int(episode.id)
             # Resolve path guards + sibling state before commit; FS runs with no session.

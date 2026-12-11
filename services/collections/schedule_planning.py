@@ -6,7 +6,8 @@ wakes when a recipe is actually due and Tasks can show honest next-run times.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+import calendar
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from services.postgres.db import session_scope
@@ -22,6 +23,10 @@ from services.task_schedule import (
 
 # Matches recipe_is_due early window so the job wakes when eligibility opens.
 _DUE_GRACE = timedelta(minutes=5)
+
+
+# A scheduled tick that did no work may not re-arm sooner than this (#221).
+IDLE_REARM_MINUTES = 15
 
 
 def _utc_now() -> datetime:
@@ -43,15 +48,21 @@ def recipe_override_count() -> int:
     return n
 
 
-def collections_job_should_run() -> bool:
-    """True when global Collections sync is on, or any recipe has its own enabled schedule."""
+def collections_job_should_run(*, strict: bool = False) -> bool:
+    """True when global Collections sync is on, or any recipe has its own enabled schedule.
+
+    ``strict``: let database errors propagate instead of reading as "off", so a
+    transient outage cannot remove the job (#221).
+    """
     try:
         global_sched = get_schedule_for_task("collections_sync")
     except Exception:
+        if strict:
+            raise
         global_sched = {"enabled": False}
     if schedule_enabled(global_sched):
         return True
-    for row in _enabled_recipe_due_rows():
+    for row in _enabled_recipe_due_rows(strict=strict):
         sched = row.get("effective_schedule")
         if isinstance(sched, dict) and schedule_enabled(sched):
             return True
@@ -89,22 +100,27 @@ def collections_soonest_next_run(*, now: datetime | None = None) -> datetime | N
     Returns None when nothing should be scheduled. Times are timezone-aware UTC.
     """
     when = _aware(now or _utc_now())
-    try:
-        global_sched = get_schedule_for_task("collections_sync")
-    except Exception:
-        return None
+    # Database errors propagate (callers retry); only a malformed global schedule is
+    # treated as "global off" so recipes with their own valid schedules still run.
+    global_sched = get_schedule_for_task("collections_sync")
     try:
         global_sched = normalize_schedule(global_sched)
     except ValueError:
-        return None
+        global_sched = {"enabled": False}
 
-    rows = _enabled_recipe_due_rows(global_sched=global_sched)
+    rows = _enabled_recipe_due_rows(global_sched=global_sched, strict=True)
     candidates: list[datetime] = []
 
     for row in rows:
         sched = row.get("effective_schedule")
         if not isinstance(sched, dict) or not schedule_enabled(sched):
             continue
+        window = row.get("active_window")
+        if isinstance(window, dict) and window:
+            window_candidates = _window_candidates(row, window, sched, when)
+            if window_candidates is not None:
+                candidates.extend(window_candidates)
+                continue
         candidates.append(_next_eligible_at(sched, row.get("last_run_at"), when))
 
     if not candidates and schedule_enabled(global_sched):
@@ -120,6 +136,68 @@ def collections_soonest_next_run(*, now: datetime | None = None) -> datetime | N
     if not candidates:
         return None
     return min(candidates)
+
+
+def _month_day_date(year: int, month: int, day: int) -> date:
+    """Calendar date for MM-DD, clamping day 29-31 to the month length."""
+    last = calendar.monthrange(year, month)[1]
+    return date(year, month, min(day, last))
+
+
+def _local_midnight_utc(day: date) -> datetime:
+    from services.app_timezone import get_app_zone
+
+    local = datetime(day.year, day.month, day.day, 0, 1, tzinfo=get_app_zone())
+    return local.astimezone(timezone.utc)
+
+
+def _next_boundary(month: int, day: int, today: date, *, offset_days: int) -> datetime:
+    """Earliest local midnight (plus offset) for MM-DD that falls after today."""
+    for year in (today.year, today.year + 1, today.year + 2):
+        boundary = _month_day_date(year, month, day) + timedelta(days=offset_days)
+        if boundary > today:
+            return _local_midnight_utc(boundary)
+    return _local_midnight_utc(_month_day_date(today.year + 2, month, day))
+
+
+def _window_candidates(
+    row: dict[str, Any],
+    window: dict[str, Any],
+    sched: dict[str, Any],
+    when: datetime,
+) -> list[datetime] | None:
+    """Wake times for a seasonal recipe, mirroring ``run_all_enabled_recipes``.
+
+    Returns ``None`` when the window is invalid (caller treats it as always active).
+    An inactive recipe whose inactive action is already applied (or ``keep``) never
+    counts as due; it only wakes when the window opens (#221).
+    """
+    from services.app_timezone import to_app_zone
+    from services.collections.engine import (
+        _applied_inactive_action,
+        _inactive_action,
+        _parse_month_day,
+        window_is_active,
+    )
+
+    start = _parse_month_day(window.get("start"))
+    end = _parse_month_day(window.get("end"))
+    if start is None or end is None:
+        return None
+
+    today = to_app_zone(when).date()
+    if window_is_active(window, when):
+        return [
+            _next_eligible_at(sched, row.get("last_run_at"), when),
+            _next_boundary(end[0], end[1], today, offset_days=1),
+        ]
+
+    action = _inactive_action(window)
+    summary = row.get("last_run_summary")
+    applied = _applied_inactive_action(summary if isinstance(summary, dict) else None)
+    if action != "keep" and applied != action:
+        return [when]  # one run applies keep/clear/delete, then it settles
+    return [_next_boundary(start[0], start[1], today, offset_days=0)]
 
 
 def _next_eligible_at(
@@ -141,6 +219,7 @@ def _next_eligible_at(
 def _enabled_recipe_due_rows(
     *,
     global_sched: dict[str, Any] | None = None,
+    strict: bool = False,
 ) -> list[dict[str, Any]]:
     if global_sched is None:
         try:
@@ -157,15 +236,19 @@ def _enabled_recipe_due_rows(
                     CollectionRecipe.run_schedule,
                     CollectionRecipe.run_interval_hours,
                     CollectionRecipe.last_run_at,
+                    CollectionRecipe.active_window,
+                    CollectionRecipe.last_run_summary,
                 )
                 .filter(CollectionRecipe.enabled.is_(True))
                 .order_by(CollectionRecipe.id)
                 .all()
             )
     except Exception:
+        if strict:
+            raise
         return out
 
-    for recipe_id, run_schedule, hours, last_run_at in rows:
+    for recipe_id, run_schedule, hours, last_run_at, active_window, last_run_summary in rows:
         override: dict[str, Any] | None = None
         has_override = False
         if isinstance(run_schedule, dict) and run_schedule:
@@ -184,6 +267,8 @@ def _enabled_recipe_due_rows(
             {
                 "id": int(recipe_id),
                 "last_run_at": last_run_at,
+                "active_window": active_window,
+                "last_run_summary": last_run_summary,
                 "has_override": has_override,
                 "effective_schedule": effective,
             }
