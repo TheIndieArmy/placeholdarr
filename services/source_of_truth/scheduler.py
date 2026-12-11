@@ -1,4 +1,5 @@
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, Collection
 
@@ -63,6 +64,12 @@ JOB_ID_CALENDAR = "source_of_truth:calendar_sync"
 JOB_ID_COLLECTIONS = "collections:sync"
 JOB_ID_WATCHLIST = "watchlist:sync"
 
+_TRIGGER_ERROR_RETRY_MINUTES = 5
+_WATCHDOG_INTERVAL_SECONDS = 60
+_watchdog_thread: threading.Thread | None = None
+_watchdog_lock = threading.Lock()
+_restart_lock = threading.Lock()
+
 
 def _ensure_scheduler() -> BackgroundScheduler:
     global _scheduler
@@ -91,9 +98,19 @@ class _CollectionsSoonestTrigger(BaseTrigger):
     def get_next_fire_time(self, previous_fire_time, now):
         if now is None:
             return None
-        from services.collections.schedule_planning import collections_soonest_next_run
+        # APScheduler does not catch errors raised here; an uncaught DB failure would
+        # kill the scheduler main loop and stop every scheduled sync (#221).
+        try:
+            from services.collections.schedule_planning import collections_soonest_next_run
 
-        nxt = collections_soonest_next_run(now=now)
+            nxt = collections_soonest_next_run(now=now)
+        except Exception as exc:
+            logger.warning(
+                "Collections next-run planning failed (%s); retrying in %d min",
+                exc,
+                _TRIGGER_ERROR_RETRY_MINUTES,
+            )
+            return now + timedelta(minutes=_TRIGGER_ERROR_RETRY_MINUTES)
         if nxt is None:
             return None
         if nxt.tzinfo is None:
@@ -266,8 +283,17 @@ def _apply_next_run_to_job(
         logger.exception("Failed to reschedule job %s", job_id)
 
 
-def reschedule_task_after_completion(task_key: str, *, completed_at: datetime | None = None) -> None:
-    """Persist and apply the next run time after manual or scheduled completion."""
+def reschedule_task_after_completion(
+    task_key: str,
+    *,
+    completed_at: datetime | None = None,
+    idle: bool = False,
+) -> None:
+    """Persist and apply the next run time after manual or scheduled completion.
+
+    ``idle``: the tick did no work (Collections only). The next wake is held back at
+    least ``IDLE_REARM_MINUTES`` so a planner/runner mismatch cannot busy-loop (#221).
+    """
     key = "calendar_sync" if task_key == "calendar_only" else str(task_key)
     # Watchlist uses the dedicated RSS loop (no APScheduler job).
     if key == "watchlist_sync":
@@ -292,6 +318,10 @@ def reschedule_task_after_completion(task_key: str, *, completed_at: datetime | 
             nxt = nxt.replace(tzinfo=timezone.utc)
         if nxt <= when:
             nxt = when + timedelta(minutes=CATCH_UP_MINUTES)
+        if idle:
+            from services.collections.schedule_planning import IDLE_REARM_MINUTES
+
+            nxt = max(nxt, when + timedelta(minutes=IDLE_REARM_MINUTES))
         persist_next_run(key, nxt)
         if _scheduler is None:
             return
@@ -415,6 +445,75 @@ def schedule_all_syncs(*, reset_next_run_for: Collection[str] | None = None):
 
     if _scheduler and not _scheduler.running:
         _scheduler.start()
+    start_scheduler_watchdog()
+
+
+def scheduler_thread_alive() -> bool:
+    """True when the APScheduler main loop thread is running.
+
+    ``BackgroundScheduler.running`` stays True after the loop thread dies, so check
+    the thread itself.
+    """
+    sched = _scheduler
+    if sched is None:
+        return False
+    thread = getattr(sched, "_thread", None)
+    return bool(thread is not None and thread.is_alive())
+
+
+def restart_scheduler_if_dead() -> bool:
+    """Rebuild the scheduler and re-add every job when its loop thread died (#221).
+
+    Returns True when a restart was performed.
+    """
+    global _scheduler
+    if _scheduler is None or scheduler_thread_alive():
+        return False
+    with _restart_lock:
+        if _scheduler is None or scheduler_thread_alive():
+            return False
+        logger.error(
+            "Scheduler thread is not running; rebuilding scheduler and re-adding all jobs",
+            extra={"emoji_type": "error"},
+        )
+        old = _scheduler
+        try:
+            old.shutdown(wait=False)
+        except Exception:
+            pass
+        _scheduler = None
+        try:
+            schedule_all_syncs()
+        except Exception:
+            logger.exception("Scheduler restart failed; watchdog will retry")
+            return False
+        logger.info("Scheduler restarted by watchdog", extra={"emoji_type": "success"})
+        return True
+
+
+def _watchdog_loop() -> None:
+    import time
+
+    while True:
+        time.sleep(_WATCHDOG_INTERVAL_SECONDS)
+        try:
+            restart_scheduler_if_dead()
+        except Exception:
+            logger.exception("Scheduler watchdog tick failed")
+
+
+def start_scheduler_watchdog() -> None:
+    """Start the daemon watchdog thread once (independent of APScheduler)."""
+    global _watchdog_thread
+    with _watchdog_lock:
+        if _watchdog_thread is not None and _watchdog_thread.is_alive():
+            return
+        _watchdog_thread = threading.Thread(
+            target=_watchdog_loop,
+            name="scheduler-watchdog",
+            daemon=True,
+        )
+        _watchdog_thread.start()
 
 
 def get_scheduled_task_metadata() -> dict[str, Any]:

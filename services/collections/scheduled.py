@@ -43,7 +43,8 @@ def run_collections_sync(*, trigger: str = "scheduled") -> dict:
 
         from services.source_of_truth.scheduler import reschedule_task_after_completion
 
-        reschedule_task_after_completion("collections_sync")
+        idle = trigger == "scheduled" and not collections_tick_did_work(results)
+        reschedule_task_after_completion("collections_sync", idle=idle)
         return results
     except Exception as exc:
         logger.error(f"Collections sync run failed: {exc}", extra={"emoji_type": "error"})
