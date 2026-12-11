@@ -48,15 +48,21 @@ def recipe_override_count() -> int:
     return n
 
 
-def collections_job_should_run() -> bool:
-    """True when global Collections sync is on, or any recipe has its own enabled schedule."""
+def collections_job_should_run(*, strict: bool = False) -> bool:
+    """True when global Collections sync is on, or any recipe has its own enabled schedule.
+
+    ``strict``: let database errors propagate instead of reading as "off", so a
+    transient outage cannot remove the job (#221).
+    """
     try:
         global_sched = get_schedule_for_task("collections_sync")
     except Exception:
+        if strict:
+            raise
         global_sched = {"enabled": False}
     if schedule_enabled(global_sched):
         return True
-    for row in _enabled_recipe_due_rows():
+    for row in _enabled_recipe_due_rows(strict=strict):
         sched = row.get("effective_schedule")
         if isinstance(sched, dict) and schedule_enabled(sched):
             return True
@@ -94,16 +100,15 @@ def collections_soonest_next_run(*, now: datetime | None = None) -> datetime | N
     Returns None when nothing should be scheduled. Times are timezone-aware UTC.
     """
     when = _aware(now or _utc_now())
-    try:
-        global_sched = get_schedule_for_task("collections_sync")
-    except Exception:
-        return None
+    # Database errors propagate (callers retry); only a malformed global schedule is
+    # treated as "global off" so recipes with their own valid schedules still run.
+    global_sched = get_schedule_for_task("collections_sync")
     try:
         global_sched = normalize_schedule(global_sched)
     except ValueError:
-        return None
+        global_sched = {"enabled": False}
 
-    rows = _enabled_recipe_due_rows(global_sched=global_sched)
+    rows = _enabled_recipe_due_rows(global_sched=global_sched, strict=True)
     candidates: list[datetime] = []
 
     for row in rows:
@@ -214,6 +219,7 @@ def _next_eligible_at(
 def _enabled_recipe_due_rows(
     *,
     global_sched: dict[str, Any] | None = None,
+    strict: bool = False,
 ) -> list[dict[str, Any]]:
     if global_sched is None:
         try:
@@ -238,6 +244,8 @@ def _enabled_recipe_due_rows(
                 .all()
             )
     except Exception:
+        if strict:
+            raise
         return out
 
     for recipe_id, run_schedule, hours, last_run_at, active_window, last_run_summary in rows:
