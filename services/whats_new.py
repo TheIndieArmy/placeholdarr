@@ -351,6 +351,16 @@ NOTICES: tuple[WhatsNewNotice, ...] = (
         requires_ack=True,
     ),
     WhatsNewNotice(
+        id="placeholder-titles-and-schedules-0-13-9",
+        since_version="0.13.9",
+        title="Placeholder titles and steadier schedules",
+        body=(
+            "When Sonarr replaces a TBA or TBD episode title, the old placeholder file is now removed and a new one "
+            "is created with the real title. Scheduled syncs no longer stop silently after a database hiccup, "
+            "and Collections no longer wakes every 2 minutes for seasonal recipes that are out of season."
+        ),
+    ),
+    WhatsNewNotice(
         id="placeholder-naming-0-13-8",
         since_version="0.13.8",
         title="Placeholder naming fixes",
