@@ -50,6 +50,14 @@ class _ClampedMonthlyTrigger(BaseTrigger):
             nxt = next_occurrence_after(self._sched, after)
         except ValueError:
             return None
+        except Exception as exc:
+            # An uncaught error here would kill the scheduler loop thread (#221).
+            logger.warning(
+                "Monthly schedule planning failed (%s); retrying in %d min",
+                exc,
+                _MONTHLY_ERROR_RETRY_MINUTES,
+            )
+            return now + timedelta(minutes=_MONTHLY_ERROR_RETRY_MINUTES)
         if nxt.tzinfo is None:
             nxt = nxt.replace(tzinfo=timezone.utc)
         return nxt
@@ -65,17 +73,20 @@ JOB_ID_COLLECTIONS = "collections:sync"
 JOB_ID_WATCHLIST = "watchlist:sync"
 
 _TRIGGER_ERROR_RETRY_MINUTES = 5
+_MONTHLY_ERROR_RETRY_MINUTES = 60
 _WATCHDOG_INTERVAL_SECONDS = 60
+_WATCHDOG_RETRY_SECONDS = 10
 _watchdog_thread: threading.Thread | None = None
 _watchdog_lock = threading.Lock()
-_restart_lock = threading.Lock()
+_restart_lock = threading.RLock()  # guards scheduler (re)build and job registration
 
 
 def _ensure_scheduler() -> BackgroundScheduler:
     global _scheduler
-    if _scheduler is None:
-        _scheduler = BackgroundScheduler(timezone=get_app_zone())
-    return _scheduler
+    with _restart_lock:
+        if _scheduler is None:
+            _scheduler = BackgroundScheduler(timezone=get_app_zone())
+        return _scheduler
 
 
 def _job_id_for(task_key: str) -> str | None:
@@ -112,6 +123,9 @@ class _CollectionsSoonestTrigger(BaseTrigger):
             )
             return now + timedelta(minutes=_TRIGGER_ERROR_RETRY_MINUTES)
         if nxt is None:
+            # APScheduler drops the job when a trigger returns None; the watchdog
+            # re-adds it if Collections becomes schedulable again.
+            logger.info("Collections sync has nothing to schedule; job will be removed")
             return None
         if nxt.tzinfo is None:
             nxt = nxt.replace(tzinfo=timezone.utc)
@@ -140,7 +154,12 @@ def _start_collections_sync_job(*, ignore_persisted: bool = False) -> None:
         collections_tasks_schedule_label,
     )
 
-    if not collections_job_should_run():
+    try:
+        should_run = collections_job_should_run(strict=True)
+    except Exception as exc:
+        logger.warning("Collections schedule check failed (%s); retrying in %d min", exc, _TRIGGER_ERROR_RETRY_MINUTES)
+        should_run = True
+    if not should_run:
         logger.info("Collections sync scheduler disabled")
         _remove_collections_job()
         return
@@ -149,7 +168,11 @@ def _start_collections_sync_job(*, ignore_persisted: bool = False) -> None:
         clear_persisted_next_run("collections_sync")
 
     now = datetime.now(timezone.utc)
-    nxt = collections_soonest_next_run(now=now)
+    try:
+        nxt = collections_soonest_next_run(now=now)
+    except Exception as exc:
+        logger.warning("Collections next-run planning failed (%s); retrying in %d min", exc, _TRIGGER_ERROR_RETRY_MINUTES)
+        nxt = now + timedelta(minutes=_TRIGGER_ERROR_RETRY_MINUTES)
     if nxt is None:
         logger.info("Collections sync scheduler has no due candidates")
         _remove_collections_job()
@@ -304,13 +327,22 @@ def reschedule_task_after_completion(
             collections_soonest_next_run,
         )
 
-        if not collections_job_should_run():
-            _remove_collections_job()
-            return
         when = completed_at or datetime.now(timezone.utc)
         if when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
-        nxt = collections_soonest_next_run(now=when)
+        try:
+            if not collections_job_should_run(strict=True):
+                _remove_collections_job()
+                return
+            nxt = collections_soonest_next_run(now=when)
+        except Exception as exc:
+            # Transient DB/DNS failure: keep the job and retry shortly (#221).
+            logger.warning(
+                "Collections reschedule planning failed (%s); retrying in %d min",
+                exc,
+                _TRIGGER_ERROR_RETRY_MINUTES,
+            )
+            nxt = when + timedelta(minutes=_TRIGGER_ERROR_RETRY_MINUTES)
         if nxt is None:
             _remove_collections_job()
             return
@@ -380,7 +412,8 @@ def refresh_collections_schedule() -> None:
     Always drops the persisted next-run so a stale far-future clock cannot stick
     after recipe or global schedule edits (#207).
     """
-    _start_collections_sync_job(ignore_persisted=True)
+    with _restart_lock:
+        _start_collections_sync_job(ignore_persisted=True)
 
 
 def refresh_all_schedules(*, reset_next_run_for: Collection[str] | None = None) -> None:
@@ -395,6 +428,11 @@ def refresh_all_schedules(*, reset_next_run_for: Collection[str] | None = None) 
 
 def schedule_all_syncs(*, reset_next_run_for: Collection[str] | None = None):
     """Schedule full, lite, and collections jobs from JSON schedules."""
+    with _restart_lock:
+        _schedule_all_syncs_locked(reset_next_run_for=reset_next_run_for)
+
+
+def _schedule_all_syncs_locked(*, reset_next_run_for: Collection[str] | None = None):
     global _scheduler
     reset = {str(k).strip().lower() for k in (reset_next_run_for or ())}
 
@@ -464,42 +502,90 @@ def scheduler_thread_alive() -> bool:
 def restart_scheduler_if_dead() -> bool:
     """Rebuild the scheduler and re-add every job when its loop thread died (#221).
 
-    Returns True when a restart was performed.
+    Returns True when a restart was performed. A failed rebuild tears down the
+    half-built scheduler so the next attempt starts clean.
     """
     global _scheduler
-    if _scheduler is None or scheduler_thread_alive():
+    if scheduler_thread_alive():
         return False
     with _restart_lock:
-        if _scheduler is None or scheduler_thread_alive():
+        if scheduler_thread_alive():
             return False
         logger.error(
             "Scheduler thread is not running; rebuilding scheduler and re-adding all jobs",
             extra={"emoji_type": "error"},
         )
         old = _scheduler
-        try:
-            old.shutdown(wait=False)
-        except Exception:
-            pass
         _scheduler = None
+        if old is not None:
+            try:
+                old.shutdown(wait=False)
+            except Exception:
+                pass
         try:
             schedule_all_syncs()
         except Exception:
             logger.exception("Scheduler restart failed; watchdog will retry")
+            partial = _scheduler
+            _scheduler = None
+            if partial is not None:
+                try:
+                    partial.shutdown(wait=False)
+                except Exception:
+                    pass
             return False
         logger.info("Scheduler restarted by watchdog", extra={"emoji_type": "success"})
         return True
 
 
+def ensure_collections_job() -> bool:
+    """Re-add the Collections job if it was dropped but should be running (#221).
+
+    APScheduler removes a job whose trigger returns ``None``. Returns True when the
+    job was re-added.
+    """
+    with _restart_lock:
+        sched = _scheduler
+        if sched is None or not scheduler_thread_alive():
+            return False
+        try:
+            if sched.get_job(JOB_ID_COLLECTIONS) is not None:
+                return False
+        except Exception:
+            return False
+        try:
+            from services.collections.schedule_planning import collections_job_should_run
+
+            if not collections_job_should_run(strict=True):
+                return False
+        except Exception:
+            return False
+        _start_collections_sync_job()
+        try:
+            return sched.get_job(JOB_ID_COLLECTIONS) is not None
+        except Exception:
+            return False
+
+
+def _watchdog_tick() -> bool:
+    """One watchdog pass. Returns True when the scheduler is healthy afterwards."""
+    restart_scheduler_if_dead()
+    ensure_collections_job()
+    return scheduler_thread_alive()
+
+
 def _watchdog_loop() -> None:
     import time
 
+    delay = _WATCHDOG_INTERVAL_SECONDS
     while True:
-        time.sleep(_WATCHDOG_INTERVAL_SECONDS)
+        time.sleep(delay)
         try:
-            restart_scheduler_if_dead()
+            healthy = _watchdog_tick()
         except Exception:
             logger.exception("Scheduler watchdog tick failed")
+            healthy = False
+        delay = _WATCHDOG_INTERVAL_SECONDS if healthy else _WATCHDOG_RETRY_SECONDS
 
 
 def start_scheduler_watchdog() -> None:
@@ -609,12 +695,18 @@ def get_scheduled_task_metadata() -> dict[str, Any]:
                 }
             hours = schedule_interval_hours(sched) if str(sched.get("mode")) == "interval" else 0
             out[task_key]["interval_hours"] = hours
-            out[task_key]["enabled"] = collections_job_should_run()
+            try:
+                out[task_key]["enabled"] = collections_job_should_run(strict=True)
+            except Exception:
+                out[task_key]["enabled"] = collections_job_should_run()
             out[task_key]["schedule"] = sched
             out[task_key]["schedule_label"] = collections_tasks_schedule_label()
             out[task_key]["timezone"] = tz_name
 
-            soonest = collections_soonest_next_run()
+            try:
+                soonest = collections_soonest_next_run()
+            except Exception:
+                soonest = None
             if soonest is not None:
                 if soonest.tzinfo is None:
                     soonest = soonest.replace(tzinfo=timezone.utc)
@@ -628,8 +720,9 @@ def get_scheduled_task_metadata() -> dict[str, Any]:
                         if getattr(nrt, "tzinfo", None) is None:
                             nrt = nrt.replace(tzinfo=timezone.utc)
                         iso = nrt.astimezone(timezone.utc).isoformat()
+                        # Display only. Persisting here could overwrite a newer saved
+                        # next-run with a stale job time after a failed reschedule (#221).
                         out[task_key]["next_run"] = iso
-                        persist_next_run(task_key, nrt)
                 except Exception:
                     pass
             continue

@@ -7,14 +7,30 @@ from services.collections.schedule_planning import collections_tick_did_work
 from services.task_run_history import begin_task_run, finish_task_run, get_working_run, record_skipped_task_run
 
 
+def _rearm_after_idle_tick(trigger: str) -> None:
+    """Hold the next scheduled wake back after a skipped or failed tick (#221)."""
+    if trigger != "scheduled":
+        return
+    try:
+        from services.source_of_truth.scheduler import reschedule_task_after_completion
+
+        reschedule_task_after_completion("collections_sync", idle=True)
+    except Exception as exc:
+        logger.warning(f"Collections re-arm after idle tick failed: {exc}", extra={"emoji_type": "warning"})
+
+
 def run_collections_sync(*, trigger: str = "scheduled") -> dict:
     """Run all enabled collection recipes under a tracked task run."""
     if get_working_run("collections_sync"):
-        record_skipped_task_run(
-            task_key="collections_sync",
-            trigger=trigger,
-            skip_reason="collections sync already running",
-        )
+        # Scheduled overlaps (for example right after a watchdog restart) stay quiet;
+        # manual attempts still get a visible skipped row.
+        if trigger != "scheduled":
+            record_skipped_task_run(
+                task_key="collections_sync",
+                trigger=trigger,
+                skip_reason="collections sync already running",
+            )
+        _rearm_after_idle_tick(trigger)
         return {"status": "skipped"}
 
     run_id = begin_task_run(task_key="collections_sync", trigger=trigger)
@@ -49,4 +65,5 @@ def run_collections_sync(*, trigger: str = "scheduled") -> dict:
     except Exception as exc:
         logger.error(f"Collections sync run failed: {exc}", extra={"emoji_type": "error"})
         finish_task_run(run_id, status="failed", error_message=str(exc))
+        _rearm_after_idle_tick(trigger)
         raise
