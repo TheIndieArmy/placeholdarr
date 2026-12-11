@@ -11,6 +11,11 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ### Fixed
 
+- **Scheduler stopped silently after a database error**: A failure while Collections planned its next run (for example a brief DNS outage) could kill the scheduler thread, so Full, Lite, Calendar and Collections syncs never fired again until a restart. The planner now catches those errors and retries in 5 minutes (#221).
+- **Scheduler watchdog**: A background check every minute detects a dead scheduler thread, logs an error, and rebuilds the scheduler with all jobs (#221).
+- **Collections woke every 2 minutes**: Seasonal recipes outside their active window (already handled by keep, clear or delete) no longer count as due, so Collections sleeps until the window opens instead of logging hundreds of empty runs a day (#221).
+- **Collections idle re-arm**: A scheduled Collections run that did no work cannot be scheduled again for at least 15 minutes (#221).
+
 - **Stale TV placeholder files after title changes**: When an episode title or path changes (TBA to real title, dot-prefix strip), the old placeholder is now treated as obsolete and removed, then recreated at the new path (#219).
 - **Duplicate episode placeholders**: Leftover per-episode placeholder files for the same season and episode are cleaned up during the obsolete pass; season and series density stubs are never touched (#219).
 - **Movie placeholder rename**: Movie placeholders at a superseded path follow the same obsolete and recreate flow (#219).
