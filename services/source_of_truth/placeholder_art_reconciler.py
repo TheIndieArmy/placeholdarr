@@ -891,6 +891,7 @@ def enqueue_art_refresh_for_calendar_coming_soon(
     status_changed_placeholder_ids: list[int] | set[int] | None = None,
     source: str = "calendar_sync",
     task_run_id: int | None = None,
+    on_progress=None,
 ) -> dict:
     """Rebake Coming Soon / New Ep. posters whose overlay label or profile stamp is stale.
 
@@ -902,6 +903,10 @@ def enqueue_art_refresh_for_calendar_coming_soon(
     placeholders whose calendar status/reason just changed. Determination uses
     ``art_scope="all"`` so episode thumbs exiting Coming Soon stay eligible; the job
     skips a second determination and writes with ``all`` still rules for those ids.
+
+    ``on_progress(scanned, total, needed_so_far)`` is optional (calendar sync uses it for
+    the Coming Soon art phase). When omitted and ``task_run_id`` is set, progress is
+    published via the art determination live path (full sync).
     """
     session = get_session()
     try:
@@ -920,12 +925,42 @@ def enqueue_art_refresh_for_calendar_coming_soon(
                 "source": source,
                 "art_scope": "coming_soon_and_tv",
             }
+
+        def _progress(scanned: int, total: int, needed: int) -> None:
+            logger.info(
+                f"Coming Soon art determine: scanned={scanned}/{total} needed={needed}",
+                extra={"emoji_type": "info"},
+            )
+            if callable(on_progress):
+                try:
+                    on_progress(scanned, total, needed)
+                except Exception:
+                    pass
+                return
+            if task_run_id is None:
+                return
+            try:
+                from services.task_live_progress import publish_art_determination_live
+
+                publish_art_determination_live(
+                    int(task_run_id),
+                    scanned=int(scanned),
+                    total=int(total),
+                    needed=int(needed),
+                )
+            except Exception as exc:
+                logger.debug(
+                    f"Coming Soon art determination live publish skipped: {exc}",
+                    extra={"emoji_type": "debug"},
+                )
+
         # Determine with ``all`` so episode thumbs that just left Coming Soon
         # (status_changed) are not vetoed by the coming_soon_and_tv still gate.
         needed = determine_art_refresh_ids(
             session,
             sorted(candidates),
             art_scope="all",
+            on_progress=_progress,
         )
         if not needed:
             return {
