@@ -9,9 +9,20 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+### Added
+
+- **Branded episode thumb fallback**: Bundled navy Placeholdarr poster and landscape thumb (yellow logo, Sora wordmark) as the last episode thumb source after still and series fanart (#226).
+
 ### Changed
 
 - **Plex split-token filenames**: Episode and movie placeholder media basenames respace hyphen or underscore glued Plex split tokens (for example `Title-pt1` becomes `Title pt1`) so Plex keeps associating local thumbs. Spaced and dotted forms such as `Pt.1` are left alone. Truncation reserves room for the `{stem}-thumb.jpg` sidecar; empty episode titles omit the dangling title segment. TV placeholder filename guards recognize both `… - s01e01 - Title.mp4` and `… - s01e01.mp4`. Folders and NFO titles are unchanged; existing paths rematerialize via the normal obsolete-path reconcile (#227).
+
+### Fixed
+
+- **Episode thumb download failures**: When an episode still or fanart URL is missing or the download fails (for example HTTP 403), Placeholdarr tries the next source and still writes a local `*-thumb.jpg` with the configured overlay (#226).
+- **Episode thumb upgrade retry**: After settling on fanart or branded art, syncs do not re-fetch the same broken preferred still until that URL changes (#226).
+- **Branded thumb asset stamp**: Bundled fallback JPEG (and Sora) digests are part of the branded `source_url`, so asset updates rewrite existing branded thumbs (#226).
+- **Empty episode thumbs**: Zero-byte or missing `*-thumb.jpg` files regenerate even when overlay meta looks current (#226).
 
 ## Pre-release
 
