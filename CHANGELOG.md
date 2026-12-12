@@ -24,6 +24,7 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 - **Episode thumb upgrade retry**: After settling on fanart or branded art, syncs do not re-fetch the same broken preferred still until that URL changes (#226).
 - **Branded thumb asset stamp**: Bundled fallback JPEG (and Sora) digests are part of the branded `source_url`, so asset updates rewrite existing branded thumbs (#226).
 - **Empty episode thumbs**: Zero-byte or missing `*-thumb.jpg` files regenerate even when overlay meta looks current (#226).
+- **Series/season/movie poster download failures**: When the preferred remote poster fails (for example HTTP 403), Placeholdarr tries the next source (series poster, fanart, on-disk art, then branded) and rebakes with the current Layout Studio profile instead of leaving an old JPEG untouched (#226).
 
 ## Pre-release
 
