@@ -467,11 +467,16 @@ def cleanup_deleted_series_placeholder_files(
 	}
 
 
-_ORPHAN_EPISODE_PLACEHOLDER_NAME_RE = re.compile(r" -\s*s\d+e\d+\s*-\s*", re.IGNORECASE)
+# Title segment is optional (#227): empty titles omit `` - Title`` so names can end at
+# ``… - s01e01.mp4`` as well as ``… - s01e01 - Title.mp4``.
+_ORPHAN_EPISODE_PLACEHOLDER_NAME_RE = re.compile(
+	r" -\s*s\d+e\d+(?:\s*-\s*|\.)",
+	re.IGNORECASE,
+)
 
 
 def _looks_like_materialized_tv_placeholder_filename(filename: str) -> bool:
-	"""Match episode placeholder filenames we create (… - s01e01 - Title.mp4)."""
+	"""Match episode placeholder filenames we create (``… - s01e01[.mp4| - Title.mp4]``)."""
 	return bool(filename and _ORPHAN_EPISODE_PLACEHOLDER_NAME_RE.search(filename))
 
 
@@ -493,8 +498,8 @@ def run_orphan_placeholder_cleanup(
 	"""Remove placeholder files + DB rows with no movie/series/season/episode link.
 
 	Rows must be under configured library roots, older than ``grace_seconds``,
-	and match materialized naming (TV: ``… - s01e01 - …``; movies: path contains
-	``{tmdb-``) so arbitrary user media is not deleted.
+	and match materialized naming (TV: ``… - s01e01`` with optional `` - Title``;
+	movies: path contains ``{tmdb-``) so arbitrary user media is not deleted.
 
 	After filesystem cleanup, issues a section refresh when anything was removed.
 	"""

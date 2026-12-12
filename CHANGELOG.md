@@ -9,6 +9,10 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+### Changed
+
+- **Plex split-token filenames**: Episode and movie placeholder media basenames respace hyphen or underscore glued Plex split tokens (for example `Title-pt1` becomes `Title pt1`) so Plex keeps associating local thumbs. Spaced and dotted forms such as `Pt.1` are left alone. Truncation reserves room for the `{stem}-thumb.jpg` sidecar; empty episode titles omit the dangling title segment. TV placeholder filename guards recognize both `… - s01e01 - Title.mp4` and `… - s01e01.mp4`. Folders and NFO titles are unchanged; existing paths rematerialize via the normal obsolete-path reconcile (#227).
+
 ## Pre-release
 
 ## Released
