@@ -12,13 +12,18 @@ PATH_COMPONENT_MAX_BYTES = 255
 # than ``{stem}.mp4``, so truncation must reserve this budget or thumbs hit ENAMETOOLONG.
 PLACEHOLDER_THUMB_SUFFIX = "-thumb.jpg"
 
-# Plex treats hyphen/underscore-glued split tokens (e.g. ``Title-pt1``) as multi-part
-# stacks and fails local thumb association. Spaced forms (``Title pt1``, ``Pt.1``) are
-# fine. Only rewrite separators *before* the keyword; never between keyword and digits
-# so known-good ``Pt.1`` stays intact. See #227.
+# Plex treats hyphen/underscore-glued split tokens (e.g. ``Title-pt1``, ``Title-part-2``)
+# as multi-part stacks and fails local thumb association. Spaced forms (``Title pt1``,
+# ``Title part 2``, ``Pt.1``) are fine. Rewrite separators before the keyword and
+# between keyword and digits when those separators are ``-`` / ``_``; leave periods
+# alone so known-good ``Pt.1`` stays intact. See #227.
 PLEX_SPLIT_KEYWORDS = ("cd", "disc", "disk", "dvd", "part", "pt")
-_PLEX_SPLIT_GLUE_RE = re.compile(
-    r"(?i)[-_]+(?=(?:cd|disc|disk|dvd|part|pt)\d+\b)"
+_PLEX_SPLIT_BEFORE_RE = re.compile(
+    r"(?i)[-_]+(?=(?:cd|disc|disk|dvd|part|pt)(?:[-_]+\d+|\d+)\b)"
+)
+# Keyword then hyphen/underscore then digits → keep keyword, respace before digits.
+_PLEX_SPLIT_BETWEEN_RE = re.compile(
+    r"(?i)\b((?:cd|disc|disk|dvd|part|pt))[-_]+(?=\d+\b)"
 )
 
 _RESERVED_RE = re.compile(r'[<>:"/\\|?*]')
@@ -42,12 +47,13 @@ def clean_media_name(value: str | None) -> str:
 def neutralize_plex_split_tokens(text: str | None) -> str:
     """Respace hyphen/underscore glued Plex split tokens anywhere in the text (#227).
 
-    ``Title-pt1`` / ``Title_pt1`` become ``Title pt1``. ``Pt.1`` and ``Title pt1``
-    are unchanged. Idempotent.
+    ``Title-pt1`` / ``Title_pt1`` become ``Title pt1``. ``Title-part-2`` becomes
+    ``Title part 2``. ``Pt.1`` and ``Title pt1`` are unchanged. Idempotent.
     """
     value = text or ""
     while True:
-        updated = _PLEX_SPLIT_GLUE_RE.sub(" ", value)
+        updated = _PLEX_SPLIT_BEFORE_RE.sub(" ", value)
+        updated = _PLEX_SPLIT_BETWEEN_RE.sub(r"\1 ", updated)
         updated = _WS_RE.sub(" ", updated).strip()
         if updated == value:
             return updated
