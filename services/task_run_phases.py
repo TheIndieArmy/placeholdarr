@@ -512,6 +512,12 @@ def empty_live_metrics_for_phase(phase_key: str) -> list[dict[str, Any]]:
             {"label": "Scanned", "value": "— / —"},
             {"label": "Needs refresh", "value": "—"},
         ]
+    if key == "coming_soon_art":
+        return [
+            {"label": "Scanned", "value": "— / —"},
+            {"label": "Needs refresh", "value": "—"},
+            {"label": "Enqueued", "value": "—"},
+        ]
     if key == "updating":
         return [
             {"label": "Trigger", "value": "—"},
