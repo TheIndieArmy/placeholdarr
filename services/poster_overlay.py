@@ -28,6 +28,7 @@ BRAND_NAME_HEX = "#34DAFF"
 BRAND_NAME = "Placeholdarr"
 # Stable meta ``source_url`` for bundled fallback art (not fetched over HTTP).
 BRANDED_FALLBACK_SOURCE_URL = "placeholdarr:branded-fallback"
+LOCAL_FILE_SOURCE_URL_PREFIX = "placeholdarr:local-file:"
 OVERLAY_META_FILENAME = ".poster-overlay.json"
 # Meta ``mode`` value for layered compositing (replaces exclusive overlay modes).
 COMPOSE_MODE = "compose"
@@ -2021,13 +2022,47 @@ def apply_overlay(
     return base
 
 
+def local_file_source_url(path: str | None) -> str:
+    """Meta ``source_url`` token for rebaking from an on-disk JPEG (#226)."""
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    return f"{LOCAL_FILE_SOURCE_URL_PREFIX}{os.path.abspath(text)}"
+
+
+def is_local_file_source_url(url: str | None) -> bool:
+    return str(url or "").strip().lower().startswith(LOCAL_FILE_SOURCE_URL_PREFIX)
+
+
+def local_file_path_from_source_url(url: str | None) -> str | None:
+    text = str(url or "").strip()
+    if not is_local_file_source_url(text):
+        return None
+    path = text[len(LOCAL_FILE_SOURCE_URL_PREFIX) :]
+    return path or None
+
+
 def load_art_image_from_source(url: str | None, *, landscape: bool = False):
-    """Load RGBA art from a remote URL or the bundled branded fallback token."""
+    """Load RGBA art from a remote URL, local file token, or branded fallback."""
     if is_branded_fallback_source_url(url):
         img = load_branded_fallback_art(landscape=landscape)
         if img is None:
             return None
         return img.convert("RGBA")
+    local_path = local_file_path_from_source_url(url)
+    if local_path is not None:
+        try:
+            if not os.path.isfile(local_path) or os.path.getsize(local_path) <= 0:
+                return None
+            with open(local_path, "rb") as handle:
+                data = handle.read()
+        except OSError as exc:
+            logger.warning(
+                f"Local poster load failed path={local_path!r}: {exc}",
+                extra={"emoji_type": "warning"},
+            )
+            return None
+        return load_image_from_bytes(data)
     data = download_poster_bytes(url or "")
     if not data:
         return None
@@ -2041,9 +2076,15 @@ def save_raw_poster_from_url(
     quality: int = 88,
     landscape: bool = False,
 ) -> bool:
-    """Download remote art (or load branded fallback) and save as JPEG without compositing."""
+    """Download remote art (or load local/branded fallback) and save as JPEG without compositing."""
     if is_branded_fallback_source_url(url):
         img = load_branded_fallback_art(landscape=landscape)
+        if img is None:
+            return False
+        return save_jpeg(img, path, quality=quality)
+    local_path = local_file_path_from_source_url(url)
+    if local_path is not None:
+        img = load_art_image_from_source(url, landscape=landscape)
         if img is None:
             return False
         return save_jpeg(img, path, quality=quality)
