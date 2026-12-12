@@ -22,13 +22,24 @@ PORTRAIT_SIZE = (1000, 1500)
 LANDSCAPE_SIZE = (1920, 1080)
 BRAND_BLUE = (11, 17, 27, 255)
 BRAND_BLUE_HEX = "#0b111b"
+# Placeholdarr dark ``accent3`` / tertiary (wordmark on branded fallback art).
+BRAND_NAME_COLOR = (52, 218, 255, 255)
+BRAND_NAME_HEX = "#34DAFF"
+BRAND_NAME = "Placeholdarr"
+# Stable meta ``source_url`` for bundled fallback art (not fetched over HTTP).
+BRANDED_FALLBACK_SOURCE_URL = "placeholdarr:branded-fallback"
 OVERLAY_META_FILENAME = ".poster-overlay.json"
 # Meta ``mode`` value for layered compositing (replaces exclusive overlay modes).
 COMPOSE_MODE = "compose"
 
-_LOGO_PATH = Path(__file__).resolve().parent / "assets" / "placeholdarr_logo_yellow.png"
-_LOGO_PATH_BLUE = Path(__file__).resolve().parent / "assets" / "placeholdarr_logo_blue.png"
-_FONT_PATH = Path(__file__).resolve().parent / "assets" / "fonts" / "SpaceGrotesk-Bold.ttf"
+_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+_LOGO_PATH = _ASSETS_DIR / "placeholdarr_logo_yellow.png"
+_LOGO_PATH_BLUE = _ASSETS_DIR / "placeholdarr_logo_blue.png"
+_FALLBACK_POSTER_PATH = _ASSETS_DIR / "placeholdarr_fallback_poster.jpg"
+_FALLBACK_THUMB_PATH = _ASSETS_DIR / "placeholdarr_fallback_thumb.jpg"
+_FONT_PATH = _ASSETS_DIR / "fonts" / "SpaceGrotesk-Bold.ttf"
+# Placeholdarr UI headline face (Sora Bold); used for branded fallback wordmarks.
+_BRAND_FONT_PATH = _ASSETS_DIR / "fonts" / "Sora-VF.ttf"
 _RATING_LOGO_DIR = Path(__file__).resolve().parent / "assets" / "ratings"
 _RATING_LOGO_FILES = {
     "imdb": "imdb.png",
@@ -328,10 +339,43 @@ def _load_font(size: int):
     return ImageFont.load_default()
 
 
-def _fit_banner_font(text: str, *, max_width: int, preferred_size: int, min_size: int = 14):
+def _load_brand_font(size: int):
+    """Load Placeholdarr headline Sora (Bold). Falls back to overlay Space Grotesk."""
+    mods = _pillow()
+    if mods is None:
+        return None
+    ImageFont = mods[3]
+    if _BRAND_FONT_PATH.is_file():
+        try:
+            font = ImageFont.truetype(str(_BRAND_FONT_PATH), size=size)
+            try:
+                font.set_variation_by_name("Bold")
+            except Exception:
+                try:
+                    font.set_variation_by_axes([700])
+                except Exception:
+                    pass
+            return font
+        except OSError as exc:
+            logger.warning(
+                f"Bundled brand font failed to load ({_BRAND_FONT_PATH}): {exc}",
+                extra={"emoji_type": "warning"},
+            )
+    return _load_font(size)
+
+
+def _fit_banner_font(
+    text: str,
+    *,
+    max_width: int,
+    preferred_size: int,
+    min_size: int = 14,
+    load_font=None,
+):
     """Shrink font until ``text`` fits within ``max_width`` (with side padding)."""
+    loader = load_font or _load_font
     size = max(min_size, int(preferred_size))
-    font = _load_font(size)
+    font = loader(size)
     if font is None:
         return font
     pad = max(16, int(max_width * 0.06))
@@ -345,7 +389,7 @@ def _fit_banner_font(text: str, *, max_width: int, preferred_size: int, min_size
         if text_w <= limit:
             break
         size = max(min_size, size - 2)
-        font = _load_font(size)
+        font = loader(size)
     return font
 
 
@@ -1977,8 +2021,32 @@ def apply_overlay(
     return base
 
 
-def save_raw_poster_from_url(url: str | None, path: str, *, quality: int = 88) -> bool:
-    """Download remote art and save as JPEG without compositing."""
+def load_art_image_from_source(url: str | None, *, landscape: bool = False):
+    """Load RGBA art from a remote URL or the bundled branded fallback token."""
+    if is_branded_fallback_source_url(url):
+        img = load_branded_fallback_art(landscape=landscape)
+        if img is None:
+            return None
+        return img.convert("RGBA")
+    data = download_poster_bytes(url or "")
+    if not data:
+        return None
+    return load_image_from_bytes(data)
+
+
+def save_raw_poster_from_url(
+    url: str | None,
+    path: str,
+    *,
+    quality: int = 88,
+    landscape: bool = False,
+) -> bool:
+    """Download remote art (or load branded fallback) and save as JPEG without compositing."""
+    if is_branded_fallback_source_url(url):
+        img = load_branded_fallback_art(landscape=landscape)
+        if img is None:
+            return False
+        return save_jpeg(img, path, quality=quality)
     data = download_poster_bytes(url or "")
     if not data:
         return False
@@ -2019,10 +2087,7 @@ def composite_poster_from_url(
     if _pillow() is None:
         _log_pillow_missing_once()
         return None
-    data = download_poster_bytes(url or "")
-    if not data:
-        return None
-    img = load_image_from_bytes(data)
+    img = load_art_image_from_source(url, landscape=landscape)
     if img is None:
         return None
     return apply_overlay(
@@ -2219,3 +2284,133 @@ def save_jpeg(img, path: str, *, quality: int = 88) -> bool:
     except Exception as exc:
         logger.warning(f"Failed to write poster JPEG {path!r}: {exc}", extra={"emoji_type": "warning"})
         return False
+
+
+def branded_fallback_art_path(*, landscape: bool = False) -> Path:
+    """Bundled Placeholdarr fallback JPEG path (portrait poster or landscape thumb)."""
+    return _FALLBACK_THUMB_PATH if landscape else _FALLBACK_POSTER_PATH
+
+
+def branded_fallback_asset_stamp(*, landscape: bool = False) -> str:
+    """Content digest of the bundled fallback JPEG (and brand font when present)."""
+    parts: list[str] = []
+    art_digest = _asset_digest(branded_fallback_art_path(landscape=landscape))
+    if art_digest:
+        parts.append(art_digest)
+    font_digest = _asset_digest(_BRAND_FONT_PATH)
+    if font_digest:
+        parts.append(f"font:{font_digest}")
+    return ":".join(parts) if parts else "missing"
+
+
+def branded_fallback_source_url(*, landscape: bool = False) -> str:
+    """Meta ``source_url`` token for bundled branded fallback art (includes asset digest)."""
+    return f"{BRANDED_FALLBACK_SOURCE_URL}:{branded_fallback_asset_stamp(landscape=landscape)}"
+
+
+def is_branded_fallback_source_url(url: str | None) -> bool:
+    text = str(url or "").strip().lower()
+    return text == BRANDED_FALLBACK_SOURCE_URL or text.startswith(f"{BRANDED_FALLBACK_SOURCE_URL}:")
+
+
+def build_branded_fallback_art(*, landscape: bool = False):
+    """Compose a simple branded fallback: navy field, yellow logo, tertiary wordmark.
+
+    Used when no episode/movie source artwork can be resolved. Portrait matches
+    ``PORTRAIT_SIZE``; landscape matches ``LANDSCAPE_SIZE`` (episode thumbs).
+    """
+    mods = _pillow()
+    if mods is None:
+        _log_pillow_missing_once()
+        return None
+    Image, ImageDraw, _, ImageFont, ImageOps = mods
+    size = LANDSCAPE_SIZE if landscape else PORTRAIT_SIZE
+    canvas = Image.new("RGBA", size, BRAND_BLUE)
+    w, h = size
+    short = min(w, h)
+
+    logo = None
+    if _LOGO_PATH.is_file():
+        try:
+            logo = Image.open(_LOGO_PATH).convert("RGBA")
+            # Leave room for the wordmark under the mark.
+            max_logo = int(short * (0.42 if landscape else 0.46))
+            logo = ImageOps.contain(logo, (max_logo, max_logo), method=Image.Resampling.LANCZOS)
+        except Exception as exc:
+            logger.warning(f"Branded fallback logo load failed: {exc}", extra={"emoji_type": "warning"})
+            logo = None
+
+    label = BRAND_NAME
+    preferred = max(36, int(short * (0.055 if landscape else 0.06)))
+    font = _fit_banner_font(
+        label,
+        max_width=int(w * 0.78),
+        preferred_size=preferred,
+        load_font=_load_brand_font,
+    )
+    try:
+        bbox = font.getbbox(label)
+        text_w = max(1, int(bbox[2] - bbox[0]))
+        text_h = max(1, int(bbox[3] - bbox[1]))
+        text_top_bearing = int(bbox[1])
+    except Exception:
+        text_w = max(1, preferred * len(label) // 2)
+        text_h = preferred
+        text_top_bearing = 0
+
+    gap = max(18, int(short * 0.035))
+    stack_h = (logo.height if logo is not None else 0) + (gap if logo is not None else 0) + text_h
+    # Bias slightly above center so the stack reads balanced in tall posters.
+    stack_top = max(0, (h - stack_h) // 2 - int(h * (0.02 if landscape else 0.04)))
+
+    y = stack_top
+    if logo is not None:
+        lx = (w - logo.width) // 2
+        canvas.paste(logo, (lx, y), logo)
+        y += logo.height + gap
+
+    draw = ImageDraw.Draw(canvas)
+    tx = (w - text_w) // 2
+    ty = y - text_top_bearing
+    draw.text((tx, ty), label, font=font, fill=BRAND_NAME_COLOR)
+    return canvas.convert("RGB")
+
+
+def write_branded_fallback_assets(*, quality: int = 92) -> dict[str, bool]:
+    """Write bundled fallback JPEGs under ``services/assets/`` (portrait + landscape)."""
+    out: dict[str, bool] = {}
+    for landscape, path in ((False, _FALLBACK_POSTER_PATH), (True, _FALLBACK_THUMB_PATH)):
+        img = build_branded_fallback_art(landscape=landscape)
+        if img is None:
+            out[str(path.name)] = False
+            continue
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            img.save(str(path), format="JPEG", quality=quality, optimize=True)
+            out[str(path.name)] = True
+        except Exception as exc:
+            logger.warning(
+                f"Failed to write branded fallback {path.name!r}: {exc}",
+                extra={"emoji_type": "warning"},
+            )
+            out[str(path.name)] = False
+    return out
+
+
+def load_branded_fallback_art(*, landscape: bool = False):
+    """Load a bundled fallback JPEG, regenerating it in memory if the file is missing."""
+    mods = _pillow()
+    if mods is None:
+        _log_pillow_missing_once()
+        return None
+    Image = mods[0]
+    path = branded_fallback_art_path(landscape=landscape)
+    if path.is_file():
+        try:
+            return Image.open(path).convert("RGB")
+        except Exception as exc:
+            logger.warning(
+                f"Branded fallback read failed ({path.name}): {exc}",
+                extra={"emoji_type": "warning"},
+            )
+    return build_branded_fallback_art(landscape=landscape)

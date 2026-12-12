@@ -13,6 +13,7 @@ from core.logger import logger
 from services.poster_overlay import (
     COMPOSE_MODE,
     OVERLAY_META_FILENAME,
+    branded_fallback_source_url,
     coming_soon_banner_enabled,
     composite_poster_from_url,
     logo_asset_stamp,
@@ -232,6 +233,9 @@ def _normalize_outputs_map(raw: Any) -> dict[str, dict[str, Any]]:
                 overlay_text = str(value.get("overlay_text") or "").strip()
                 if overlay_text:
                     entry["overlay_text"] = overlay_text
+                preferred = _normalize_art_url(value.get("preferred_source_url"))
+                if preferred:
+                    entry["preferred_source_url"] = preferred
                 layers = _normalize_layers_stamp(value.get("layers"))
                 if layers is not None:
                     entry["layers"] = layers
@@ -405,14 +409,40 @@ def _season_poster_source(season: Any, series: Any) -> tuple[str, str]:
     return "", "none"
 
 
-def _episode_thumb_source(episode: Any, series: Any) -> tuple[str, str]:
+def _episode_thumb_candidates(episode: Any, series: Any) -> list[tuple[str, str]]:
+    """Ordered episode thumb sources: still → series fanart → branded fallback (#226)."""
+    candidates: list[tuple[str, str]] = []
     still_url = _normalize_art_url(getattr(episode, "sonarr_episode_still", None))
-    fanart_url = _normalize_art_url(getattr(series, "remote_fanart", None))
     if still_url:
-        return still_url, "still"
+        candidates.append((still_url, "still"))
+    fanart_url = _normalize_art_url(getattr(series, "remote_fanart", None))
     if fanart_url:
-        return fanart_url, "fanart"
-    return "", "none"
+        candidates.append((fanart_url, "fanart"))
+    candidates.append((branded_fallback_source_url(landscape=True), "branded_fallback"))
+    return candidates
+
+
+def _episode_thumb_source(episode: Any, series: Any) -> tuple[str, str]:
+    """Best preferred episode thumb source (first candidate; always includes branded)."""
+    return _episode_thumb_candidates(episode, series)[0]
+
+
+def _episode_thumb_stored_priority(
+    entry: dict[str, Any] | None,
+    candidates: list[tuple[str, str]],
+) -> int | None:
+    """Index of ``entry`` within ``candidates``, or None when it does not match."""
+    if not entry or not candidates:
+        return None
+    stored_url = _normalize_art_url(entry.get("source_url"))
+    stored_kind = str(entry.get("source_kind") or "").strip()
+    for idx, (url, kind) in enumerate(candidates):
+        if stored_kind and stored_kind == kind:
+            if not stored_url or stored_url == url:
+                return idx
+        elif not stored_kind and stored_url and stored_url == url:
+            return idx
+    return None
 
 
 def _output_entry(meta: dict | None, meta_key: str, *, legacy_source_url: str = "") -> dict[str, Any] | None:
@@ -453,6 +483,7 @@ def _write_meta(
     overlay_text: str | None = None,
     grayscale: bool | None = None,
     profile_key: str | None = None,
+    preferred_source_url: str | None = None,
 ) -> None:
     existing = _read_meta(meta_path) or {}
     outputs = _normalize_outputs_map(existing.get("outputs"))
@@ -464,6 +495,9 @@ def _write_meta(
     }
     if source_kind:
         entry["source_kind"] = source_kind
+    preferred = _normalize_art_url(preferred_source_url)
+    if preferred:
+        entry["preferred_source_url"] = preferred
     desired_text = _effective_overlay_text(mode, overlay_text)
     if desired_text:
         entry["overlay_text"] = desired_text
@@ -507,7 +541,8 @@ def _needs_regenerate(
     source_url = _normalize_art_url(source_url)
     if not source_url:
         return False
-    if not os.path.isfile(output_path):
+    # Missing, empty, or unreadable files always regenerate (#226).
+    if not _is_valid_art_file(output_path):
         return True
     meta_path = _meta_path_for_output(output_path)
     meta = _read_meta(meta_path)
@@ -619,7 +654,7 @@ def _save_image_to_path(
 ) -> bool:
     """Write JPEG using overlay mode (raw when off or compositing unavailable)."""
     if mode == "off" and layout_labels is None:
-        return save_raw_poster_from_url(url, output_path)
+        return save_raw_poster_from_url(url, output_path, landscape=landscape)
     img = composite_poster_from_url(
         url,
         mode if mode != "off" else COMPOSE_MODE,
@@ -633,7 +668,7 @@ def _save_image_to_path(
     )
     if img is not None:
         return save_jpeg(img, output_path)
-    return save_raw_poster_from_url(url, output_path)
+    return save_raw_poster_from_url(url, output_path, landscape=landscape)
 
 
 def _active_layout_kwargs(
@@ -661,6 +696,74 @@ def _active_layout_kwargs(
     if labels is not None and str(mode or "").strip().lower() == "off":
         effective_mode = COMPOSE_MODE
     return effective_mode, labels, tokens, cols, rows
+
+
+def _attempt_write_art_file(
+    output_path: str,
+    source_url: str | None,
+    *,
+    mode: str,
+    landscape: bool,
+    meta_key: str,
+    source_kind: str = "",
+    overlay_text: str | None = None,
+    layout_labels: list | None = None,
+    layout_tokens: dict | None = None,
+    layout_cols: int | None = None,
+    layout_rows: int | None = None,
+    grayscale: bool | None = None,
+    profile_key: str | None = None,
+    preferred_source_url: str | None = None,
+) -> bool:
+    """Download/composite ``source_url`` and write meta. Returns True on successful write."""
+    url = _normalize_art_url(source_url)
+    if not url:
+        return False
+    meta_path = _meta_path_for_output(output_path)
+    effective_mode, layout_labels, layout_tokens, layout_cols, layout_rows = _active_layout_kwargs(
+        mode=mode,
+        layout_labels=layout_labels,
+        layout_tokens=layout_tokens,
+        layout_cols=layout_cols,
+        layout_rows=layout_rows,
+    )
+    if not _save_image_to_path(
+        output_path,
+        url,
+        mode=effective_mode,
+        landscape=landscape,
+        overlay_text=overlay_text,
+        layout_labels=layout_labels,
+        layout_tokens=layout_tokens,
+        layout_cols=layout_cols,
+        layout_rows=layout_rows,
+        grayscale=grayscale,
+    ):
+        return False
+    _write_meta(
+        meta_path,
+        mode=effective_mode,
+        meta_key=meta_key,
+        source_url=url,
+        output_basename=os.path.basename(output_path),
+        source_kind=source_kind,
+        overlay_text=overlay_text,
+        grayscale=grayscale,
+        profile_key=profile_key,
+        preferred_source_url=preferred_source_url,
+    )
+    artifacts = [output_path, meta_path]
+    if meta_key == "series_poster":
+        _publish_series_folder_poster(output_path)
+        folder_copy = os.path.join(os.path.dirname(os.path.abspath(output_path)), SERIES_FOLDER_JPEG)
+        if os.path.isfile(folder_copy):
+            artifacts.append(folder_copy)
+    if effective_mode != "off" and meta_key in _GRID_META_KEYS:
+        grid_path = os.path.join(os.path.dirname(os.path.abspath(output_path)), POSTER_GRID_JPEG)
+        if write_library_grid_poster(os.path.dirname(output_path), url):
+            artifacts.append(grid_path)
+    _apply_art_file_permissions(output_path, *artifacts)
+    return True
 
 
 def _write_art_file(
@@ -712,42 +815,21 @@ def _write_art_file(
                     artifacts.append(grid_path)
         _apply_art_file_permissions(output_path, *artifacts)
         return False
-    if not _save_image_to_path(
+    return _attempt_write_art_file(
         output_path,
         url,
         mode=effective_mode,
         landscape=landscape,
+        meta_key=meta_key,
+        source_kind=source_kind,
         overlay_text=overlay_text,
         layout_labels=layout_labels,
         layout_tokens=layout_tokens,
         layout_cols=layout_cols,
         layout_rows=layout_rows,
         grayscale=grayscale,
-    ):
-        return False
-    _write_meta(
-        meta_path,
-        mode=effective_mode,
-        meta_key=meta_key,
-        source_url=url,
-        output_basename=os.path.basename(output_path),
-        source_kind=source_kind,
-        overlay_text=overlay_text,
-        grayscale=grayscale,
         profile_key=profile_key,
     )
-    artifacts = [output_path, meta_path]
-    if meta_key == "series_poster":
-        _publish_series_folder_poster(output_path)
-        folder_copy = os.path.join(os.path.dirname(os.path.abspath(output_path)), SERIES_FOLDER_JPEG)
-        if os.path.isfile(folder_copy):
-            artifacts.append(folder_copy)
-    if effective_mode != "off" and meta_key in _GRID_META_KEYS:
-        grid_path = os.path.join(os.path.dirname(os.path.abspath(output_path)), POSTER_GRID_JPEG)
-        if write_library_grid_poster(os.path.dirname(output_path), url):
-            artifacts.append(grid_path)
-    _apply_art_file_permissions(output_path, *artifacts)
-    return True
 
 
 def season_poster_filename(season_number: int) -> str:
@@ -1008,12 +1090,17 @@ def episode_still_art_needs_refresh(
     series: Any,
     media_path: str,
 ) -> bool:
-    """True when ``ensure_episode_still_art`` would rewrite the episode thumb."""
+    """True when ``ensure_episode_still_art`` would rewrite the episode thumb.
+
+    Retries higher-priority sources (still / fanart) when the on-disk thumb is a
+    lower fallback, including branded art (#226).
+    """
     mode = poster_overlay_mode()
     folder = os.path.dirname(os.path.abspath(media_path))
     thumb_name = episode_thumb_filename(media_path)
     thumb_path = os.path.join(folder, thumb_name)
-    still_url, kind = _episode_thumb_source(episode, series)
+    candidates = _episode_thumb_candidates(episode, series)
+    preferred_url, preferred_kind = candidates[0]
     overlay_text, coming_soon, cs_label = _movie_or_episode_banner_state(mode, episode=episode)
     layout_kw = _layout_compose_kwargs(
         "episode",
@@ -1023,15 +1110,45 @@ def episode_still_art_needs_refresh(
         season=season,
         episode=episode,
     )
-    return _needs_regenerate(
-        thumb_path,
+    meta_key = episode_thumb_meta_key(thumb_name)
+    regen_kw = dict(
         mode=mode,
-        source_url=still_url,
-        meta_key=episode_thumb_meta_key(thumb_name),
-        source_kind=kind,
+        meta_key=meta_key,
         overlay_text=overlay_text,
         grayscale=layout_kw.get("grayscale"),
         profile_key=layout_kw.get("profile_key"),
+    )
+    if not _is_valid_art_file(thumb_path):
+        return True
+    meta = _read_meta(_meta_path_for_output(thumb_path))
+    entry = _output_entry(meta, meta_key, legacy_source_url=str((meta or {}).get("source_url") or ""))
+    stored_idx = _episode_thumb_stored_priority(entry, candidates)
+    if stored_idx is None:
+        return _needs_regenerate(
+            thumb_path,
+            source_url=preferred_url,
+            source_kind=preferred_kind,
+            **regen_kw,
+        )
+    if stored_idx > 0:
+        # Higher-priority sources exist. Retry upgrade only when the preferred URL
+        # changed since we settled on this fallback (avoids re-hitting 403s every sync).
+        recorded_preferred = _normalize_art_url((entry or {}).get("preferred_source_url"))
+        if recorded_preferred and recorded_preferred == preferred_url:
+            stored_url = _normalize_art_url((entry or {}).get("source_url"))
+            stored_kind = str((entry or {}).get("source_kind") or "").strip()
+            return _needs_regenerate(
+                thumb_path,
+                source_url=stored_url,
+                source_kind=stored_kind,
+                **regen_kw,
+            )
+        return True
+    return _needs_regenerate(
+        thumb_path,
+        source_url=preferred_url,
+        source_kind=preferred_kind,
+        **regen_kw,
     )
 
 
@@ -1352,13 +1469,17 @@ def ensure_episode_still_art(
     series: Any,
     media_path: str,
 ) -> ArtResult:
-    """Write episode *-thumb.jpg beside the placeholder file."""
+    """Write episode *-thumb.jpg beside the placeholder file.
+
+    Tries still, then series fanart, then branded Placeholdarr art. A failed
+    download moves to the next source instead of leaving the thumb missing (#226).
+    """
     result = ArtResult()
     mode = poster_overlay_mode()
     folder = os.path.dirname(os.path.abspath(media_path))
     thumb_name = episode_thumb_filename(media_path)
     thumb_path = os.path.join(folder, thumb_name)
-    still_url, kind = _episode_thumb_source(episode, series)
+    candidates = _episode_thumb_candidates(episode, series)
     meta_key = episode_thumb_meta_key(thumb_name)
     overlay_text, coming_soon, cs_label = _movie_or_episode_banner_state(mode, episode=episode)
     layout_kw = _layout_compose_kwargs(
@@ -1369,22 +1490,81 @@ def ensure_episode_still_art(
         season=season,
         episode=episode,
     )
-    if _write_art_file(
-        thumb_path,
-        still_url,
+    layout_pass = {
+        k: layout_kw[k]
+        for k in ("layout_labels", "layout_tokens", "layout_cols", "layout_rows", "grayscale", "profile_key")
+    }
+    effective_mode, layout_labels, layout_tokens, layout_cols, layout_rows = _active_layout_kwargs(
         mode=mode,
-        landscape=True,
-        meta_key=meta_key,
-        source_kind=kind,
-        overlay_text=overlay_text,
-        **{
-            k: layout_kw[k]
-            for k in ("layout_labels", "layout_tokens", "layout_cols", "layout_rows", "grayscale", "profile_key")
-        },
-    ):
-        result.local_art.thumb = thumb_name
-        result.wrote_any = True
-        result.art_counts["episode"] = 1
+        layout_labels=layout_pass.get("layout_labels"),
+        layout_tokens=layout_pass.get("layout_tokens"),
+        layout_cols=layout_pass.get("layout_cols"),
+        layout_rows=layout_pass.get("layout_rows"),
+    )
+    if not episode_still_art_needs_refresh(episode, season, series, media_path):
+        return result
+
+    preferred_url = candidates[0][0]
+    for url, kind in candidates:
+        if not _needs_regenerate(
+            thumb_path,
+            mode=effective_mode,
+            source_url=url,
+            meta_key=meta_key,
+            source_kind=kind,
+            overlay_text=overlay_text,
+            grayscale=layout_pass.get("grayscale"),
+            profile_key=layout_pass.get("profile_key"),
+        ):
+            # Already current for this (lower) source after higher ones failed.
+            # Refresh preferred stamp when a newer preferred URL also failed, so the
+            # next sync does not keep re-hitting the same broken upgrade target.
+            remember_preferred = preferred_url if kind != candidates[0][1] else ""
+            meta = _read_meta(_meta_path_for_output(thumb_path))
+            entry = _output_entry(meta, meta_key, legacy_source_url=str((meta or {}).get("source_url") or ""))
+            recorded = _normalize_art_url((entry or {}).get("preferred_source_url"))
+            if remember_preferred and recorded != remember_preferred:
+                _write_meta(
+                    _meta_path_for_output(thumb_path),
+                    mode=effective_mode,
+                    meta_key=meta_key,
+                    source_url=url,
+                    output_basename=os.path.basename(thumb_path),
+                    source_kind=kind,
+                    overlay_text=overlay_text,
+                    grayscale=layout_pass.get("grayscale"),
+                    profile_key=layout_pass.get("profile_key"),
+                    preferred_source_url=remember_preferred,
+                )
+            return result
+        # Remember the top preferred URL when settling on a lower fallback so later
+        # reconciles skip re-fetching the same broken still/fanart (#226).
+        remember_preferred = preferred_url if kind != candidates[0][1] else None
+        if _attempt_write_art_file(
+            thumb_path,
+            url,
+            mode=effective_mode,
+            landscape=True,
+            meta_key=meta_key,
+            source_kind=kind,
+            overlay_text=overlay_text,
+            layout_labels=layout_labels,
+            layout_tokens=layout_tokens,
+            layout_cols=layout_cols,
+            layout_rows=layout_rows,
+            grayscale=layout_pass.get("grayscale"),
+            profile_key=layout_pass.get("profile_key"),
+            preferred_source_url=remember_preferred,
+        ):
+            result.local_art.thumb = thumb_name
+            result.wrote_any = True
+            result.art_counts["episode"] = 1
+            if kind != "still":
+                logger.info(
+                    f"Episode thumb used {kind} fallback for {thumb_name!r}",
+                    extra={"emoji_type": "info"},
+                )
+            return result
     return result
 
 
