@@ -7,16 +7,68 @@ from typing import Any
 # Single path component limit on common Linux filesystems (UTF-8 bytes).
 PATH_COMPONENT_MAX_BYTES = 255
 
+# Longest derived sidecar suffix relative to the media stem (without ``.mp4``).
+# ``episode_thumb_filename`` builds ``{stem}-thumb.jpg``; that is 6 bytes longer
+# than ``{stem}.mp4``, so truncation must reserve this budget or thumbs hit ENAMETOOLONG.
+PLACEHOLDER_THUMB_SUFFIX = "-thumb.jpg"
+
+# Plex treats hyphen/underscore-glued split tokens (e.g. ``Title-pt1``) as multi-part
+# stacks and fails local thumb association. Spaced forms (``Title pt1``, ``Pt.1``) are
+# fine. Only rewrite separators *before* the keyword; never between keyword and digits
+# so known-good ``Pt.1`` stays intact. See #227.
+PLEX_SPLIT_KEYWORDS = ("cd", "disc", "disk", "dvd", "part", "pt")
+_PLEX_SPLIT_GLUE_RE = re.compile(
+    r"(?i)[-_]+(?=(?:cd|disc|disk|dvd|part|pt)\d+\b)"
+)
+
 _RESERVED_RE = re.compile(r'[<>:"/\\|?*]')
 _WS_RE = re.compile(r"\s+")
 
 
 def sanitize_media_name(value: str | None) -> str:
-    text = (value or "unknown").strip()
+    text = clean_media_name(value)
+    return text or "unknown"
+
+
+def clean_media_name(value: str | None) -> str:
+    """Sanitize a path segment without substituting a fallback for empty results."""
+    text = (value or "").strip()
     text = _RESERVED_RE.sub("", text)
     text = _WS_RE.sub(" ", text).strip()
     text = text.lstrip(".")
-    return text or "unknown"
+    return text
+
+
+def neutralize_plex_split_tokens(text: str | None) -> str:
+    """Respace hyphen/underscore glued Plex split tokens anywhere in the text (#227).
+
+    ``Title-pt1`` / ``Title_pt1`` become ``Title pt1``. ``Pt.1`` and ``Title pt1``
+    are unchanged. Idempotent.
+    """
+    value = text or ""
+    while True:
+        updated = _PLEX_SPLIT_GLUE_RE.sub(" ", value)
+        updated = _WS_RE.sub(" ", updated).strip()
+        if updated == value:
+            return updated
+        value = updated
+
+
+def media_file_basename(stem: str, *, ext: str = ".mp4") -> str:
+    """Build a media basename that fits with room for ``{stem}-thumb.jpg`` (#227)."""
+    prefix = (stem or "").strip() or "unknown"
+    prefix = neutralize_plex_split_tokens(prefix) or "unknown"
+    if not ext.startswith("."):
+        ext = f".{ext}"
+    # Fit as if the thumb name were the final component, then swap the thumb
+    # suffix for the media extension so both stay within PATH_COMPONENT_MAX_BYTES.
+    fitted_thumb = fit_segment_with_suffix(prefix, PLACEHOLDER_THUMB_SUFFIX)
+    if not fitted_thumb.endswith(PLACEHOLDER_THUMB_SUFFIX):
+        return fit_segment_with_suffix("unknown", ext)
+    media_stem = fitted_thumb[: -len(PLACEHOLDER_THUMB_SUFFIX)].rstrip(" .")
+    # Truncation can cut mid-token; neutralize again on the final stem.
+    media_stem = neutralize_plex_split_tokens(media_stem) or "unknown"
+    return f"{media_stem}{ext}"
 
 
 def truncate_utf8_bytes(text: str, max_bytes: int) -> str:
@@ -55,7 +107,8 @@ def fit_segment_with_suffix(
     if suffix_bytes >= max_bytes:
         return fit_utf8_segment(suffix, max_bytes=max_bytes)
     max_prefix_bytes = max_bytes - suffix_bytes
-    return truncate_utf8_bytes(prefix, max_prefix_bytes) + suffix
+    truncated = truncate_utf8_bytes(prefix, max_prefix_bytes).rstrip(" .")
+    return truncated + suffix
 
 
 def fit_basename(filename: str, *, max_bytes: int = PATH_COMPONENT_MAX_BYTES) -> str:
@@ -92,9 +145,9 @@ def series_folder_segment(title: str | None, year: Any, tvdb_or_id: Any) -> str:
 
 
 def movie_file_basename(title: str | None, year: Any) -> str:
-    clean = sanitize_media_name(title)
+    clean = neutralize_plex_split_tokens(sanitize_media_name(title))
     year_part = f" ({year})" if year else ""
-    return fit_basename(f"{clean}{year_part}.mp4")
+    return media_file_basename(f"{clean}{year_part}")
 
 
 def episode_file_basename(
@@ -104,8 +157,13 @@ def episode_file_basename(
     episode_number: int,
     episode_title: str | None,
 ) -> str:
-    series = sanitize_media_name(series_title)
-    episode = sanitize_media_name(episode_title)
+    series = neutralize_plex_split_tokens(sanitize_media_name(series_title))
+    episode = neutralize_plex_split_tokens(clean_media_name(episode_title))
     year_part = f" ({year})" if year else ""
     seasonal = f"s{int(season_number):02d}e{int(episode_number):02d}"
-    return fit_basename(f"{series}{year_part} - {seasonal} - {episode}.mp4")
+    if episode:
+        stem = f"{series}{year_part} - {seasonal} - {episode}"
+    else:
+        # Avoid a dangling " - " when the title sanitizes to empty (#227 review).
+        stem = f"{series}{year_part} - {seasonal}"
+    return media_file_basename(stem)
