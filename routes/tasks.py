@@ -31,6 +31,7 @@ from services.task_run_history import (
     abandon_orphaned_working_task_runs,
     abandon_task_run,
     get_working_run,
+    get_working_run_for_status,
     latest_finished_run,
     list_recent_runs,
     maybe_prune_old_task_runs,
@@ -45,6 +46,7 @@ TASK_LABELS = {
     "calendar_sync": "Calendar sync",
     "calendar_only": "Calendar sync",  # legacy task_key alias
     "placeholder_refresh": "Metadata & art refresh",
+    "art_refresh": "Art refresh",
     "collections_sync": "Collections sync",
     "watchlist_sync": "Watchlist sync",
 }
@@ -245,7 +247,7 @@ async def tasks_status():
     """
 
     def _load() -> dict[str, Any]:
-        working = get_working_run()
+        working = get_working_run_for_status()
         if not working:
             return {"working": False, "run": None}
         return {"working": True, "run": _serialize_run(working)}

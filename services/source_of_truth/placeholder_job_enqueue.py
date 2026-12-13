@@ -148,6 +148,11 @@ def enqueue_batched_placeholder_job(
     from services.source_of_truth.job_priority import default_priority_for
 
     job_priority = default_priority_for(job_type)
+    if isinstance(payload_extras, dict) and payload_extras.get("job_priority") is not None:
+        try:
+            job_priority = int(payload_extras.get("job_priority"))
+        except Exception:
+            pass
     stamp_batches = bool(
         isinstance(payload_extras, dict)
         and (payload_extras.get("art_backfill_run_id") or payload_extras.get("nfo_backfill_run_id"))
@@ -169,6 +174,7 @@ def enqueue_batched_placeholder_job(
         ids_remaining = ids_remaining[batch_size:]
         extras_for_payload = dict(payload_extras or {})
         extras_for_payload.pop("batch_index_base", None)
+        extras_for_payload.pop("job_priority", None)
         payload: dict[str, Any] = {"placeholder_ids": chunk, **extras_for_payload}
         if include_player_metadata_refresh:
             payload["player_metadata_refresh"] = _placeholder_player_merge_flag(

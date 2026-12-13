@@ -897,16 +897,16 @@ def _try_complete_task_runs_after_job_commit(
     raw_tid = payload.get("full_sync_task_run_id") or payload.get("art_backfill_task_run_id")
     if raw_tid is not None:
         try:
-            from services.task_run_phases import try_complete_full_sync_task_run
+            from services.task_run_phases import try_complete_linked_task_run
 
-            try_complete_full_sync_task_run(
+            try_complete_linked_task_run(
                 int(raw_tid),
                 failed=bool(failed),
                 error_message=str(error_message or "") or None,
             )
         except Exception as exc:
             logger.debug(
-                f"full_sync completion check after job_id={descriptor.id} skipped: {exc}",
+                f"linked task completion check after job_id={descriptor.id} skipped: {exc}",
                 extra={"emoji_type": "debug"},
             )
     raw_refresh_tid = payload.get("placeholder_refresh_task_run_id")

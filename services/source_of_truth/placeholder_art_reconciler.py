@@ -487,6 +487,7 @@ def _art_needs_for_resolved(
     seasons_for_series: list[Season] | None,
     movie_need_cache: dict[int, bool] | None = None,
     series_need_cache: dict[int, bool] | None = None,
+    art_ctx=None,
 ) -> bool:
     """Same gate as write-time ``_needs_regenerate``; optional per-movie/series memo maps."""
     if not bool(getattr(placeholder, "has_placeholder", False)):
@@ -503,7 +504,7 @@ def _art_needs_for_resolved(
         mid = int(movie.id)
         if movie_need_cache is not None and mid in movie_need_cache:
             return movie_need_cache[mid]
-        needed = movie_art_needs_refresh(movie, path)
+        needed = movie_art_needs_refresh(movie, path, art_ctx=art_ctx)
         if movie_need_cache is not None:
             movie_need_cache[mid] = needed
         return needed
@@ -524,6 +525,7 @@ def _art_needs_for_resolved(
             series,
             series_folder=series_folder,
             seasons=seasons_for_series,
+            art_ctx=art_ctx,
         )
         if series_need_cache is not None:
             series_need_cache[sid] = series_needed
@@ -534,7 +536,7 @@ def _art_needs_for_resolved(
         return False
     if not art_scope_writes_episode_stills(scope, getattr(placeholder, "display_status", None)):
         return False
-    return episode_still_art_needs_refresh(episode, season, series, path)
+    return episode_still_art_needs_refresh(episode, season, series, path, art_ctx=art_ctx)
 
 
 def _bulk_art_determination_lookups(
@@ -661,6 +663,7 @@ def determine_art_refresh_ids(
     ``on_progress(scanned, total, needed_so_far)`` is optional; called at start, on a
     throttle (~5s / 50 ids), and at completion.
     """
+    from services.art_determine_context import build_art_determine_context
     from services.source_of_truth.placeholder_job_enqueue import normalize_placeholder_ids
 
     ids = normalize_placeholder_ids(placeholder_ids)
@@ -687,6 +690,7 @@ def determine_art_refresh_ids(
     movies, episodes, seasons, series_by_id, seasons_by_series = _bulk_art_determination_lookups(
         session, list(by_id.values())
     )
+    art_ctx = build_art_determine_context(session, list(by_id.values()))
     movie_need_cache: dict[int, bool] = {}
     series_need_cache: dict[int, bool] = {}
     scope = str(art_scope or "all").strip().lower() or "all"
@@ -733,6 +737,7 @@ def determine_art_refresh_ids(
                 seasons_for_series=seasons_for_series,
                 movie_need_cache=movie_need_cache,
                 series_need_cache=series_need_cache,
+                art_ctx=art_ctx,
             ):
                 out.append(int(pid))
         except Exception as exc:
@@ -755,6 +760,10 @@ def determine_art_refresh_ids(
             on_progress(total, total, len(out))
         except Exception:
             pass
+    try:
+        art_ctx.log_summary(scanned=total, needed=len(out), candidates=total)
+    except Exception:
+        pass
     return out
 
 
@@ -886,11 +895,126 @@ def enqueue_art_refresh_for_calendar_date_changes(
     return enqueue_placeholder_art_refresh(unique, session=session)
 
 
+def adopt_orphaned_calendar_art_jobs(
+    *,
+    art_task_run_id: int,
+    art_run_id: str,
+    session=None,
+    job_priority: int | None = None,
+) -> dict[str, Any]:
+    """Retarget PENDING calendar-linked art jobs onto a working Art refresh sibling.
+
+    Older calendar runs left ``placeholder_art_refresh`` jobs pointed at finished
+    ``calendar_sync`` task rows. Workers drain those first (same priority, lower
+    ids), so the sibling stays QUEUED with no live progress. Move the backlog onto
+    the sibling wave and bump priority so Updating can advance.
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from services.source_of_truth.job_priority import PRIORITY_INTERACTIVE
+    from services.postgres.models import ScheduledTaskRun
+
+    owns_session = session is None
+    sess = session or get_session()
+    adopted_jobs = 0
+    adopted_placeholders = 0
+    try:
+        pending = (
+            sess.query(Job)
+            .filter(Job.job_type == PLACEHOLDER_ART_REFRESH_JOB_TYPE, Job.status == "PENDING")
+            .order_by(Job.id.asc())
+            .with_for_update(skip_locked=True)
+            .all()
+        )
+        if not pending:
+            return {"ok": True, "adopted_jobs": 0, "adopted_placeholders": 0}
+
+        parent_ids: set[int] = set()
+        for job in pending:
+            payload = job.payload if isinstance(job.payload, dict) else {}
+            raw = payload.get(FULL_SYNC_TASK_RUN_ID_KEY) or payload.get(ART_BACKFILL_TASK_RUN_ID_KEY)
+            try:
+                tid = int(raw) if raw is not None else None
+            except Exception:
+                tid = None
+            if tid is not None and tid != int(art_task_run_id):
+                parent_ids.add(tid)
+
+        finished_calendar_ids: set[int] = set()
+        if parent_ids:
+            rows = (
+                sess.query(ScheduledTaskRun.id, ScheduledTaskRun.task_key, ScheduledTaskRun.status)
+                .filter(ScheduledTaskRun.id.in_(sorted(parent_ids)))
+                .all()
+            )
+            for row in rows:
+                key = str(row.task_key or "").strip().lower()
+                status = str(row.status or "").strip().lower()
+                if key in {"calendar_sync", "calendar_only"} and status != "working":
+                    finished_calendar_ids.add(int(row.id))
+
+        if not finished_calendar_ids:
+            return {"ok": True, "adopted_jobs": 0, "adopted_placeholders": 0}
+
+        now = datetime.now(timezone.utc)
+        priority = int(job_priority) if job_priority is not None else PRIORITY_INTERACTIVE
+        for job in pending:
+            payload = dict(job.payload) if isinstance(job.payload, dict) else {}
+            raw = payload.get(FULL_SYNC_TASK_RUN_ID_KEY) or payload.get(ART_BACKFILL_TASK_RUN_ID_KEY)
+            try:
+                tid = int(raw) if raw is not None else None
+            except Exception:
+                tid = None
+            if tid not in finished_calendar_ids:
+                continue
+            ids = payload.get("placeholder_ids") or []
+            payload[FULL_SYNC_TASK_RUN_ID_KEY] = int(art_task_run_id)
+            payload[ART_BACKFILL_TASK_RUN_ID_KEY] = int(art_task_run_id)
+            payload[ART_BACKFILL_RUN_ID_KEY] = str(art_run_id)
+            payload[ART_BACKFILL_REFRESH_ON_COMPLETION_KEY] = False
+            payload["art_backfill_source"] = str(
+                payload.get("art_backfill_source") or "calendar_sync:adopted"
+            )
+            job.payload = payload
+            flag_modified(job, "payload")
+            job.priority = priority
+            job.run_after = now
+            job.updated_at = now
+            sess.add(job)
+            adopted_jobs += 1
+            adopted_placeholders += len(ids) if isinstance(ids, list) else 0
+
+        if adopted_jobs:
+            sess.commit()
+        return {
+            "ok": True,
+            "adopted_jobs": adopted_jobs,
+            "adopted_placeholders": adopted_placeholders,
+        }
+    except Exception as exc:
+        try:
+            sess.rollback()
+        except Exception:
+            pass
+        logger.warning(
+            f"adopt orphaned calendar art jobs failed: {exc}",
+            extra={"emoji_type": "warning"},
+        )
+        return {"ok": False, "reason": str(exc), "adopted_jobs": 0, "adopted_placeholders": 0}
+    finally:
+        if owns_session:
+            try:
+                sess.close()
+            except Exception:
+                pass
+
+
 def enqueue_art_refresh_for_calendar_coming_soon(
     *,
     status_changed_placeholder_ids: list[int] | set[int] | None = None,
     source: str = "calendar_sync",
     task_run_id: int | None = None,
+    on_progress=None,
 ) -> dict:
     """Rebake Coming Soon / New Ep. posters whose overlay label or profile stamp is stale.
 
@@ -902,6 +1026,10 @@ def enqueue_art_refresh_for_calendar_coming_soon(
     placeholders whose calendar status/reason just changed. Determination uses
     ``art_scope="all"`` so episode thumbs exiting Coming Soon stay eligible; the job
     skips a second determination and writes with ``all`` still rules for those ids.
+
+    ``on_progress(scanned, total, needed_so_far)`` is optional (calendar sync uses it for
+    the Coming Soon art phase). When omitted and ``task_run_id`` is set, progress is
+    published via the art determination live path (full sync).
     """
     session = get_session()
     try:
@@ -920,12 +1048,42 @@ def enqueue_art_refresh_for_calendar_coming_soon(
                 "source": source,
                 "art_scope": "coming_soon_and_tv",
             }
+
+        def _progress(scanned: int, total: int, needed: int) -> None:
+            logger.info(
+                f"Coming Soon art determine: scanned={scanned}/{total} needed={needed}",
+                extra={"emoji_type": "info"},
+            )
+            if callable(on_progress):
+                try:
+                    on_progress(scanned, total, needed)
+                except Exception:
+                    pass
+                return
+            if task_run_id is None:
+                return
+            try:
+                from services.task_live_progress import publish_art_determination_live
+
+                publish_art_determination_live(
+                    int(task_run_id),
+                    scanned=int(scanned),
+                    total=int(total),
+                    needed=int(needed),
+                )
+            except Exception as exc:
+                logger.debug(
+                    f"Coming Soon art determination live publish skipped: {exc}",
+                    extra={"emoji_type": "debug"},
+                )
+
         # Determine with ``all`` so episode thumbs that just left Coming Soon
         # (status_changed) are not vetoed by the coming_soon_and_tv still gate.
         needed = determine_art_refresh_ids(
             session,
             sorted(candidates),
             art_scope="all",
+            on_progress=_progress,
         )
         if not needed:
             return {
@@ -937,31 +1095,147 @@ def enqueue_art_refresh_for_calendar_coming_soon(
                 "art_scope": "coming_soon_and_tv",
                 "candidates": len(candidates),
             }
+
+        # Calendar sync: enqueue onto a sibling art_refresh task run so Updating
+        # progress does not rewrite the finished calendar row. Full sync keeps
+        # art live merged into the parent pipeline task.
+        from services.task_run_phases import _task_run_key
+
+        parent_key = _task_run_key(int(task_run_id)) if task_run_id is not None else ""
+        use_sibling = parent_key in {"calendar_sync", "calendar_only"}
+        art_task_run_id: int | None = int(task_run_id) if task_run_id is not None else None
+        reused_sibling = False
+        if use_sibling:
+            from services.task_run_phases import ensure_art_refresh_follow_up_task_run
+
+            art_task_run_id, reused_sibling = ensure_art_refresh_follow_up_task_run(
+                parent_task_run_id=int(task_run_id) if task_run_id is not None else None,
+                source=source,
+                trigger="follow_up",
+            )
+
+        art_run_id = uuid.uuid4().hex
+        batch_index_base = 0
+        reuse_art_wave = False
+        if art_task_run_id is not None:
+            try:
+                from services.task_run_phases import _load_summary
+
+                summary = _load_summary(int(art_task_run_id))
+                art = summary.get("art_backfill") if isinstance(summary.get("art_backfill"), dict) else {}
+                existing_id = str(art.get("run_id") or "").strip()
+                if existing_id and str(art.get("status") or "").strip().lower() == "working":
+                    art_run_id = existing_id
+                    batch_index_base = max(0, int(art.get("batch_count") or 0))
+                    reuse_art_wave = True
+            except Exception as exc:
+                logger.debug(
+                    f"calendar Coming Soon art wave reuse skipped: {exc}",
+                    extra={"emoji_type": "debug"},
+                )
+
         # Job payload uses ``all`` for write-time stills (CS-exit thumbs). Candidate
         # set was already narrowed; skip a second determination that would re-apply
         # the coming_soon_and_tv still filter and drop those ids.
+        from services.source_of_truth.job_priority import PRIORITY_INTERACTIVE
+
         extras: dict[str, Any] = {
             "art_backfill_source": source,
             "art_scope": "all",
             "coming_soon_only": False,
+            ART_BACKFILL_RUN_ID_KEY: art_run_id,
+            ART_BACKFILL_REFRESH_ON_COMPLETION_KEY: False,
+            "batch_index_base": int(batch_index_base),
         }
-        if task_run_id is not None:
-            tid = int(task_run_id)
+        # Jump ahead of leftover calendar-linked art batches so sibling Updating moves.
+        if use_sibling:
+            extras["job_priority"] = PRIORITY_INTERACTIVE
+        if art_task_run_id is not None:
+            tid = int(art_task_run_id)
             extras[FULL_SYNC_TASK_RUN_ID_KEY] = tid
             extras[ART_BACKFILL_TASK_RUN_ID_KEY] = tid
         out = enqueue_placeholder_art_refresh(
             needed,
             session=session,
-            merge_into_pending=False,
+            # When attaching to an existing sibling wave, merge into pending jobs
+            # so overlapping calendar runs do not stack duplicate queues.
+            merge_into_pending=bool(use_sibling and reused_sibling),
             payload_extras=extras,
             skip_determination=True,
         )
-        batch_count = int(out.get("jobs_created") or 0)
+        new_batch_count = int(out.get("jobs_created") or 0)
+        new_queued_count = int(out.get("placeholder_count") or len(needed))
+        adopted: dict[str, Any] = {"adopted_jobs": 0, "adopted_placeholders": 0}
+        if use_sibling and art_task_run_id is not None and out.get("ok"):
+            adopted = adopt_orphaned_calendar_art_jobs(
+                art_task_run_id=int(art_task_run_id),
+                art_run_id=art_run_id,
+                session=session,
+                job_priority=PRIORITY_INTERACTIVE,
+            )
+        adopted_jobs = int(adopted.get("adopted_jobs") or 0)
+        adopted_placeholders = int(adopted.get("adopted_placeholders") or 0)
+        if art_task_run_id is not None and out.get("ok") and (
+            new_batch_count > 0 or new_queued_count > 0 or adopted_jobs > 0
+        ):
+            try:
+                from services.task_live_progress import (
+                    publish_art_refresh_live,
+                    seed_art_refresh_live_phases,
+                )
+                from services.task_run_phases import (
+                    begin_art_backfill_phase,
+                    note_art_backfill_jobs_enqueued,
+                )
+
+                seed_art_refresh_live_phases(
+                    int(art_task_run_id),
+                    skip_determination=True,
+                    determination_skip_reason="Skipped (Coming Soon art already determined)",
+                )
+                if reuse_art_wave:
+                    note_art_backfill_jobs_enqueued(
+                        int(art_task_run_id),
+                        art_run_id=art_run_id,
+                        placeholder_count=new_queued_count + adopted_placeholders,
+                        batch_count=new_batch_count + adopted_jobs,
+                        source=source,
+                    )
+                else:
+                    begin_art_backfill_phase(
+                        int(art_task_run_id),
+                        art_run_id=art_run_id,
+                        placeholder_count=new_queued_count,
+                        batch_count=new_batch_count,
+                        source=source,
+                        determination_skipped=True,
+                    )
+                    if adopted_jobs > 0 or adopted_placeholders > 0:
+                        note_art_backfill_jobs_enqueued(
+                            int(art_task_run_id),
+                            art_run_id=art_run_id,
+                            placeholder_count=adopted_placeholders,
+                            batch_count=adopted_jobs,
+                            source=source,
+                        )
+                publish_art_refresh_live(int(art_task_run_id), replace_active_units=True)
+            except Exception as exc:
+                logger.debug(
+                    f"calendar Coming Soon art follow-up live seed skipped: {exc}",
+                    extra={"emoji_type": "debug"},
+                )
         out["art_scope"] = "coming_soon_and_tv"
         out["candidates"] = len(candidates)
         out["needed"] = len(needed)
-        out["enqueued"] = bool(out.get("ok")) and batch_count > 0
+        out["enqueued"] = bool(out.get("ok")) and new_batch_count > 0
         out["source"] = source
+        out["art_backfill_run_id"] = art_run_id
+        out["batch_count"] = new_batch_count
+        out["adopted_jobs"] = adopted_jobs
+        out["adopted_placeholders"] = adopted_placeholders
+        if art_task_run_id is not None:
+            out["art_refresh_task_run_id"] = int(art_task_run_id)
+            out["art_refresh_task_reused"] = bool(reused_sibling)
         return out
     finally:
         session.close()

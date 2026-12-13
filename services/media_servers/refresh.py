@@ -41,7 +41,8 @@ def refresh_players_after_local_art_rewrite(
     """Item-level metadata refresh so players re-read rewritten local posters.
 
     Path-scoped ``/refresh?path=`` scans do not reliably update Plex poster art;
-    a per-item metadata refresh is required (same as Refresh Metadata in the UI).
+    a per-item metadata refresh with ``force=1`` is required so Plex does not skip
+    items it still considers up to date after an on-disk poster rewrite.
     """
     if getattr(settings, "REFRESH_TRIGGER_SUPPRESSED", False):
         logger.debug("Local-art player refresh suppressed by global sync flag.")
@@ -80,7 +81,7 @@ def refresh_players_after_local_art_rewrite(
 def _refresh_plex_rating_key(rating_key: str) -> bool | None:
     if not rating_key:
         return None
-    result = refresh_plex_item_metadata(rating_key)
+    result = refresh_plex_item_metadata(rating_key, force_refresh_metadata=True)
     if result == "ok":
         return True
     if result in {"failed", "not_found"}:

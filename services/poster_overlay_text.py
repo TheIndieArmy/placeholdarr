@@ -125,13 +125,24 @@ def next_unaired_episode_air_date(
     series_id: int,
     season_id: int | None = None,
     now_date: date | None = None,
+    art_ctx=None,
 ) -> date | None:
     """Earliest future (or today) air date among episodes that do not yet have a file."""
+    import time
+
     from services.postgres.db import session_scope
     from services.postgres.models import Episode, Season
 
     today = now_date or local_today()
+    if art_ctx is not None:
+        cached, hit = art_ctx.next_air(
+            series_id=int(series_id),
+            season_id=int(season_id) if season_id is not None else None,
+        )
+        if hit:
+            return cached
     try:
+        t0 = time.monotonic()
         with session_scope() as session:
             q = (
                 session.query(Episode.air_date)
@@ -148,6 +159,8 @@ def next_unaired_episode_air_date(
             if season_id is not None:
                 q = q.filter(Episode.season_id == int(season_id))
             row = q.order_by(Episode.air_date.asc()).first()
+            if art_ctx is not None:
+                art_ctx.note_next_air_fallback(time.monotonic() - t0)
             if not row:
                 return None
             return _coerce_date(row[0])
@@ -160,6 +173,7 @@ def resolve_series_new_ep_label(
     *,
     season: Any | None = None,
     now_date: date | None = None,
+    art_ctx=None,
 ) -> str | None:
     """New Ep. banner for a series or season poster from the next unaired episode."""
     series_id = getattr(series, "id", None)
@@ -169,7 +183,8 @@ def resolve_series_new_ep_label(
     air = next_unaired_episode_air_date(
         series_id=int(series_id),
         season_id=int(season_id) if season_id is not None else None,
-        now_date=now_date,
+        now_date=now_date if now_date is not None else (getattr(art_ctx, "today", None) if art_ctx else None),
+        art_ctx=art_ctx,
     )
     return new_ep_overlay_label(air)
 
@@ -240,14 +255,25 @@ def lookup_active_placeholder_display_status(
     *,
     movie_id: int | None = None,
     episode_id: int | None = None,
+    art_ctx=None,
 ) -> str | None:
     """Return ``display_status`` for the active placeholder row, if any."""
+    import time
+
     if movie_id is None and episode_id is None:
         return None
+    if art_ctx is not None:
+        if movie_id is not None:
+            status, hit = art_ctx.movie_display_status(int(movie_id))
+        else:
+            status, hit = art_ctx.episode_display_status(int(episode_id))
+        if hit:
+            return status
     try:
         from services.postgres.db import session_scope
         from services.postgres.models import Placeholder
 
+        t0 = time.monotonic()
         with session_scope() as session:
             q = session.query(Placeholder).filter(Placeholder.has_placeholder == True)  # noqa: E712
             if movie_id is not None:
@@ -255,6 +281,8 @@ def lookup_active_placeholder_display_status(
             else:
                 q = q.filter(Placeholder.episode_id == int(episode_id))
             row = q.order_by(Placeholder.id.desc()).first()
+            if art_ctx is not None:
+                art_ctx.note_status_fallback(time.monotonic() - t0)
             if row is None:
                 return None
             status = getattr(row, "display_status", None)

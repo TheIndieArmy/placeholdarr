@@ -1194,6 +1194,22 @@ def run_calendar_only_maintenance(*, trigger: TaskTrigger = "manual") -> dict[st
         )
 
         phases.begin("coming_soon_art", "Coming Soon art")
+
+        def _on_cs_art_progress(scanned: int, total: int, needed: int) -> None:
+            phases.progress(
+                "coming_soon_art",
+                done=int(scanned or 0),
+                total=max(int(total or 0), 1),
+                unit_label="placeholders",
+                metrics=[
+                    {
+                        "label": "Scanned",
+                        "value": f"{int(scanned or 0)} / {int(total or 0)}",
+                    },
+                    {"label": "Needs refresh", "value": int(needed or 0)},
+                ],
+            )
+
         try:
             from services.source_of_truth.placeholder_art_reconciler import (
                 enqueue_art_refresh_for_calendar_coming_soon,
@@ -1205,6 +1221,7 @@ def run_calendar_only_maintenance(*, trigger: TaskTrigger = "manual") -> dict[st
                 status_changed_placeholder_ids=changed_ids,
                 source=f"calendar_sync:{trigger}",
                 task_run_id=int(task_run_id) if task_run_id is not None else None,
+                on_progress=_on_cs_art_progress,
             )
             result["coming_soon_art"] = art_out if isinstance(art_out, dict) else {}
         except Exception as art_exc:
@@ -1216,12 +1233,30 @@ def run_calendar_only_maintenance(*, trigger: TaskTrigger = "manual") -> dict[st
         art_summary = result.get("coming_soon_art") if isinstance(result.get("coming_soon_art"), dict) else {}
         art_needed = int(art_summary.get("needed") or art_summary.get("placeholder_count") or 0)
         art_candidates = int(art_summary.get("candidates") or 0)
+        art_scanned = art_candidates if art_candidates > 0 else int(art_summary.get("scanned") or 0)
+        art_follow_up = art_summary.get("art_refresh_task_run_id")
+        coming_soon_metrics = [
+            {
+                "label": "Scanned",
+                "value": f"{art_scanned} / {art_candidates}" if art_candidates else "0 / 0",
+            },
+            {"label": "Needs refresh", "value": art_needed},
+            {
+                "label": "Enqueued",
+                "value": "yes" if art_summary.get("enqueued") else "no",
+            },
+        ]
+        if art_follow_up is not None:
+            coming_soon_metrics.append(
+                {"label": "Art refresh task", "value": int(art_follow_up)}
+            )
         phases.end(
             "coming_soon_art",
             status="skipped" if art_summary.get("reason") in {"no_candidates", "up_to_date"} else "done",
-            done=art_needed,
-            total=art_candidates or art_needed,
-            unit_label="posters",
+            metrics=coming_soon_metrics,
+            done=art_scanned if art_candidates else art_needed,
+            total=art_candidates or max(art_needed, 1),
+            unit_label="placeholders",
         )
 
         finish_task_run(task_run_id, status="done", summary=result)

@@ -200,16 +200,17 @@ def fail_claimed_job_for_watchdog(
         try:
             raw_full = payload.get("full_sync_task_run_id") or payload.get("art_backfill_task_run_id")
             if raw_full is not None:
-                from services.task_run_phases import try_complete_full_sync_task_run
+                from services.task_run_phases import try_complete_linked_task_run
 
-                try_complete_full_sync_task_run(
+                try_complete_linked_task_run(
                     int(raw_full),
                     failed=True,
                     error_message=reason_text,
+                    exclude_job_id=jid,
                 )
         except Exception as exc:
             logger.debug(
-                f"Watchdog full_sync completion after job_id={jid} skipped: {exc}",
+                f"Watchdog linked task completion after job_id={jid} skipped: {exc}",
                 extra={"emoji_type": "debug"},
             )
     return True

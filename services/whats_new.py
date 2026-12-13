@@ -351,6 +351,19 @@ NOTICES: tuple[WhatsNewNotice, ...] = (
         requires_ack=True,
     ),
     WhatsNewNotice(
+        id="art-refresh-performance-0-13-10",
+        since_version="0.13.10",
+        title="Performance and edge case improvements to Art Refresh",
+        body=(
+            "- Failed episode stills and posters fall back through series fanart, then branded Placeholdarr art, "
+            "so thumbs and posters still bake with your overlay.\n"
+            "- Coming Soon art checks are much faster: status and next-air lookups load once per run instead of per title.\n"
+            "- Calendar Coming Soon rebakes show Updating on a sibling Art refresh task, and that progress stays visible after a restart.\n"
+            "- After local posters are rewritten, Plex force-refreshes metadata so it does not keep the old image.\n"
+            "- Episode and movie file names like Title-pt1 are spaced out (for example Title pt1) so Plex keeps matching the local thumb."
+        ),
+    ),
+    WhatsNewNotice(
         id="placeholder-titles-and-schedules-0-13-9",
         since_version="0.13.9",
         title="Placeholder titles and steadier schedules",

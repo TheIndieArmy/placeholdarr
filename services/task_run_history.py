@@ -29,6 +29,7 @@ _KNOWN_TASK_KEYS = (
     "collections_sync",
     "watchlist_sync",
     "placeholder_refresh",
+    "art_refresh",
 )
 
 
@@ -350,14 +351,126 @@ def abandon_task_run(run_id: int, *, reason: str = "interrupted") -> bool:
         session.close()
 
 
+def _release_claimed_follow_up_jobs_for_task_run(session, task_run_id: int) -> int:
+    """Return CLAIMED art/NFO jobs for ``task_run_id`` to PENDING after a process restart."""
+    from sqlalchemy import String, cast, or_
+
+    from services.worker import mark_claim_revoked
+
+    tid = str(int(task_run_id))
+    col = Job.payload["full_sync_task_run_id"]
+    legacy = Job.payload["art_backfill_task_run_id"]
+    refresh = Job.payload["placeholder_refresh_task_run_id"]
+    match = or_(
+        col.as_string() == tid,
+        cast(col, String) == tid,
+        legacy.as_string() == tid,
+        cast(legacy, String) == tid,
+        refresh.as_string() == tid,
+        cast(refresh, String) == tid,
+    )
+    now = _utc_now()
+    rows = (
+        session.query(Job)
+        .filter(
+            Job.job_type.in_(("placeholder_art_refresh", "nfo_refresh")),
+            Job.status == "CLAIMED",
+            match,
+        )
+        .all()
+    )
+    n = 0
+    for job in rows:
+        token = str(job.claim_token or "") or None
+        job.status = "PENDING"
+        job.claim_token = None
+        job.run_after = now
+        job.updated_at = now
+        session.add(job)
+        if job.id is not None:
+            try:
+                mark_claim_revoked(int(job.id), claim_token=token)
+            except Exception:
+                pass
+        n += 1
+    return n
+
+
+def resume_art_refresh_task_run_after_restart(task_run_id: int) -> bool:
+    """Keep a calendar Art refresh sibling WORKING across process restart.
+
+    Only CLAIMED follow-up jobs are returned to PENDING; queued work continues so
+    Updating progress is not wiped by ``abandon_orphaned_working_task_runs``.
+    Also clears a frozen live payload so heartbeats can advance Updating again.
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    session = get_session()
+    try:
+        row = session.query(ScheduledTaskRun).filter(ScheduledTaskRun.id == int(task_run_id)).first()
+        if not row or str(row.status or "").lower() != "working":
+            return False
+        if str(row.task_key or "").strip().lower() != "art_refresh":
+            return False
+        released = _release_claimed_follow_up_jobs_for_task_run(session, int(task_run_id))
+        summary = dict(row.summary) if isinstance(row.summary, dict) else {}
+        summary.pop("interrupted", None)
+        summary.pop("interruption_reason", None)
+        live = summary.get("live")
+        if isinstance(live, dict) and live.get("frozen"):
+            thawed = dict(live)
+            thawed.pop("frozen", None)
+            summary["live"] = thawed
+        art = summary.get("art_backfill")
+        if isinstance(art, dict) and str(art.get("status") or "").lower() == "failed":
+            reopened = dict(art)
+            reopened["status"] = "working"
+            summary["art_backfill"] = reopened
+        row.summary = summary
+        flag_modified(row, "summary")
+        session.add(row)
+        session.commit()
+        logger.info(
+            "Resumed art_refresh task_run_id=%s after restart · released_claimed_jobs=%s",
+            task_run_id,
+            released,
+            extra={"emoji_type": "info"},
+        )
+        return True
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
 def abandon_orphaned_working_task_runs(*, reason: str = "interrupted_by_restart") -> list[int]:
     """On process start: close any task rows left ``working`` after a crash/restart."""
     session = get_session()
     try:
         rows = session.query(ScheduledTaskRun).filter(ScheduledTaskRun.status == "working").all()
-        ids = [int(r.id) for r in rows if r and r.id is not None]
+        art_ids = [
+            int(r.id)
+            for r in rows
+            if r and r.id is not None and str(r.task_key or "").strip().lower() == "art_refresh"
+        ]
+        ids = [
+            int(r.id)
+            for r in rows
+            if r and r.id is not None and str(r.task_key or "").strip().lower() != "art_refresh"
+        ]
     finally:
         session.close()
+    for run_id in art_ids:
+        try:
+            resume_art_refresh_task_run_after_restart(run_id)
+        except Exception as exc:
+            logger.warning(
+                "art_refresh resume after restart failed task_run_id=%s: %s",
+                run_id,
+                exc,
+                extra={"emoji_type": "warning"},
+            )
     abandoned: list[int] = []
     for run_id in ids:
         if abandon_task_run(run_id, reason=reason):
@@ -394,6 +507,33 @@ def get_working_run(task_key: str | None = None) -> ScheduledTaskRun | None:
             else:
                 q = q.filter(ScheduledTaskRun.task_key.in_(keys))
         return q.order_by(ScheduledTaskRun.started_at.desc()).first()
+    finally:
+        session.close()
+
+
+def get_working_run_for_status() -> ScheduledTaskRun | None:
+    """Pick the working run that should drive the sidebar / ``/api/tasks/status`` pill.
+
+    When several tasks are WORKING (for example Collections plus a calendar Art
+    refresh follow-up), prefer the newest run that already has a ``summary.live``
+    payload so the pill tracks Updating progress instead of a silent sibling.
+    """
+    session = get_session()
+    try:
+        rows = (
+            session.query(ScheduledTaskRun)
+            .filter(ScheduledTaskRun.status == "working")
+            .order_by(ScheduledTaskRun.started_at.desc())
+            .all()
+        )
+        if not rows:
+            return None
+        for row in rows:
+            summary = row.summary if isinstance(row.summary, dict) else {}
+            live = summary.get("live") if isinstance(summary.get("live"), dict) else None
+            if live:
+                return row
+        return rows[0]
     finally:
         session.close()
 

@@ -512,6 +512,12 @@ def empty_live_metrics_for_phase(phase_key: str) -> list[dict[str, Any]]:
             {"label": "Scanned", "value": "— / —"},
             {"label": "Needs refresh", "value": "—"},
         ]
+    if key == "coming_soon_art":
+        return [
+            {"label": "Scanned", "value": "— / —"},
+            {"label": "Needs refresh", "value": "—"},
+            {"label": "Enqueued", "value": "—"},
+        ]
     if key == "updating":
         return [
             {"label": "Trigger", "value": "—"},
@@ -629,10 +635,18 @@ def try_complete_linked_task_run(
     error_message: str | None = None,
     exclude_job_id: int | None = None,
 ) -> bool:
-    if _task_run_key(task_run_id) == "placeholder_refresh":
+    key = _task_run_key(task_run_id)
+    if key == "placeholder_refresh":
         from services.source_of_truth.placeholder_refresh import try_complete_placeholder_refresh_task_run
 
         return try_complete_placeholder_refresh_task_run(
+            int(task_run_id),
+            failed=failed,
+            error_message=error_message,
+            exclude_job_id=exclude_job_id,
+        )
+    if key == "art_refresh":
+        return try_complete_art_refresh_task_run(
             int(task_run_id),
             failed=failed,
             error_message=error_message,
@@ -644,6 +658,105 @@ def try_complete_linked_task_run(
         error_message=error_message,
         exclude_job_id=exclude_job_id,
     )
+
+
+def try_complete_art_refresh_task_run(
+    task_run_id: int,
+    *,
+    failed: bool = False,
+    error_message: str | None = None,
+    exclude_job_id: int | None = None,
+) -> bool:
+    """Finish a standalone ``art_refresh`` follow-up task once linked jobs drain."""
+    from services.task_run_history import finish_task_run
+
+    if _pending_jobs_for_full_sync_task(task_run_id, exclude_job_id=exclude_job_id):
+        logger.debug(
+            f"art_refresh task_run_id={task_run_id} still waiting on follow-up jobs",
+            extra={"emoji_type": "debug"},
+        )
+        return False
+    summary = _load_summary(task_run_id)
+    phases = phases_from_summary(summary) or list(summary.get("phases") or [])
+    started_at = _utc_now()
+    if isinstance(summary.get("started_at"), str):
+        try:
+            started_at = datetime.fromisoformat(str(summary["started_at"]).replace("Z", "+00:00"))
+        except Exception:
+            pass
+    completed_at = _utc_now()
+    progress = build_progress_from_phases(
+        task_run_id=task_run_id,
+        mode=str(summary.get("mode") or "art_refresh"),
+        started_at=started_at,
+        phases=phases,
+        overall_status="FAILED" if failed else "DONE",
+        completed_at=completed_at,
+        error_message=error_message,
+    )
+    finish_task_run(
+        task_run_id,
+        status="failed" if failed else "done",
+        summary={
+            **summary,
+            "phases": phases,
+            "progress": progress,
+            "completed_at": _iso(completed_at),
+        },
+        error_message=error_message,
+    )
+    logger.info(
+        f"Art refresh task {'failed' if failed else 'done'} · task_run_id={task_run_id}",
+        extra={"emoji_type": "error" if failed else "success"},
+    )
+    return True
+
+
+def ensure_art_refresh_follow_up_task_run(
+    *,
+    parent_task_run_id: int | None = None,
+    source: str = "calendar_sync",
+    trigger: str = "follow_up",
+) -> tuple[int, bool]:
+    """Return ``(art_refresh_task_run_id, reused)`` for calendar Coming Soon art workers.
+
+    Reuses one working ``art_refresh`` run so overlapping calendar syncs share a
+    single Updating bar instead of stacking duplicate task rows.
+    """
+    from services.task_run_history import begin_task_run, get_working_run, update_task_run_summary
+
+    existing = get_working_run("art_refresh")
+    if existing is not None:
+        tid = int(existing.id)
+        try:
+            update_task_run_summary(
+                tid,
+                {
+                    "parent_task_run_id": (
+                        int(parent_task_run_id) if parent_task_run_id is not None else None
+                    ),
+                    "source": source,
+                    "last_parent_source": source,
+                },
+            )
+        except Exception:
+            pass
+        return tid, True
+
+    tid = begin_task_run(task_key="art_refresh", trigger=trigger)
+    update_task_run_summary(
+        tid,
+        {
+            "mode": "art_refresh",
+            "source": source,
+            "parent_task_key": "calendar_sync",
+            "parent_task_run_id": (
+                int(parent_task_run_id) if parent_task_run_id is not None else None
+            ),
+            "started_at": _iso(_utc_now()),
+        },
+    )
+    return tid, False
 
 
 def get_session():
@@ -1224,7 +1337,7 @@ def complete_full_sync_task_run(
 
 
 def reconcile_stuck_art_backfill_tasks() -> int:
-    """Repair full-sync runs stuck WORKING after art (or all follow-ups) have actually finished."""
+    """Repair full-sync / art_refresh runs stuck WORKING after art follow-ups have finished."""
     from services.postgres.db import get_session
     from services.postgres.models import ScheduledTaskRun
 
@@ -1234,7 +1347,7 @@ def reconcile_stuck_art_backfill_tasks() -> int:
         rows = (
             session.query(ScheduledTaskRun)
             .filter(
-                ScheduledTaskRun.task_key == "full_sync",
+                ScheduledTaskRun.task_key.in_(("full_sync", "art_refresh")),
                 ScheduledTaskRun.status == "working",
             )
             .all()
@@ -1247,12 +1360,13 @@ def reconcile_stuck_art_backfill_tasks() -> int:
             run_id = str(art.get("run_id") or "").strip()
             art_status = str(art.get("status") or "").lower()
             batches_complete = batch_total > 0 and batch_done >= batch_total
+            task_key = str(row.task_key or "").strip().lower()
 
             if _pending_jobs_for_full_sync_task(int(row.id)):
                 continue
 
-            if art_status == "done" and batches_complete:
-                if try_complete_full_sync_task_run(int(row.id)):
+            if art_status == "done" and (batches_complete or task_key == "art_refresh"):
+                if try_complete_linked_task_run(int(row.id)):
                     fixed += 1
                 continue
 
@@ -1264,7 +1378,7 @@ def reconcile_stuck_art_backfill_tasks() -> int:
         session.close()
     if fixed:
         logger.info(
-            f"reconciled {fixed} stuck full_sync task run(s) after art backfill",
+            f"reconciled {fixed} stuck task run(s) after art backfill",
             extra={"emoji_type": "success"},
         )
     return fixed

@@ -25,6 +25,7 @@ const HISTORY_TASK_LABELS: Record<string, string> = {
   collections_sync: "Collections sync",
   watchlist_sync: "Watchlist sync",
   placeholder_refresh: "Placeholder refresh",
+  art_refresh: "Art refresh",
 };
 
 const HISTORY_TASK_FILTER_PREFERRED = [
@@ -34,6 +35,7 @@ const HISTORY_TASK_FILTER_PREFERRED = [
   "collections_sync",
   "watchlist_sync",
   "placeholder_refresh",
+  "art_refresh",
 ] as const;
 
 /** null = show all known tasks (default). */
@@ -282,12 +284,20 @@ export function TasksPanel(props: {
   ];
   const historyVisibleSet =
     historyVisibleKeys == null ? null : new Set(historyVisibleKeys.map((k) => k.toLowerCase()));
-  const filteredHistory =
-    historyVisibleSet == null
-      ? props.history
-      : props.history.filter((run) =>
-          historyVisibleSet.has(String(run.task_key || "").trim().toLowerCase()),
-        );
+  const filteredHistory = (() => {
+    if (historyVisibleSet == null) return props.history;
+    const visible = props.history.filter((run) =>
+      historyVisibleSet.has(String(run.task_key || "").trim().toLowerCase()),
+    );
+    // Keep WORKING rows visible even when the saved history filter predates that task_key
+    // (e.g. calendar Art refresh follow-up while Collections is also selected).
+    const visibleIds = new Set(visible.map((run) => run.id));
+    const workingHidden = props.history.filter(
+      (run) =>
+        String(run.status || "").toUpperCase() === "WORKING" && !visibleIds.has(run.id),
+    );
+    return workingHidden.length ? [...workingHidden, ...visible] : visible;
+  })();
   const allHistoryFiltersOn =
     historyVisibleSet == null || historyFilterKeys.every((k) => historyVisibleSet.has(k.toLowerCase()));
 

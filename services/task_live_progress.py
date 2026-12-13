@@ -1236,6 +1236,7 @@ def seed_art_refresh_live_phases(
     task_run_id: int,
     *,
     skip_determination: bool = False,
+    determination_skip_reason: str | None = None,
 ) -> dict[str, Any] | None:
     """Show both art phase bars immediately (pending, or Determining skipped)."""
     trigger = _task_run_trigger(int(task_run_id)) or "-"
@@ -1248,11 +1249,12 @@ def seed_art_refresh_live_phases(
         if str(metric.get("label") or "") == "Trigger":
             metric["value"] = trigger_label
     if skip_determination:
+        skip_reason = str(determination_skip_reason or "").strip() or "Skipped (settings apply)"
         det_metrics = [
             {"label": "Trigger", "value": trigger_label},
             {"label": "Scanned", "value": "— / —"},
             {"label": "Needs refresh", "value": "—"},
-            {"label": "Reason", "value": "Skipped (settings apply)"},
+            {"label": "Reason", "value": skip_reason},
         ]
         phases = _art_phase_rows(
             determining_status="skipped",

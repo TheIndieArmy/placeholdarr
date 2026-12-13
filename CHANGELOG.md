@@ -13,6 +13,38 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## Released
 
+## [0.13.10] - 2026-12-12
+
+### Summary
+
+Art Refresh is faster and more resilient: Coming Soon determine uses bulk lookups, calendar Updating runs on a sibling Art refresh task, failed stills and posters fall back through fanart and branded art, Plex force-refreshes after local rewrites, and glued split-token filenames keep matching local thumbs.
+
+### Added
+
+- **Branded episode thumb fallback**: Bundled navy Placeholdarr poster and landscape thumb (yellow logo, Sora wordmark) as the last episode thumb source after still and series fanart (#226).
+
+### Changed
+
+- **Calendar Coming Soon art follow-up task**: After calendar sync determines which posters need a rebake, Updating progress runs on a sibling Art refresh task row instead of rewriting the finished Calendar sync row. Overlapping calendar runs reuse one working Art refresh. Full sync still merges art Updating into the parent pipeline task (#226).
+- **Calendar art follow-up queue**: Sibling Art refresh batches take priority over leftover calendar-linked art jobs, and PENDING jobs from finished Calendar sync runs are retargeted onto the working sibling so Updating is not stuck behind a silent backlog (#226).
+- **Art refresh across restart**: Calendar Art refresh follow-up tasks stay WORKING after a process restart (CLAIMED batches return to PENDING) instead of being abandoned and wiping the queue (#226).
+- **Tasks status pill**: When multiple maintenance tasks are WORKING, ``/api/tasks/status`` prefers the run that already has live progress so the sidebar tracks Art refresh Updating instead of a quieter sibling (#226).
+- **Tasks history filter**: WORKING runs stay visible even when a saved history filter omits that task type (#226).
+- **Coming Soon art determination bulk lookups**: Art determine bulk-loads display status and next-air dates once per run, ensures Layout Studio stamps once, and logs a per-run summary so nested per-item DB sessions no longer dominate calendar Coming Soon art checks (#233).
+- **Coming Soon art layout token next-air**: Layout token resolution (`ComingSoonOrNewEpDate`) reuses the same run-scoped next-air maps instead of a second nested query per series/season during determine (#233).
+- **Coming Soon art determination progress**: Calendar sync logs scanned/needed while deciding which posters to rebake and publishes live progress to Tasks and the sidebar; full sync uses the same determination live path when a task run is attached (#226).
+- **Plex split-token filenames**: Episode and movie placeholder media basenames respace hyphen or underscore glued Plex split tokens (for example `Title-pt1` becomes `Title pt1`) so Plex keeps associating local thumbs. Spaced and dotted forms such as `Pt.1` are left alone. Truncation reserves room for the `{stem}-thumb.jpg` sidecar; empty episode titles omit the dangling title segment. TV placeholder filename guards recognize both `… - s01e01 - Title.mp4` and `… - s01e01.mp4`. Folders and NFO titles are unchanged; existing paths rematerialize via the normal obsolete-path reconcile (#227).
+- **Plex split-token hyphenated part/disc**: Also respace `Title-part-2` / `Title-disc-1` style tokens (separator between keyword and digits) to `Title part 2` / `Title disc 1` (#227).
+
+### Fixed
+
+- **Plex stale posters after local art rewrite**: Item metadata refresh after poster rebake uses ``force=1`` so Plex reloads local artwork instead of skipping titles it still treats as up to date (#225).
+- **Episode thumb download failures**: When an episode still or fanart URL is missing or the download fails (for example HTTP 403), Placeholdarr tries the next source and still writes a local `*-thumb.jpg` with the configured overlay (#226).
+- **Episode thumb upgrade retry**: After settling on fanart or branded art, syncs do not re-fetch the same broken preferred still until that URL changes (#226).
+- **Branded thumb asset stamp**: Bundled fallback JPEG (and Sora) digests are part of the branded `source_url`, so asset updates rewrite existing branded thumbs (#226).
+- **Empty episode thumbs**: Zero-byte or missing `*-thumb.jpg` files regenerate even when overlay meta looks current (#226).
+- **Series/season/movie poster download failures**: When the preferred remote poster fails (for example HTTP 403), Placeholdarr tries the next source (series poster, fanart, on-disk art, then branded) and rebakes with the current Layout Studio profile instead of leaving an old JPEG untouched (#226).
+
 ## [0.13.9] - 2026-12-11
 
 ### Summary
