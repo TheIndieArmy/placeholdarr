@@ -9,6 +9,16 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+## Pre-release
+
+## Released
+
+## [0.13.10] - 2026-12-12
+
+### Summary
+
+Art Refresh is faster and more resilient: Coming Soon determine uses bulk lookups, calendar Updating runs on a sibling Art refresh task, failed stills and posters fall back through fanart and branded art, Plex force-refreshes after local rewrites, and glued split-token filenames keep matching local thumbs.
+
 ### Added
 
 - **Branded episode thumb fallback**: Bundled navy Placeholdarr poster and landscape thumb (yellow logo, Sora wordmark) as the last episode thumb source after still and series fanart (#226).
@@ -34,10 +44,6 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 - **Branded thumb asset stamp**: Bundled fallback JPEG (and Sora) digests are part of the branded `source_url`, so asset updates rewrite existing branded thumbs (#226).
 - **Empty episode thumbs**: Zero-byte or missing `*-thumb.jpg` files regenerate even when overlay meta looks current (#226).
 - **Series/season/movie poster download failures**: When the preferred remote poster fails (for example HTTP 403), Placeholdarr tries the next source (series poster, fanart, on-disk art, then branded) and rebakes with the current Layout Studio profile instead of leaving an old JPEG untouched (#226).
-
-## Pre-release
-
-## Released
 
 ## [0.13.9] - 2026-12-11
 
