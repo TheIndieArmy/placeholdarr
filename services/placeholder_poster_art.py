@@ -404,6 +404,7 @@ def _layout_compose_kwargs(
         season=season,
         episode=episode,
         coming_soon_label=coming_soon_label,
+        art_ctx=art_ctx,
     )
     return {
         "layout_labels": labels,

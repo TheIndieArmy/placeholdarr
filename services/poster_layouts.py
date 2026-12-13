@@ -1874,8 +1874,13 @@ def _coming_soon_or_new_ep_date_iso(
     series: Any = None,
     season: Any = None,
     episode: Any = None,
+    art_ctx=None,
 ) -> str:
-    """ISO date behind ``ComingSoonOrNewEp`` (preferred movie date, air date, or next unaired)."""
+    """ISO date behind ``ComingSoonOrNewEp`` (preferred movie date, air date, or next unaired).
+
+    When ``art_ctx`` is set (Coming Soon art determine, #233), next-air dates come from
+    the run-scoped bulk maps (series- and season-keyed) instead of a nested query.
+    """
     kind = str(media_kind or "movie").strip().lower()
     if kind == "movie" and movie is not None:
         try:
@@ -1899,6 +1904,8 @@ def _coming_soon_or_new_ep_date_iso(
                 next_unaired_episode_air_date(
                     series_id=int(sid),
                     season_id=int(season_id) if season_id is not None else None,
+                    now_date=getattr(art_ctx, "today", None) if art_ctx is not None else None,
+                    art_ctx=art_ctx,
                 )
             )
         except Exception:
@@ -1914,6 +1921,7 @@ def resolve_label_tokens(
     season: Any = None,
     episode: Any = None,
     coming_soon_label: str | None = None,
+    art_ctx=None,
 ) -> dict[str, str]:
     """Build token → display string map for layout compose (empty means omit label)."""
     kind = str(media_kind or "movie").strip().lower()
@@ -1927,6 +1935,7 @@ def resolve_label_tokens(
             series=series,
             season=season,
             episode=episode,
+            art_ctx=art_ctx,
         ),
         "Badge": "badge",  # non-empty keeps the badge label; draw uses the logo asset
     }
