@@ -29,6 +29,7 @@ _KNOWN_TASK_KEYS = (
     "collections_sync",
     "watchlist_sync",
     "placeholder_refresh",
+    "art_refresh",
 )
 
 

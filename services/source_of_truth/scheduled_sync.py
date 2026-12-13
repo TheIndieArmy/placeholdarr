@@ -1234,20 +1234,26 @@ def run_calendar_only_maintenance(*, trigger: TaskTrigger = "manual") -> dict[st
         art_needed = int(art_summary.get("needed") or art_summary.get("placeholder_count") or 0)
         art_candidates = int(art_summary.get("candidates") or 0)
         art_scanned = art_candidates if art_candidates > 0 else int(art_summary.get("scanned") or 0)
+        art_follow_up = art_summary.get("art_refresh_task_run_id")
+        coming_soon_metrics = [
+            {
+                "label": "Scanned",
+                "value": f"{art_scanned} / {art_candidates}" if art_candidates else "0 / 0",
+            },
+            {"label": "Needs refresh", "value": art_needed},
+            {
+                "label": "Enqueued",
+                "value": "yes" if art_summary.get("enqueued") else "no",
+            },
+        ]
+        if art_follow_up is not None:
+            coming_soon_metrics.append(
+                {"label": "Art refresh task", "value": int(art_follow_up)}
+            )
         phases.end(
             "coming_soon_art",
             status="skipped" if art_summary.get("reason") in {"no_candidates", "up_to_date"} else "done",
-            metrics=[
-                {
-                    "label": "Scanned",
-                    "value": f"{art_scanned} / {art_candidates}" if art_candidates else "0 / 0",
-                },
-                {"label": "Needs refresh", "value": art_needed},
-                {
-                    "label": "Enqueued",
-                    "value": "yes" if art_summary.get("enqueued") else "no",
-                },
-            ],
+            metrics=coming_soon_metrics,
             done=art_scanned if art_candidates else art_needed,
             total=art_candidates or max(art_needed, 1),
             unit_label="placeholders",

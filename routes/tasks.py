@@ -45,6 +45,7 @@ TASK_LABELS = {
     "calendar_sync": "Calendar sync",
     "calendar_only": "Calendar sync",  # legacy task_key alias
     "placeholder_refresh": "Metadata & art refresh",
+    "art_refresh": "Art refresh",
     "collections_sync": "Collections sync",
     "watchlist_sync": "Watchlist sync",
 }
