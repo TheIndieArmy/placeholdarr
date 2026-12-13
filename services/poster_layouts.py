@@ -1697,8 +1697,19 @@ def save_layout_doc(payload: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
-def ensure_layouts_persisted() -> dict[str, Any]:
-    """Load (seeding if needed) and persist so bake fingerprints are stable."""
+def ensure_layouts_persisted(*, art_ctx=None) -> dict[str, Any]:
+    """Load (seeding if needed) and persist so bake fingerprints are stable.
+
+    When ``art_ctx`` is a run-scoped :class:`ArtDetermineContext`, layouts are
+    ensured once via the context (Coming Soon art determine, #233).
+    """
+    if art_ctx is not None:
+        return art_ctx.ensure_layouts()
+    return ensure_layouts_persisted_uncached()
+
+
+def ensure_layouts_persisted_uncached() -> dict[str, Any]:
+    """Load/persist layouts without run-scoped art determine caching."""
     doc = get_layout_doc()
     session = get_session()
     try:

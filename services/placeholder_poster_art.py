@@ -73,7 +73,9 @@ def _meta_path_for_output(output_path: str) -> str:
     return os.path.join(os.path.dirname(os.path.abspath(output_path)), OVERLAY_META_FILENAME)
 
 
-def _read_meta(meta_path: str) -> dict | None:
+def _read_meta(meta_path: str, *, art_ctx=None) -> dict | None:
+    if art_ctx is not None:
+        art_ctx.disk_meta_reads += 1
     if not os.path.isfile(meta_path):
         return None
     try:
@@ -116,6 +118,7 @@ def _layers_stamp_from_settings(
     *,
     grayscale: bool | None = None,
     profile_key: str | None = None,
+    art_ctx=None,
 ) -> dict[str, Any]:
     """Layer + logo fingerprint stored on each output entry when that JPEG is written.
 
@@ -123,6 +126,8 @@ def _layers_stamp_from_settings(
     to the legacy global PLACEHOLDER_POSTER_GRAYSCALE setting.
     ``profile_key`` scopes ``layout_hash`` to that profile only.
     """
+    if art_ctx is not None:
+        return art_ctx.layers_stamp(grayscale=grayscale, profile_key=profile_key)
     layers = overlay_layer_fingerprint(profile_key=profile_key)
     return {
         "grayscale": bool(layers.get("grayscale")) if grayscale is None else bool(grayscale),
@@ -268,7 +273,11 @@ def _movie_or_episode_overlay_text(mode: str | None = None, *, movie: Any = None
 
 
 def _movie_or_episode_banner_state(
-    mode: str | None = None, *, movie: Any = None, episode: Any = None
+    mode: str | None = None,
+    *,
+    movie: Any = None,
+    episode: Any = None,
+    art_ctx=None,
 ) -> tuple[str | None, bool, str | None]:
     """Return (legacy overlay_text, coming_soon_variant, coming_soon_label).
 
@@ -289,7 +298,10 @@ def _movie_or_episode_banner_state(
     if movie is not None:
         movie_id = getattr(movie, "id", None)
         status = (
-            lookup_active_placeholder_display_status(movie_id=int(movie_id))
+            lookup_active_placeholder_display_status(
+                movie_id=int(movie_id),
+                art_ctx=art_ctx,
+            )
             if movie_id is not None
             else None
         )
@@ -297,7 +309,10 @@ def _movie_or_episode_banner_state(
     elif episode is not None:
         episode_id = getattr(episode, "id", None)
         status = (
-            lookup_active_placeholder_display_status(episode_id=int(episode_id))
+            lookup_active_placeholder_display_status(
+                episode_id=int(episode_id),
+                art_ctx=art_ctx,
+            )
             if episode_id is not None
             else None
         )
@@ -334,6 +349,7 @@ def _series_or_season_banner_state(
     *,
     series: Any,
     season: Any | None = None,
+    art_ctx=None,
 ) -> tuple[str | None, bool, str | None]:
     """Return (legacy overlay_text, coming_soon_variant, new_ep_label).
 
@@ -343,7 +359,7 @@ def _series_or_season_banner_state(
 
     if not poster_overlay_enabled() and str(mode or "").strip().lower() in {"", "off", COMPOSE_MODE}:
         return (None, False, None)
-    label = resolve_series_new_ep_label(series, season=season)
+    label = resolve_series_new_ep_label(series, season=season, art_ctx=art_ctx)
     coming_soon = bool(label)
     text = resolve_draw_overlay_text(
         mode=mode,
@@ -365,6 +381,7 @@ def _layout_compose_kwargs(
     series: Any = None,
     season: Any = None,
     episode: Any = None,
+    art_ctx=None,
 ) -> dict[str, Any]:
     """Build apply_overlay layout kwargs for the active profile."""
     from services.poster_layouts import (
@@ -375,7 +392,7 @@ def _layout_compose_kwargs(
         resolve_label_tokens,
     )
 
-    ensure_layouts_persisted()
+    ensure_layouts_persisted(art_ctx=art_ctx)
     profile_key = pick_profile_key(media_kind, coming_soon=coming_soon)
     profile = get_profile(profile_key)
     labels = list(profile.get("labels") or [])
@@ -627,15 +644,16 @@ def _needs_regenerate(
     overlay_text: str | None = None,
     grayscale: bool | None = None,
     profile_key: str | None = None,
+    art_ctx=None,
 ) -> bool:
     source_url = _normalize_art_url(source_url)
     if not source_url:
         return False
     # Missing, empty, or unreadable files always regenerate (#226).
-    if not _is_valid_art_file(output_path):
+    if not _is_valid_art_file(output_path, art_ctx=art_ctx):
         return True
     meta_path = _meta_path_for_output(output_path)
-    meta = _read_meta(meta_path)
+    meta = _read_meta(meta_path, art_ctx=art_ctx)
     if not meta:
         return True
     want_mode = COMPOSE_MODE if str(mode or "").strip().lower() in {COMPOSE_MODE, ""} else str(mode or "")
@@ -664,7 +682,11 @@ def _needs_regenerate(
     stored_layers = _normalize_layers_stamp(entry.get("layers"))
     if stored_layers is None:
         return True
-    want_layers = _layers_stamp_from_settings(grayscale=grayscale, profile_key=profile_key)
+    want_layers = _layers_stamp_from_settings(
+        grayscale=grayscale,
+        profile_key=profile_key,
+        art_ctx=art_ctx,
+    )
     if not _layers_stamps_equivalent(stored_layers, want_layers):
         return True
     desired_text = _effective_overlay_text(mode, overlay_text)
@@ -931,6 +953,7 @@ def _candidates_art_needs_refresh(
     overlay_text: str | None,
     grayscale: bool | None,
     profile_key: str | None,
+    art_ctx=None,
 ) -> bool:
     """True when a candidate write would change on-disk art (#226)."""
     if not candidates:
@@ -942,10 +965,11 @@ def _candidates_art_needs_refresh(
         overlay_text=overlay_text,
         grayscale=grayscale,
         profile_key=profile_key,
+        art_ctx=art_ctx,
     )
-    if not _is_valid_art_file(output_path):
+    if not _is_valid_art_file(output_path, art_ctx=art_ctx):
         return True
-    meta = _read_meta(_meta_path_for_output(output_path))
+    meta = _read_meta(_meta_path_for_output(output_path), art_ctx=art_ctx)
     entry = _output_entry(meta, meta_key, legacy_source_url=str((meta or {}).get("source_url") or ""))
     stored_idx = _source_candidates_stored_priority(entry, candidates)
     if stored_idx is None:
@@ -1190,7 +1214,7 @@ def ensure_library_grid_poster_for_series(series: Any, series_folder: str) -> bo
     return bool(resolved and os.path.isfile(resolved))
 
 
-def movie_art_needs_refresh(movie: Any, media_path: str) -> bool:
+def movie_art_needs_refresh(movie: Any, media_path: str, *, art_ctx=None) -> bool:
     """True when ``ensure_movie_art`` would rewrite the composited poster.
 
     Fingerprint/sidecar only. Do not call Arr/TMDB here; localized resolve belongs
@@ -1200,12 +1224,15 @@ def movie_art_needs_refresh(movie: Any, media_path: str) -> bool:
     folder = os.path.dirname(os.path.abspath(media_path))
     out_path = os.path.join(folder, POSTER_JPEG)
     candidates = _movie_poster_candidates(movie, output_path=out_path)
-    overlay_text, coming_soon, cs_label = _movie_or_episode_banner_state(mode, movie=movie)
+    overlay_text, coming_soon, cs_label = _movie_or_episode_banner_state(
+        mode, movie=movie, art_ctx=art_ctx
+    )
     layout_kw = _layout_compose_kwargs(
         "movie",
         coming_soon=coming_soon,
         coming_soon_label=cs_label,
         movie=movie,
+        art_ctx=art_ctx,
     )
     return _candidates_art_needs_refresh(
         out_path,
@@ -1215,10 +1242,11 @@ def movie_art_needs_refresh(movie: Any, media_path: str) -> bool:
         overlay_text=overlay_text,
         grayscale=layout_kw.get("grayscale"),
         profile_key=layout_kw.get("profile_key"),
+        art_ctx=art_ctx,
     )
 
 
-def season_art_needs_refresh(season: Any, series: Any, series_folder: str) -> bool:
+def season_art_needs_refresh(season: Any, series: Any, series_folder: str, *, art_ctx=None) -> bool:
     """True when ``ensure_season_art`` would rewrite the season poster.
 
     Fingerprint/sidecar only (no Arr/TMDB while a caller session may be open).
@@ -1233,7 +1261,7 @@ def season_art_needs_refresh(season: Any, series: Any, series_folder: str) -> bo
         season, series, output_path=out_path, series_folder=folder
     )
     overlay_text, coming_soon, cs_label = _series_or_season_banner_state(
-        mode, series=series, season=season
+        mode, series=series, season=season, art_ctx=art_ctx
     )
     layout_kw = _layout_compose_kwargs(
         "tv",
@@ -1241,6 +1269,7 @@ def season_art_needs_refresh(season: Any, series: Any, series_folder: str) -> bo
         coming_soon_label=cs_label,
         series=series,
         season=season,
+        art_ctx=art_ctx,
     )
     return _candidates_art_needs_refresh(
         out_path,
@@ -1250,6 +1279,7 @@ def season_art_needs_refresh(season: Any, series: Any, series_folder: str) -> bo
         overlay_text=overlay_text,
         grayscale=layout_kw.get("grayscale"),
         profile_key=layout_kw.get("profile_key"),
+        art_ctx=art_ctx,
     )
 
 
@@ -1257,6 +1287,8 @@ def series_art_needs_refresh(
     series: Any,
     series_folder: str | None = None,
     seasons: list[Any] | None = None,
+    *,
+    art_ctx=None,
 ) -> bool:
     """True when ``ensure_series_art`` would rewrite series or season posters.
 
@@ -1269,12 +1301,15 @@ def series_art_needs_refresh(
     folder = os.path.abspath(folder)
     out_path = os.path.join(folder, POSTER_JPEG)
     candidates = _series_poster_candidates(series, output_path=out_path, series_folder=folder)
-    overlay_text, coming_soon, cs_label = _series_or_season_banner_state(mode, series=series)
+    overlay_text, coming_soon, cs_label = _series_or_season_banner_state(
+        mode, series=series, art_ctx=art_ctx
+    )
     layout_kw = _layout_compose_kwargs(
         "tv",
         coming_soon=coming_soon,
         coming_soon_label=cs_label,
         series=series,
+        art_ctx=art_ctx,
     )
     if _candidates_art_needs_refresh(
         out_path,
@@ -1284,6 +1319,7 @@ def series_art_needs_refresh(
         overlay_text=overlay_text,
         grayscale=layout_kw.get("grayscale"),
         profile_key=layout_kw.get("profile_key"),
+        art_ctx=art_ctx,
     ):
         return True
 
@@ -1301,7 +1337,7 @@ def series_art_needs_refresh(
                     .all()
                 )
     for season in rows or []:
-        if season_art_needs_refresh(season, series, folder):
+        if season_art_needs_refresh(season, series, folder, art_ctx=art_ctx):
             return True
     return False
 
@@ -1311,6 +1347,8 @@ def episode_still_art_needs_refresh(
     season: Any,
     series: Any,
     media_path: str,
+    *,
+    art_ctx=None,
 ) -> bool:
     """True when ``ensure_episode_still_art`` would rewrite the episode thumb.
 
@@ -1322,7 +1360,9 @@ def episode_still_art_needs_refresh(
     thumb_name = episode_thumb_filename(media_path)
     thumb_path = os.path.join(folder, thumb_name)
     candidates = _episode_thumb_candidates(episode, series)
-    overlay_text, coming_soon, cs_label = _movie_or_episode_banner_state(mode, episode=episode)
+    overlay_text, coming_soon, cs_label = _movie_or_episode_banner_state(
+        mode, episode=episode, art_ctx=art_ctx
+    )
     layout_kw = _layout_compose_kwargs(
         "episode",
         coming_soon=coming_soon,
@@ -1330,6 +1370,7 @@ def episode_still_art_needs_refresh(
         series=series,
         season=season,
         episode=episode,
+        art_ctx=art_ctx,
     )
     return _candidates_art_needs_refresh(
         thumb_path,
@@ -1339,6 +1380,7 @@ def episode_still_art_needs_refresh(
         overlay_text=overlay_text,
         grayscale=layout_kw.get("grayscale"),
         profile_key=layout_kw.get("profile_key"),
+        art_ctx=art_ctx,
     )
 
 
@@ -1820,7 +1862,9 @@ ensure_series_placeholder_art = ensure_series_art
 ensure_episode_placeholder_art = ensure_episode_still_art
 
 
-def _is_valid_art_file(path: str) -> bool:
+def _is_valid_art_file(path: str, *, art_ctx=None) -> bool:
+    if art_ctx is not None:
+        art_ctx.disk_stat_calls += 1
     try:
         return os.path.isfile(path) and os.path.getsize(path) > 0
     except OSError:

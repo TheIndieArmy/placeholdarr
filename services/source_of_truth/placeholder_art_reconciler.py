@@ -487,6 +487,7 @@ def _art_needs_for_resolved(
     seasons_for_series: list[Season] | None,
     movie_need_cache: dict[int, bool] | None = None,
     series_need_cache: dict[int, bool] | None = None,
+    art_ctx=None,
 ) -> bool:
     """Same gate as write-time ``_needs_regenerate``; optional per-movie/series memo maps."""
     if not bool(getattr(placeholder, "has_placeholder", False)):
@@ -503,7 +504,7 @@ def _art_needs_for_resolved(
         mid = int(movie.id)
         if movie_need_cache is not None and mid in movie_need_cache:
             return movie_need_cache[mid]
-        needed = movie_art_needs_refresh(movie, path)
+        needed = movie_art_needs_refresh(movie, path, art_ctx=art_ctx)
         if movie_need_cache is not None:
             movie_need_cache[mid] = needed
         return needed
@@ -524,6 +525,7 @@ def _art_needs_for_resolved(
             series,
             series_folder=series_folder,
             seasons=seasons_for_series,
+            art_ctx=art_ctx,
         )
         if series_need_cache is not None:
             series_need_cache[sid] = series_needed
@@ -534,7 +536,7 @@ def _art_needs_for_resolved(
         return False
     if not art_scope_writes_episode_stills(scope, getattr(placeholder, "display_status", None)):
         return False
-    return episode_still_art_needs_refresh(episode, season, series, path)
+    return episode_still_art_needs_refresh(episode, season, series, path, art_ctx=art_ctx)
 
 
 def _bulk_art_determination_lookups(
@@ -661,6 +663,7 @@ def determine_art_refresh_ids(
     ``on_progress(scanned, total, needed_so_far)`` is optional; called at start, on a
     throttle (~5s / 50 ids), and at completion.
     """
+    from services.art_determine_context import build_art_determine_context
     from services.source_of_truth.placeholder_job_enqueue import normalize_placeholder_ids
 
     ids = normalize_placeholder_ids(placeholder_ids)
@@ -687,6 +690,7 @@ def determine_art_refresh_ids(
     movies, episodes, seasons, series_by_id, seasons_by_series = _bulk_art_determination_lookups(
         session, list(by_id.values())
     )
+    art_ctx = build_art_determine_context(session, list(by_id.values()))
     movie_need_cache: dict[int, bool] = {}
     series_need_cache: dict[int, bool] = {}
     scope = str(art_scope or "all").strip().lower() or "all"
@@ -733,6 +737,7 @@ def determine_art_refresh_ids(
                 seasons_for_series=seasons_for_series,
                 movie_need_cache=movie_need_cache,
                 series_need_cache=series_need_cache,
+                art_ctx=art_ctx,
             ):
                 out.append(int(pid))
         except Exception as exc:
@@ -755,6 +760,10 @@ def determine_art_refresh_ids(
             on_progress(total, total, len(out))
         except Exception:
             pass
+    try:
+        art_ctx.log_summary(scanned=total, needed=len(out), candidates=total)
+    except Exception:
+        pass
     return out
 
 
