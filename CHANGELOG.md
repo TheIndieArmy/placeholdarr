@@ -28,6 +28,7 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ### Fixed
 
+- **Plex stale posters after local art rewrite**: Item metadata refresh after poster rebake uses ``force=1`` so Plex reloads local artwork instead of skipping titles it still treats as up to date (#225).
 - **Episode thumb download failures**: When an episode still or fanart URL is missing or the download fails (for example HTTP 403), Placeholdarr tries the next source and still writes a local `*-thumb.jpg` with the configured overlay (#226).
 - **Episode thumb upgrade retry**: After settling on fanart or branded art, syncs do not re-fetch the same broken preferred still until that URL changes (#226).
 - **Branded thumb asset stamp**: Bundled fallback JPEG (and Sora) digests are part of the branded `source_url`, so asset updates rewrite existing branded thumbs (#226).

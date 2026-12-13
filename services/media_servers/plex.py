@@ -737,8 +737,16 @@ def fetch_plex_item_playback_hints(rating_key: str | int) -> dict[str, Any] | No
         return None
 
 
-def refresh_plex_item_metadata(rating_key: str | int) -> PlexMetadataRefreshResult:
+def refresh_plex_item_metadata(
+    rating_key: str | int,
+    *,
+    force_refresh_metadata: bool = False,
+) -> PlexMetadataRefreshResult:
     """Trigger a metadata refresh for a single Plex library item by rating key.
+
+    When ``force_refresh_metadata`` is true, appends ``?force=1`` so Plex reloads
+    local agents/art even if it believes the item is already up to date (needed
+    after Placeholdarr rewrites poster files on disk).
 
     Returns ``not_found`` when Plex responds 404 (typically a stale ``ratingKey``
     after a library item was removed and re-added — Plex assigns a new key).
@@ -754,10 +762,12 @@ def refresh_plex_item_metadata(rating_key: str | int) -> PlexMetadataRefreshResu
     try:
         # Plex accepts PUT for item metadata refresh (UI does the same). GET returns 404.
         url = f"{plex_url}/library/metadata/{key}/refresh"
+        if force_refresh_metadata:
+            url = f"{url}?force=1"
         response = requests.put(url, headers={"X-Plex-Token": plex_token}, timeout=20)
         response.raise_for_status()
         logger.info(
-            f"Plex item metadata refresh ok rating_key={key}",
+            f"Plex item metadata refresh ok rating_key={key} force={int(force_refresh_metadata)}",
             extra={"emoji_type": "refresh"},
         )
         return "ok"
