@@ -981,6 +981,45 @@ def enqueue_art_refresh_for_calendar_coming_soon(
                 "art_scope": "coming_soon_and_tv",
                 "candidates": len(candidates),
             }
+
+        # Calendar sync: enqueue onto a sibling art_refresh task run so Updating
+        # progress does not rewrite the finished calendar row. Full sync keeps
+        # art live merged into the parent pipeline task.
+        from services.task_run_phases import _task_run_key
+
+        parent_key = _task_run_key(int(task_run_id)) if task_run_id is not None else ""
+        use_sibling = parent_key in {"calendar_sync", "calendar_only"}
+        art_task_run_id: int | None = int(task_run_id) if task_run_id is not None else None
+        reused_sibling = False
+        if use_sibling:
+            from services.task_run_phases import ensure_art_refresh_follow_up_task_run
+
+            art_task_run_id, reused_sibling = ensure_art_refresh_follow_up_task_run(
+                parent_task_run_id=int(task_run_id) if task_run_id is not None else None,
+                source=source,
+                trigger="follow_up",
+            )
+
+        art_run_id = uuid.uuid4().hex
+        batch_index_base = 0
+        reuse_art_wave = False
+        if art_task_run_id is not None:
+            try:
+                from services.task_run_phases import _load_summary
+
+                summary = _load_summary(int(art_task_run_id))
+                art = summary.get("art_backfill") if isinstance(summary.get("art_backfill"), dict) else {}
+                existing_id = str(art.get("run_id") or "").strip()
+                if existing_id and str(art.get("status") or "").strip().lower() == "working":
+                    art_run_id = existing_id
+                    batch_index_base = max(0, int(art.get("batch_count") or 0))
+                    reuse_art_wave = True
+            except Exception as exc:
+                logger.debug(
+                    f"calendar Coming Soon art wave reuse skipped: {exc}",
+                    extra={"emoji_type": "debug"},
+                )
+
         # Job payload uses ``all`` for write-time stills (CS-exit thumbs). Candidate
         # set was already narrowed; skip a second determination that would re-apply
         # the coming_soon_and_tv still filter and drop those ids.
@@ -988,24 +1027,74 @@ def enqueue_art_refresh_for_calendar_coming_soon(
             "art_backfill_source": source,
             "art_scope": "all",
             "coming_soon_only": False,
+            ART_BACKFILL_RUN_ID_KEY: art_run_id,
+            ART_BACKFILL_REFRESH_ON_COMPLETION_KEY: False,
+            "batch_index_base": int(batch_index_base),
         }
-        if task_run_id is not None:
-            tid = int(task_run_id)
+        if art_task_run_id is not None:
+            tid = int(art_task_run_id)
             extras[FULL_SYNC_TASK_RUN_ID_KEY] = tid
             extras[ART_BACKFILL_TASK_RUN_ID_KEY] = tid
         out = enqueue_placeholder_art_refresh(
             needed,
             session=session,
-            merge_into_pending=False,
+            # When attaching to an existing sibling wave, merge into pending jobs
+            # so overlapping calendar runs do not stack duplicate queues.
+            merge_into_pending=bool(use_sibling and reused_sibling),
             payload_extras=extras,
             skip_determination=True,
         )
         batch_count = int(out.get("jobs_created") or 0)
+        queued_count = int(out.get("placeholder_count") or len(needed))
+        if art_task_run_id is not None and out.get("ok") and (batch_count > 0 or queued_count > 0):
+            try:
+                from services.task_live_progress import (
+                    publish_art_refresh_live,
+                    seed_art_refresh_live_phases,
+                )
+                from services.task_run_phases import (
+                    begin_art_backfill_phase,
+                    note_art_backfill_jobs_enqueued,
+                )
+
+                seed_art_refresh_live_phases(
+                    int(art_task_run_id),
+                    skip_determination=True,
+                    determination_skip_reason="Skipped (Coming Soon art already determined)",
+                )
+                if reuse_art_wave:
+                    note_art_backfill_jobs_enqueued(
+                        int(art_task_run_id),
+                        art_run_id=art_run_id,
+                        placeholder_count=queued_count,
+                        batch_count=batch_count,
+                        source=source,
+                    )
+                else:
+                    begin_art_backfill_phase(
+                        int(art_task_run_id),
+                        art_run_id=art_run_id,
+                        placeholder_count=queued_count,
+                        batch_count=batch_count,
+                        source=source,
+                        determination_skipped=True,
+                    )
+                publish_art_refresh_live(int(art_task_run_id), replace_active_units=True)
+            except Exception as exc:
+                logger.debug(
+                    f"calendar Coming Soon art follow-up live seed skipped: {exc}",
+                    extra={"emoji_type": "debug"},
+                )
         out["art_scope"] = "coming_soon_and_tv"
         out["candidates"] = len(candidates)
         out["needed"] = len(needed)
         out["enqueued"] = bool(out.get("ok")) and batch_count > 0
         out["source"] = source
+        out["art_backfill_run_id"] = art_run_id
+        out["batch_count"] = batch_count
+        if art_task_run_id is not None:
+            out["art_refresh_task_run_id"] = int(art_task_run_id)
+            out["art_refresh_task_reused"] = bool(reused_sibling)
         return out
     finally:
         session.close()

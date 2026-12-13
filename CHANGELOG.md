@@ -15,6 +15,7 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ### Changed
 
+- **Calendar Coming Soon art follow-up task**: After calendar sync determines which posters need a rebake, Updating progress runs on a sibling Art refresh task row instead of rewriting the finished Calendar sync row. Overlapping calendar runs reuse one working Art refresh. Full sync still merges art Updating into the parent pipeline task (#226).
 - **Coming Soon art determination bulk lookups**: Art determine bulk-loads display status and next-air dates once per run, ensures Layout Studio stamps once, and logs a per-run summary so nested per-item DB sessions no longer dominate calendar Coming Soon art checks (#233).
 - **Coming Soon art layout token next-air**: Layout token resolution (`ComingSoonOrNewEpDate`) reuses the same run-scoped next-air maps instead of a second nested query per series/season during determine (#233).
 - **Coming Soon art determination progress**: Calendar sync logs scanned/needed while deciding which posters to rebake and publishes live progress to Tasks and the sidebar; full sync uses the same determination live path when a task run is attached (#226).

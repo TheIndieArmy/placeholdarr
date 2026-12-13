@@ -25,6 +25,7 @@ const HISTORY_TASK_LABELS: Record<string, string> = {
   collections_sync: "Collections sync",
   watchlist_sync: "Watchlist sync",
   placeholder_refresh: "Placeholder refresh",
+  art_refresh: "Art refresh",
 };
 
 const HISTORY_TASK_FILTER_PREFERRED = [
@@ -34,6 +35,7 @@ const HISTORY_TASK_FILTER_PREFERRED = [
   "collections_sync",
   "watchlist_sync",
   "placeholder_refresh",
+  "art_refresh",
 ] as const;
 
 /** null = show all known tasks (default). */
