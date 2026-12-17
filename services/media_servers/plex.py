@@ -887,6 +887,24 @@ def update_plex_item_text(
         if plex is None:
             return "failed"
         item = plex.fetchItem(f"/library/metadata/{key}")
+        raw_section_id = getattr(item, "librarySectionID", None)
+        if raw_section_id is not None:
+            try:
+                item_section_id = int(raw_section_id)
+            except (TypeError, ValueError):
+                item_section_id = None
+            if item_section_id is not None:
+                from services.library_destinations import all_plex_section_ids
+
+                allowed_section_ids = set(all_plex_section_ids())
+                if allowed_section_ids and item_section_id not in allowed_section_ids:
+                    logger.warning(
+                        "Plex: refusing to lock status text on non-placeholder library item "
+                        f"(rating_key={key}{label_part} library_section_id={item_section_id} "
+                        f"allowed_sections={sorted(allowed_section_ids)})",
+                        extra={"emoji_type": "warning"},
+                    )
+                    return "not_found"
         wanted_title = str(title or "")
         wanted_summary = str(summary or "")
         before_title = str(getattr(item, "title", "") or "")
