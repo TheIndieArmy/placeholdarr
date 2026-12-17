@@ -9,6 +9,10 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+### Fixed
+
+- **Plex status projection real-library guard**: Status projection no longer falls back from `plex_dummy_id` to `plex_id`, and `update_plex_item_text` refuses to lock titles or summaries on Plex items outside configured placeholder library sections (#241).
+
 ## Pre-release
 
 ## Released

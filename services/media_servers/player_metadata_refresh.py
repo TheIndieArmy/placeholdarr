@@ -33,17 +33,14 @@ from services.status_projection import project_summary, project_title
 
 
 def _plex_coalesce_cached_rating_key(entity: object) -> str:
-    """Return the Plex ratingKey to use for status projection.
+    """Return the cached placeholder-library Plex ratingKey for status projection.
 
-    Prefer ``plex_dummy_id`` (placeholder-library item). ``plex_id`` may hold a
-    real-library ratingKey from playback stamping; projecting there locks status
-    text onto the real file. Fall back to ``plex_id`` only when dummy is empty
-    (legacy rows that still mirror both fields to the dummy key).
+    Uses ``plex_dummy_id`` only. Never falls back to ``plex_id``, which may hold
+    a real-library ratingKey stamped from real-file playback (#241). When
+    ``plex_dummy_id`` is empty, callers re-resolve in configured placeholder
+    Plex sections instead of locking placeholder text onto a real item.
     """
-    dummy = str(getattr(entity, "plex_dummy_id", "") or "").strip()
-    if dummy:
-        return dummy
-    return str(getattr(entity, "plex_id", "") or "").strip()
+    return str(getattr(entity, "plex_dummy_id", "") or "").strip()
 
 
 def _first_item_id(items: list[dict[str, Any]]) -> str | None:
@@ -600,10 +597,12 @@ def _push_movie(
                     extra={"emoji_type": "warning"},
                 )
             _summary_mark(summary, "plex", outcome == "ok")
-            # Drop cached keys on 404 or failures so the next block re-resolves by TMDB.
+            # Drop stale dummy key on 404/failures so the next block re-resolves by TMDB.
+            # Preserve movie.plex_id when it holds a different (real-library) rating key.
             if outcome in ("not_found", "failed"):
-                movie.plex_id = None
                 movie.plex_dummy_id = None
+                if str(getattr(movie, "plex_id", "") or "").strip() == plex_key:
+                    movie.plex_id = None
                 session.add(movie)
                 session.flush()
             elif outcome != "ok":
@@ -802,8 +801,9 @@ def _push_episode(
                 )
             _summary_mark(summary, "plex", ep_out == "ok")
             if ep_out in ("not_found", "failed"):
-                episode.plex_id = None
                 episode.plex_dummy_id = None
+                if str(getattr(episode, "plex_id", "") or "").strip() == ep_key:
+                    episode.plex_id = None
                 session.add(episode)
                 session.flush()
                 plex_ep = find_episode_by_series_tvdb(
