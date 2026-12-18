@@ -124,6 +124,11 @@ def prepare_import_recipe(
         set_cfg.pop("managed_by_section", None)
         definition["collection_set"] = set_cfg
 
+    # Imported recipes arrive with Create placeholders / Auto Add off. Arr targets
+    # are not portable, so they are chosen again on this install.
+    definition.pop("placeholders", None)
+    definition.pop("auto_add", None)
+
     normalized = validate_definition(definition)
     window = validate_active_window(raw.get("active_window"))
     ids = normalize_section_ids(section_ids[0], section_ids)

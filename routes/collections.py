@@ -12,7 +12,7 @@ from typing import Any
 
 import requests
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from starlette.concurrency import iterate_in_threadpool
@@ -33,6 +33,7 @@ from services.collections.engine import (
     validate_definition,
     window_is_active,
 )
+from services.collections import auto_add as auto_add_mod
 from services.media_servers import plex_collections
 from services.postgres.db import session_scope
 from services.postgres.models import CollectionRecipe
@@ -105,6 +106,7 @@ class PreviewPayload(BaseModel):
     plex_section_ids: list[int] | None = None
     plex_section_type: str = Field(..., pattern="^(movie|show)$")
     definition: dict[str, Any]
+    recipe_id: int | None = Field(None, ge=1)
 
 
 @router.get("/api/collections")
@@ -245,7 +247,7 @@ def _normalize_recipe_schedule(body: RecipePayload) -> tuple[dict[str, Any] | No
 @router.post("/api/collections")
 async def create_recipe(body: RecipePayload):
     try:
-        normalized = validate_definition(body.definition)
+        normalized = validate_definition(body.definition, section_type=body.plex_section_type)
         window = validate_active_window(body.active_window)
         section_ids = normalize_section_ids(body.plex_section_id, body.plex_section_ids)
         run_schedule, run_hours = _normalize_recipe_schedule(body)
@@ -291,20 +293,46 @@ async def tmdb_meta(
     media_type: str = Query("movie", pattern="^(movie|tv)$"),
     region: str = Query("US", min_length=2, max_length=2),
 ):
+    from services.collections.collection_sets import CURATED_TMDB_NETWORKS, CURATED_TMDB_STUDIOS
+
+    curated = CURATED_TMDB_STUDIOS if media_type == "movie" else CURATED_TMDB_NETWORKS
+    curated_payload = [{"id": cid, "name": name} for cid, name in curated]
+
     def _work() -> dict[str, Any]:
+        default_days = tmdb_client.default_upcoming_days()
         if not tmdb_client.tmdb_configured():
             return {
                 "configured": False,
                 "genres": [],
                 "providers": [],
                 "regions": [],
+                "studios": curated_payload,
+                "default_upcoming_days": default_days,
             }
         return {
             "configured": True,
             "genres": tmdb_client.fetch_genres(media_type),
             "providers": tmdb_client.fetch_watch_providers(media_type, region),
             "regions": tmdb_client.fetch_regions(),
+            "studios": curated_payload,
+            "default_upcoming_days": default_days,
         }
+
+    try:
+        return await asyncio.to_thread(_work)
+    except tmdb_client.TmdbError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@router.get("/api/collections/tmdb-companies")
+async def tmdb_search_companies(
+    query: str = Query(..., min_length=1, max_length=120),
+    limit: int = Query(15, ge=1, le=30),
+):
+    def _work() -> dict[str, Any]:
+        if not tmdb_client.tmdb_configured():
+            return {"configured": False, "companies": []}
+        return {"configured": True, "companies": tmdb_client.search_companies(query, limit=limit)}
 
     try:
         return await asyncio.to_thread(_work)
@@ -565,13 +593,31 @@ async def title_conflicts(body: TitleConflictsPayload):
 @router.post("/api/collections/preview")
 async def preview(body: PreviewPayload):
     def _work() -> Any:
-        validate_definition(body.definition)
-        return preview_definition(
-            body.definition,
+        # Shelf preview ignores placeholders / Auto Add blocks so incomplete setup still
+        # shows counts. Lineup (or a notice) is merged on when either mode is enabled.
+        aa = auto_add_mod.block_from_definition(body.definition)
+        aa_enabled = bool(aa and aa.get("enabled"))
+        definition = {
+            k: v for k, v in body.definition.items() if k not in ("placeholders", "auto_add")
+        }
+        validate_definition(definition, section_type=body.plex_section_type)
+        result = preview_definition(
+            definition,
             body.plex_section_id,
             body.plex_section_type,
             extra_section_ids=body.plex_section_ids,
+            auto_add_active=aa_enabled,
         )
+        section_ids = normalize_section_ids(body.plex_section_id, body.plex_section_ids)
+        if aa_enabled and result.get("mode") != "collection_set":
+            result.update(
+                auto_add_mod.preview_lineup(
+                    definition,
+                    section_type=body.plex_section_type,
+                    section_ids=section_ids,
+                )
+            )
+        return result
 
     try:
         return await asyncio.to_thread(_work)
@@ -838,6 +884,133 @@ async def explain_item(body: ExplainPayload):
         raise HTTPException(status_code=502, detail=str(exc))
 
 
+class HubOrderPayload(BaseModel):
+    plex_section_id: int = Field(..., ge=1)
+    recipe_ids: list[int] | None = None
+
+
+class HubsApplyPayload(BaseModel):
+    plex_section_id: int = Field(..., ge=1)
+    ordered_identifiers: list[str] | None = None
+    visibility: list[dict[str, Any]] | None = None
+    promote_rating_keys: list[str] | None = None
+    demote_identifiers: list[str] | None = None
+
+
+# Static /api/collections/... paths must be registered before /{recipe_id}
+# or FastAPI treats "hubs" as an integer recipe id.
+@router.post("/api/collections/hub-order/apply")
+async def apply_hub_order(body: HubOrderPayload):
+    from services.collections.hub_order import apply_hub_row_order
+
+    return await asyncio.to_thread(
+        apply_hub_row_order,
+        body.plex_section_id,
+        recipe_ids=body.recipe_ids,
+    )
+
+
+@router.get("/api/collections/hubs/items")
+async def get_collection_hub_items(
+    plex_section_id: int = Query(..., ge=1),
+    rating_key: str | None = Query(None),
+    identifier: str | None = Query(None),
+    limit: int = Query(20, ge=1, le=100),
+):
+    """Poster strip for one Ordering row (custom collection or built-in Plex hub)."""
+    from services.collections.hub_order import HubOrderError, hub_row_items
+
+    if not (rating_key or identifier):
+        raise HTTPException(status_code=400, detail="identifier or rating_key is required")
+    try:
+        return await asyncio.to_thread(
+            hub_row_items,
+            plex_section_id,
+            identifier=identifier,
+            rating_key=rating_key,
+            limit=limit,
+        )
+    except HubOrderError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.get("/api/collections/plex-art/{rating_key}")
+async def collections_plex_art(
+    rating_key: int,
+    width: int = Query(128, ge=32, le=512),
+    height: int = Query(192, ge=32, le=768),
+):
+    """Proxy a Plex metadata thumb for Ordering strips (keeps the Plex token server-side)."""
+
+    def _fetch() -> tuple[bytes, str]:
+        from services.collections.hub_order import HubOrderError
+        from services.media_servers.plex_lookup import get_plex_server
+
+        plex = get_plex_server()
+        if plex is None:
+            raise HubOrderError("Plex is not configured or unreachable")
+        try:
+            item = plex.fetchItem(int(rating_key))
+        except Exception as exc:
+            raise HubOrderError(f"Plex art unavailable for ratingKey {rating_key}") from exc
+        thumb_url = str(getattr(item, "thumbUrl", None) or "").strip()
+        if not thumb_url:
+            raise HubOrderError(f"Plex art unavailable for ratingKey {rating_key}")
+        try:
+            url = plex.transcodeImage(thumb_url, int(height), int(width), minSize=True)
+        except Exception:
+            url = thumb_url
+        response = requests.get(url, timeout=20)
+        if response.status_code >= 400 or not response.content:
+            raise HubOrderError(f"Plex art unavailable for ratingKey {rating_key}")
+        content_type = str(response.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
+        if not content_type.startswith("image/"):
+            content_type = "image/jpeg"
+        return response.content, content_type
+
+    from services.collections.hub_order import HubOrderError
+
+    try:
+        body, content_type = await asyncio.to_thread(_fetch)
+    except HubOrderError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.warning(f"collections plex-art failed rk={rating_key}: {exc}", extra={"emoji_type": "warning"})
+        raise HTTPException(status_code=502, detail="Could not load Plex art") from exc
+    return Response(
+        content=body,
+        media_type=content_type,
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@router.get("/api/collections/hubs")
+async def get_collection_hubs(plex_section_id: int = Query(..., ge=1)):
+    from services.collections.hub_order import HubOrderError, get_hubs_snapshot
+
+    try:
+        return await asyncio.to_thread(get_hubs_snapshot, plex_section_id)
+    except HubOrderError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.put("/api/collections/hubs")
+async def put_collection_hubs(body: HubsApplyPayload):
+    from services.collections.hub_order import HubOrderError, apply_hubs_draft
+
+    try:
+        return await asyncio.to_thread(
+            apply_hubs_draft,
+            body.plex_section_id,
+            ordered_identifiers=body.ordered_identifiers,
+            visibility=body.visibility,
+            promote_rating_keys=body.promote_rating_keys,
+            demote_identifiers=body.demote_identifiers,
+        )
+    except HubOrderError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
 @router.get("/api/collections/{recipe_id}")
 async def get_recipe(recipe_id: int):
     with session_scope() as session:
@@ -849,9 +1022,12 @@ async def get_recipe(recipe_id: int):
 
 
 @router.put("/api/collections/{recipe_id}")
-async def update_recipe(recipe_id: int, body: RecipePayload):
+async def update_recipe(
+    recipe_id: int,
+    body: RecipePayload,
+):
     try:
-        normalized = validate_definition(body.definition)
+        normalized = validate_definition(body.definition, section_type=body.plex_section_type)
         window = validate_active_window(body.active_window)
         section_ids = normalize_section_ids(body.plex_section_id, body.plex_section_ids)
         run_schedule, run_hours = _normalize_recipe_schedule(body)
@@ -926,7 +1102,11 @@ async def delete_recipe(
         session.delete(row)
         session.commit()
     _refresh_collections_schedule()
-    return {"ok": True, "delete_plex": bool(delete_plex), "plex_deleted": plex_deleted}
+    return {
+        "ok": True,
+        "delete_plex": bool(delete_plex),
+        "plex_deleted": plex_deleted,
+    }
 
 
 @router.post("/api/collections/{recipe_id}/run")

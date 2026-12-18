@@ -6,17 +6,23 @@ import { BrandSelect } from "../BrandSelect";
 import {
   checkCollectionTitleConflicts,
   getCollectionBuilderMeta,
+  getCollectionTmdbMeta,
   previewCollectionDefinition,
+  searchTmdbCompanies,
   type CollectionTitleConflict,
   type RecipeWritePayload,
 } from "../api/collections";
 import type {
   CollectionActiveWindow,
+  CollectionAutoAdd,
   CollectionBuilderMeta,
   CollectionDefinition,
   CollectionPreviewResponse,
   CollectionRecipe,
+  CollectionSetCategory,
   CollectionSetConfig,
+  CollectionSortOption,
+  CollectionTmdbMeta,
   CollectionVisibleOn,
   PlexSectionOption,
 } from "../types/api";
@@ -27,22 +33,33 @@ import {
   type TaskScheduleValue,
 } from "../settings/TaskScheduleEditor";
 import { ToggleSwitch } from "../ToggleSwitch";
-import { getCollectionTheme } from "./collectionTheme";
-import { VisibleOnAtCreationHelp } from "./VisibleOnAtCreationHelp";
+import { AutoAddFields, autoAddTargetsReady } from "./AutoAddFields";
+import { CollectionThemeProvider, getCollectionTheme } from "./collectionTheme";
+import { BuilderShell } from "./next/BuilderShell";
+import { ChildCollectionList } from "./next/ChildCollectionList";
+import { ChildSwitcher } from "./next/ChildSwitcher";
+import { FilmstripPoster, LineupLegend, PreviewDock } from "./next/PreviewDock";
+import { PreviewSheet } from "./next/PreviewSheet";
+import { buildFilmstrip, filmstripForLibrary } from "./next/filmstrip";
 
-type SetCategory = CollectionSetConfig["category"];
+type SetCategory = CollectionSetCategory;
 
-const CATEGORY_OPTIONS: {
+const TMDB_CATEGORIES = new Set<SetCategory>(["tmdb_charts", "tmdb_genre", "tmdb_studio"]);
+
+function isTmdbCategory(cat: SetCategory | null | undefined): boolean {
+  return Boolean(cat && TMDB_CATEGORIES.has(cat));
+}
+
+const CATALOG_CATEGORY_OPTIONS: {
   value: SetCategory;
   label: string;
   description: string;
   defaultPattern: string;
-  movieOnly?: boolean;
 }[] = [
   {
     value: "genre",
     label: "Genre",
-    description: "One collection per genre in your catalog (Action, Comedy, …).",
+    description: "One collection per genre in your catalog (Radarr / Sonarr genres).",
     defaultPattern: "Genre · {value}",
   },
   {
@@ -71,12 +88,56 @@ const CATEGORY_OPTIONS: {
   },
 ];
 
+const TMDB_CATEGORY_OPTIONS: {
+  value: SetCategory;
+  label: string;
+  description: string;
+  defaultPattern: string;
+}[] = [
+  {
+    value: "tmdb_charts",
+    label: "TMDB Charts",
+    description: "Live TMDB chart shelves: Trending Today, Trending This Week, Popular, Top Rated, and Upcoming.",
+    defaultPattern: "{value}",
+  },
+  {
+    value: "tmdb_genre",
+    label: "TMDB Genre",
+    description: "One TMDB Discover collection per TMDB genre (uses TMDB TV/movie genres directly, with optional Auto Add).",
+    defaultPattern: "{value}",
+  },
+  {
+    value: "tmdb_studio",
+    label: "TMDB Studio / Network",
+    description: "One TMDB Discover collection per movie studio or TV network, with optional Auto Add to Arr.",
+    defaultPattern: "{value}",
+  },
+];
+
+const ALL_CATEGORY_OPTIONS = [...CATALOG_CATEGORY_OPTIONS, ...TMDB_CATEGORY_OPTIONS];
+
 const RELEASE_TIMING_PRESETS = [
   { id: "upcoming", label: "Upcoming" },
   { id: "this_week", label: "Released this week" },
   { id: "this_month", label: "Released this month" },
   { id: "this_year", label: "Released this year" },
   { id: "this_decade", label: "Released this decade" },
+];
+
+const TMDB_CHART_PRESETS_MOVIE = [
+  { id: "trending_day", label: "Trending Today" },
+  { id: "trending_week", label: "Trending This Week" },
+  { id: "popular", label: "Popular Movies" },
+  { id: "top_rated", label: "Top Rated Movies" },
+  { id: "upcoming", label: "Upcoming Movies" },
+];
+
+const TMDB_CHART_PRESETS_SHOW = [
+  { id: "trending_day", label: "Trending Today" },
+  { id: "trending_week", label: "Trending This Week" },
+  { id: "popular", label: "Popular TV" },
+  { id: "top_rated", label: "Top Rated TV" },
+  { id: "upcoming", label: "On the Air" },
 ];
 
 const MOVIE_RELEASE_BASES: { value: string; label: string }[] = [
@@ -91,18 +152,63 @@ const SHOW_RELEASE_BASES: { value: string; label: string }[] = [
   { value: "latest_season", label: "Latest season premiere" },
 ];
 
+const ORIGINAL_LANGUAGE_OPTIONS: { value: string; label: string }[] = [
+  { value: "", label: "All languages" },
+  { value: "en", label: "English (en)" },
+  { value: "es", label: "Spanish (es)" },
+  { value: "fr", label: "French (fr)" },
+  { value: "de", label: "German (de)" },
+  { value: "it", label: "Italian (it)" },
+  { value: "ja", label: "Japanese (ja)" },
+  { value: "ko", label: "Korean (ko)" },
+  { value: "zh", label: "Chinese (zh)" },
+  { value: "hi", label: "Hindi (hi)" },
+  { value: "pt", label: "Portuguese (pt)" },
+  { value: "ru", label: "Russian (ru)" },
+  { value: "ar", label: "Arabic (ar)" },
+  { value: "tr", label: "Turkish (tr)" },
+  { value: "sv", label: "Swedish (sv)" },
+  { value: "da", label: "Danish (da)" },
+  { value: "no", label: "Norwegian (no)" },
+  { value: "pl", label: "Polish (pl)" },
+  { value: "nl", label: "Dutch (nl)" },
+  { value: "th", label: "Thai (th)" },
+];
+
+const POPULAR_REGION_CODES = ["US", "GB", "CA", "AU", "DE", "FR", "ES", "IT", "JP", "KR"];
+
+const SORT_OPTIONS_CATALOG: { value: CollectionSortOption; label: string }[] = [
+  { value: "title", label: "Title (A-Z)" },
+  { value: "release_date", label: "Release date" },
+  { value: "latest_aired", label: "Latest aired" },
+  { value: "rating", label: "Highest rated" },
+  { value: "popularity", label: "Popularity" },
+];
+
+const SORT_OPTIONS_TMDB: { value: CollectionSortOption; label: string }[] = [
+  { value: "popularity", label: "TMDB popularity / list order" },
+  { value: "rating", label: "Highest rated" },
+  { value: "release_date", label: "Release date" },
+  { value: "title", label: "Title (A-Z)" },
+];
+
 function defaultSetConfig(category: SetCategory = "genre"): CollectionSetConfig {
-  const meta = CATEGORY_OPTIONS.find((d) => d.value === category) ?? CATEGORY_OPTIONS[0];
+  const meta = ALL_CATEGORY_OPTIONS.find((d) => d.value === category) ?? ALL_CATEGORY_OPTIONS[0];
+  const tmdb = isTmdbCategory(category);
   return {
     category: meta.value,
-    selection_mode: "all",
-    values: [],
+    selection_mode: tmdb ? "include" : "all",
+    values: category === "tmdb_charts" ? ["trending_week", "popular", "upcoming"] : [],
     title_pattern: meta.defaultPattern,
-    sort: "title",
-    limit: null,
+    sort: tmdb ? "popularity" : "title",
+    limit: tmdb ? 20 : null,
     min_items: 1,
     instance_key: null,
     release_basis: category === "release_timing" ? "theater" : null,
+    region: null,
+    original_language: null,
+    upcoming_days: null,
+    upcoming_release_type: null,
   };
 }
 
@@ -110,14 +216,16 @@ function setDefinition(
   config: CollectionSetConfig,
   adoptExisting = false,
   visibleOn: CollectionVisibleOn | null = null,
+  autoAdd: CollectionAutoAdd | null = null,
 ): CollectionDefinition {
+  const tmdb = isTmdbCategory(config.category);
   return {
     mode: "collection_set",
     collection_set: config,
     sources: [{ type: "catalog" }],
     filters: [],
     limit: config.limit ?? null,
-    sort: config.sort ?? "title",
+    sort: config.sort ?? (tmdb ? "popularity" : "title"),
     pins: { include: [], exclude: [] },
     ...(adoptExisting ? { adopt_existing: true } : {}),
     visible_on: {
@@ -125,6 +233,7 @@ function setDefinition(
       home: Boolean(visibleOn?.home),
       shared: Boolean(visibleOn?.shared),
     },
+    ...(tmdb && autoAdd ? { auto_add: autoAdd } : {}),
   };
 }
 
@@ -182,11 +291,17 @@ export function CollectionSetEditor(props: {
     props.recipe?.active_window ?? null,
   );
   const [adoptExisting, setAdoptExisting] = useState(Boolean(props.recipe?.definition?.adopt_existing));
-  const [visibleOn, setVisibleOn] = useState<CollectionVisibleOn>(() => ({
-    library: Boolean(props.recipe?.definition?.visible_on?.library),
-    home: Boolean(props.recipe?.definition?.visible_on?.home),
-    shared: Boolean(props.recipe?.definition?.visible_on?.shared),
-  }));
+  const visibleOn = useMemo<CollectionVisibleOn>(
+    () => ({
+      library: Boolean(props.recipe?.definition?.visible_on?.library),
+      home: Boolean(props.recipe?.definition?.visible_on?.home),
+      shared: Boolean(props.recipe?.definition?.visible_on?.shared),
+    }),
+    [props.recipe?.definition?.visible_on],
+  );
+  const [autoAdd, setAutoAdd] = useState<CollectionAutoAdd | null>(
+    () => props.recipe?.definition?.auto_add ?? null,
+  );
   const [nameCheck, setNameCheck] = useState<
     | { status: "idle" }
     | { status: "loading" }
@@ -201,6 +316,13 @@ export function CollectionSetEditor(props: {
     return { ...defaultSetConfig(cat), ...rest, category: cat, values: existing?.values ?? [] };
   });
 
+  // Live TMDB company search (movies only, for tmdb_studio).
+  const [studioQuery, setStudioQuery] = useState("");
+  const [studioResults, setStudioResults] = useState<{ id: number; name: string }[]>([]);
+  const [studioSearching, setStudioSearching] = useState(false);
+
+  const tmdbCategory = isTmdbCategory(setConfig.category);
+
   const snapshot = useMemo(
     () =>
       JSON.stringify({
@@ -211,6 +333,7 @@ export function CollectionSetEditor(props: {
         activeWindow,
         adoptExisting,
         visibleOn,
+        autoAdd: tmdbCategory ? autoAdd : null,
         setConfig: {
           category: setConfig.category,
           selection_mode: setConfig.selection_mode,
@@ -221,6 +344,10 @@ export function CollectionSetEditor(props: {
           min_items: setConfig.min_items,
           instance_key: setConfig.instance_key,
           release_basis: setConfig.release_basis,
+          region: setConfig.region,
+          original_language: setConfig.original_language,
+          upcoming_days: setConfig.upcoming_days,
+          upcoming_release_type: setConfig.upcoming_release_type,
         },
       }),
     [
@@ -232,6 +359,8 @@ export function CollectionSetEditor(props: {
       activeWindow,
       adoptExisting,
       visibleOn,
+      autoAdd,
+      tmdbCategory,
       setConfig,
     ],
   );
@@ -255,54 +384,57 @@ export function CollectionSetEditor(props: {
   );
   const hasLibrary = sectionIds.length > 0;
   const sectionType: "movie" | "show" = section?.type ?? props.recipe?.plex_section_type ?? "movie";
-
-  const runCheckNames = async () => {
-    if (!sectionId || sectionIds.length === 0) return;
-    const pattern = setConfig.title_pattern.trim() || defaultSetConfig(setConfig.category).title_pattern;
-    if (!pattern.includes("{value}")) return;
-    setNameCheck({ status: "loading" });
-    try {
-      const { dimension: _omit, ...rest } = setConfig;
-      const config: CollectionSetConfig = {
-        ...rest,
-        category: setConfig.category,
-        title_pattern: pattern,
-        values: setConfig.selection_mode === "all" ? [] : setConfig.values,
-        instance_key: setConfig.category === "tag" ? setConfig.instance_key : null,
-        release_basis: setConfig.category === "release_timing" ? setConfig.release_basis : null,
-      };
-      const result = await checkCollectionTitleConflicts({
-        plex_section_id: sectionId,
-        plex_section_ids: sectionIds,
-        plex_section_type: sectionType,
-        collection_title: pattern,
-        definition: setDefinition(config, adoptExisting, visibleOn),
-        recipe_id: props.recipe?.id ?? null,
-      });
-      const blocking = (result.conflicts || []).filter((c) => c.reason !== "ours");
-      if (blocking.length === 0) {
-        setNameCheck({ status: "ok" });
-        return;
-      }
-      setNameCheck({ status: "conflict", conflicts: blocking });
-    } catch (err) {
-      setNameCheck({
-        status: "error",
-        message: err instanceof Error ? err.message : "Could not check those names",
-      });
-    }
-  };
+  const selectedLibraries = useMemo(
+    () => props.sections.filter((s) => sectionIds.includes(s.id)),
+    [props.sections, sectionIds],
+  );
 
   const [builderMeta, setBuilderMeta] = useState<CollectionBuilderMeta | null>(null);
+  const [tmdbMeta, setTmdbMeta] = useState<CollectionTmdbMeta | null>(null);
   useEffect(() => {
     if (!hasLibrary) {
       setBuilderMeta(null);
+      setTmdbMeta(null);
       return;
     }
     getCollectionBuilderMeta(sectionType)
       .then(setBuilderMeta)
       .catch(() => setBuilderMeta(null));
+    getCollectionTmdbMeta(sectionType === "show" ? "tv" : "movie", "US")
+      .then(setTmdbMeta)
+      .catch(() => setTmdbMeta(null));
   }, [hasLibrary, sectionType]);
+
+  // Debounced TMDB company search for movie studios.
+  useEffect(() => {
+    if (setConfig.category !== "tmdb_studio" || sectionType !== "movie") {
+      setStudioResults([]);
+      return;
+    }
+    const q = studioQuery.trim();
+    if (q.length < 2) {
+      setStudioResults([]);
+      return;
+    }
+    let cancelled = false;
+    setStudioSearching(true);
+    const timer = window.setTimeout(() => {
+      searchTmdbCompanies(q, 12)
+        .then((res) => {
+          if (!cancelled) setStudioResults(res.companies ?? []);
+        })
+        .catch(() => {
+          if (!cancelled) setStudioResults([]);
+        })
+        .finally(() => {
+          if (!cancelled) setStudioSearching(false);
+        });
+    }, 300);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [setConfig.category, sectionType, studioQuery]);
 
   const catalogOptions = useMemo(() => {
     if (setConfig.category === "genre") {
@@ -324,8 +456,40 @@ export function CollectionSetEditor(props: {
         .filter((t) => !key || t.instance_key === key)
         .map((t) => ({ id: String(t.tag_id), label: t.label }));
     }
+    if (setConfig.category === "tmdb_charts") {
+      return sectionType === "show" ? TMDB_CHART_PRESETS_SHOW : TMDB_CHART_PRESETS_MOVIE;
+    }
+    if (setConfig.category === "tmdb_genre") {
+      return (tmdbMeta?.genres || []).map((g) => ({ id: String(g.id), label: g.name }));
+    }
+    if (setConfig.category === "tmdb_studio") {
+      const curated = (tmdbMeta?.studios || []).map((s) => ({
+        id: `${s.id}:${s.name}`,
+        label: s.name,
+      }));
+      const seen = new Set(curated.map((c) => c.id.toLowerCase()));
+      // Keep any custom searched studios already selected visible as chips.
+      const extras: { id: string; label: string }[] = [];
+      for (const val of setConfig.values) {
+        if (seen.has(val.toLowerCase())) continue;
+        const colon = val.indexOf(":");
+        if (colon > 0) {
+          extras.push({ id: val, label: val.slice(colon + 1) });
+          seen.add(val.toLowerCase());
+        }
+      }
+      return [...extras, ...curated];
+    }
     return [] as { id: string; label: string }[];
-  }, [builderMeta, hasLibrary, setConfig.category, setConfig.instance_key]);
+  }, [
+    builderMeta,
+    tmdbMeta,
+    hasLibrary,
+    sectionType,
+    setConfig.category,
+    setConfig.instance_key,
+    setConfig.values,
+  ]);
 
   const releaseBasisOptions = sectionType === "show" ? SHOW_RELEASE_BASES : MOVIE_RELEASE_BASES;
 
@@ -363,17 +527,93 @@ export function CollectionSetEditor(props: {
     }
   }, [setConfig.category, setConfig.release_basis, sectionType, releaseBasisOptions]);
 
+  const currentDefinition = useMemo(
+    () => setDefinition(setConfig, adoptExisting, visibleOn, tmdbCategory ? autoAdd : null),
+    [setConfig, adoptExisting, visibleOn, tmdbCategory, autoAdd],
+  );
+  const autoAddEnabled = Boolean(tmdbCategory && autoAdd?.enabled);
+  const previewAutoAdd = useMemo<CollectionAutoAdd | null>(
+    () => (autoAddEnabled ? { enabled: true, targets: [], prune_days: 7 } : null),
+    [autoAddEnabled],
+  );
+  const previewDefinition = useMemo(
+    () => setDefinition(setConfig, adoptExisting, visibleOn, previewAutoAdd),
+    [setConfig, adoptExisting, visibleOn, previewAutoAdd],
+  );
+
+  const runCheckNames = async () => {
+    if (!sectionId || sectionIds.length === 0) return;
+    const pattern = setConfig.title_pattern.trim() || defaultSetConfig(setConfig.category).title_pattern;
+    if (!pattern.includes("{value}")) return;
+    setNameCheck({ status: "loading" });
+    try {
+      const { dimension: _omit, ...rest } = setConfig;
+      const config: CollectionSetConfig = {
+        ...rest,
+        category: setConfig.category,
+        title_pattern: pattern,
+        values: setConfig.selection_mode === "all" ? [] : setConfig.values,
+        instance_key: setConfig.category === "tag" ? setConfig.instance_key : null,
+        release_basis: setConfig.category === "release_timing" ? setConfig.release_basis : null,
+      };
+      const result = await checkCollectionTitleConflicts({
+        plex_section_id: sectionId,
+        plex_section_ids: sectionIds,
+        plex_section_type: sectionType,
+        collection_title: pattern,
+        definition: setDefinition(config, adoptExisting, visibleOn, tmdbCategory ? autoAdd : null),
+        recipe_id: props.recipe?.id ?? null,
+      });
+      const blocking = (result.conflicts || []).filter((c) => c.reason !== "ours");
+      if (blocking.length === 0) {
+        setNameCheck({ status: "ok" });
+        return;
+      }
+      setNameCheck({ status: "conflict", conflicts: blocking });
+    } catch (err) {
+      setNameCheck({
+        status: "error",
+        message: err instanceof Error ? err.message : "Could not check those names",
+      });
+    }
+  };
+
+  // --- Live Set Preview + Selected Child Preview for PreviewDock & PreviewSheet ---
   const [preview, setPreview] = useState<CollectionPreviewResponse | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
 
+  const [selectedChildTitle, setSelectedChildTitle] = useState<string | null>(null);
+  const [childPreview, setChildPreview] = useState<CollectionPreviewResponse | null>(null);
+  const [childPreviewLoading, setChildPreviewLoading] = useState(false);
+  const [childPreviewError, setChildPreviewError] = useState<string | null>(null);
+  const [focusLibraryId, setFocusLibraryId] = useState<number | null>(null);
+  const [sheetOpen, setSheetOpen] = useState(false);
+
+  useEffect(() => {
+    if (!sectionIds.length) {
+      setFocusLibraryId(null);
+      return;
+    }
+    if (focusLibraryId == null || !sectionIds.includes(focusLibraryId)) {
+      setFocusLibraryId(sectionIds[0]);
+    }
+  }, [sectionIds, focusLibraryId]);
+
   const runPreview = useCallback(async () => {
     if (!sectionId) {
+      setPreview(null);
       setPreviewError("Select at least one Plex library");
       return;
     }
     if (setConfig.category === "tag" && !setConfig.instance_key) {
+      setPreview(null);
       setPreviewError("Pick a Radarr/Sonarr instance for tag sets");
+      return;
+    }
+    if (setConfig.selection_mode === "include" && setConfig.values.length === 0) {
+      setPreview(null);
+      setPreviewError(null);
       return;
     }
     setPreviewLoading(true);
@@ -383,7 +623,7 @@ export function CollectionSetEditor(props: {
         plex_section_id: sectionId,
         plex_section_ids: sectionIds,
         plex_section_type: sectionType,
-        definition: setDefinition(setConfig, adoptExisting, visibleOn),
+        definition: previewDefinition,
       });
       setPreview(result);
     } catch (err) {
@@ -392,13 +632,13 @@ export function CollectionSetEditor(props: {
     } finally {
       setPreviewLoading(false);
     }
-  }, [sectionId, sectionIds, sectionType, setConfig, adoptExisting, visibleOn]);
+  }, [sectionId, sectionIds, sectionType, setConfig.category, setConfig.instance_key, setConfig.selection_mode, setConfig.values.length, previewDefinition]);
 
   useEffect(() => {
     if (!sectionId) return;
     const timer = window.setTimeout(() => {
       void runPreview();
-    }, 400);
+    }, 450);
     return () => window.clearTimeout(timer);
   }, [
     sectionId,
@@ -406,23 +646,73 @@ export function CollectionSetEditor(props: {
     setConfig.category,
     setConfig.selection_mode,
     setConfig.values,
+    setConfig.title_pattern,
+    setConfig.limit,
+    setConfig.sort,
     setConfig.min_items,
     setConfig.instance_key,
     setConfig.release_basis,
+    setConfig.region,
+    setConfig.original_language,
+    setConfig.upcoming_days,
+    setConfig.upcoming_release_type,
+    autoAddEnabled,
     runPreview,
   ]);
 
-  const previewLibraryBreakdown = useMemo(() => {
-    if (!preview?.libraries?.length) return [];
-    return preview.libraries.map((lib) => {
-      const section = props.sections.find((s) => s.id === lib.plex_section_id);
-      return {
-        id: lib.plex_section_id,
-        title: section?.title ?? `Section ${lib.plex_section_id}`,
-        count: lib.in_target_library ?? 0,
-      };
-    });
-  }, [preview?.libraries, props.sections]);
+  const childRows = useMemo(() => preview?.set_collections ?? [], [preview?.set_collections]);
+
+  useEffect(() => {
+    if (!childRows.length) {
+      setSelectedChildTitle(null);
+      return;
+    }
+    if (!selectedChildTitle || !childRows.some((r) => r.title === selectedChildTitle)) {
+      setSelectedChildTitle(childRows[0].title);
+    }
+  }, [childRows, selectedChildTitle]);
+
+  const selectedChild = useMemo(
+    () => childRows.find((r) => r.title === selectedChildTitle) ?? childRows[0] ?? null,
+    [childRows, selectedChildTitle],
+  );
+
+  // Preview the selected child collection so PreviewDock renders its poster filmstrip + Auto Add lineup.
+  useEffect(() => {
+    if (!sectionId || !selectedChild?.definition) {
+      setChildPreview(null);
+      setChildPreviewError(null);
+      return;
+    }
+    let cancelled = false;
+    setChildPreviewLoading(true);
+    setChildPreviewError(null);
+    const childDef: CollectionDefinition = {
+      ...selectedChild.definition,
+      ...(previewAutoAdd ? { auto_add: previewAutoAdd } : {}),
+    };
+    previewCollectionDefinition({
+      plex_section_id: sectionId,
+      plex_section_ids: sectionIds,
+      plex_section_type: sectionType,
+      definition: childDef,
+    })
+      .then((res) => {
+        if (!cancelled) setChildPreview(res);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setChildPreview(null);
+          setChildPreviewError(err instanceof Error ? err.message : "Child preview failed");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setChildPreviewLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sectionId, sectionIds, sectionType, selectedChild, previewAutoAdd]);
 
   const toggleValue = (id: string) => {
     setSetConfig((prev) => {
@@ -434,12 +724,30 @@ export function CollectionSetEditor(props: {
     });
   };
 
+  const addCustomStudio = (company: { id: number; name: string }) => {
+    const val = `${company.id}:${company.name}`;
+    setSetConfig((prev) => {
+      if (prev.values.some((v) => v.toLowerCase() === val.toLowerCase() || v.startsWith(`${company.id}:`))) {
+        return prev;
+      }
+      return {
+        ...prev,
+        selection_mode: prev.selection_mode === "all" ? "include" : prev.selection_mode,
+        values: [...prev.values, val],
+      };
+    });
+    setStudioQuery("");
+    setStudioResults([]);
+  };
+
+  const autoAddReady = !tmdbCategory || autoAddTargetsReady(autoAdd);
   const canSave =
     name.trim().length > 0 &&
     sectionIds.length > 0 &&
     setConfig.title_pattern.includes("{value}") &&
     (setConfig.selection_mode !== "include" || setConfig.values.length > 0) &&
-    (setConfig.category !== "tag" || Boolean(setConfig.instance_key));
+    (setConfig.category !== "tag" || Boolean(setConfig.instance_key)) &&
+    autoAddReady;
 
   const handleSave = () => {
     if (!canSave || !sectionId) return;
@@ -452,6 +760,8 @@ export function CollectionSetEditor(props: {
       values: setConfig.selection_mode === "all" ? [] : setConfig.values,
       instance_key: setConfig.category === "tag" ? setConfig.instance_key : null,
       release_basis: setConfig.category === "release_timing" ? setConfig.release_basis : null,
+      region: tmdbCategory ? (setConfig.region || null) : null,
+      original_language: tmdbCategory ? (setConfig.original_language || null) : null,
     };
     props.onSave({
       name: name.trim(),
@@ -460,7 +770,7 @@ export function CollectionSetEditor(props: {
       plex_section_ids: sectionIds,
       plex_section_type: sectionType,
       collection_title: pattern,
-      definition: setDefinition(config, adoptExisting, visibleOn),
+      definition: setDefinition(config, adoptExisting, visibleOn, tmdbCategory ? autoAdd : null),
       run_interval_hours: followGlobalSchedule
         ? null
         : runSchedule.mode === "interval"
@@ -471,34 +781,139 @@ export function CollectionSetEditor(props: {
     });
   };
 
-  const categoryMeta = CATEGORY_OPTIONS.find((d) => d.value === setConfig.category) ?? CATEGORY_OPTIONS[0];
+  const categoryMeta =
+    ALL_CATEGORY_OPTIONS.find((d) => d.value === setConfig.category) ?? ALL_CATEGORY_OPTIONS[0];
+  const sortOptions = tmdbCategory ? SORT_OPTIONS_TMDB : SORT_OPTIONS_CATALOG;
 
-  return (
-    <div className="flex flex-col gap-4 pb-10">
+  const regionSelectOptions = useMemo(() => {
+    const raw = tmdbMeta?.regions ?? [];
+    const byCode = new Map<string, string>();
+    for (const r of raw) {
+      const code = String(r.code || "").trim().toUpperCase();
+      if (code) byCode.set(code, String(r.name || code));
+    }
+    const pinned: { value: string; label: string }[] = [];
+    const pinnedSet = new Set<string>();
+    for (const code of POPULAR_REGION_CODES) {
+      const name = byCode.get(code);
+      if (name) {
+        pinned.push({ value: code, label: `${name} (${code})` });
+        pinnedSet.add(code);
+      }
+    }
+    const rest = Array.from(byCode.entries())
+      .filter(([code]) => !pinnedSet.has(code))
+      .sort((a, b) => a[1].localeCompare(b[1]))
+      .map(([code, name]) => ({ value: code, label: `${name} (${code})` }));
+    if (!pinned.length && !rest.length) {
+      return [
+        { value: "", label: "All regions" },
+        { value: "US", label: "United States (US)" },
+      ];
+    }
+    return [{ value: "", label: "All regions" }, ...pinned, ...rest];
+  }, [tmdbMeta?.regions]);
+
+  const selectCategory = (cat: SetCategory) => {
+    setSetConfig((prev) => {
+      const defaults = defaultSetConfig(cat);
+      return {
+        ...defaults,
+        selection_mode: isTmdbCategory(cat) ? "include" : prev.selection_mode === "all" ? "all" : prev.selection_mode,
+        values: defaults.values,
+        instance_key: cat === "tag" ? prev.instance_key || arrInstances[0]?.instance_key || null : null,
+        release_basis:
+          cat === "release_timing" ? (sectionType === "show" ? "premiered" : "theater") : null,
+        region: isTmdbCategory(cat) ? prev.region ?? null : null,
+        original_language: isTmdbCategory(cat) ? prev.original_language ?? null : null,
+        upcoming_days: cat === "tmdb_charts" ? prev.upcoming_days ?? null : null,
+        upcoming_release_type: cat === "tmdb_charts" ? prev.upcoming_release_type ?? null : null,
+        managed_by_section: prev.managed_by_section,
+      };
+    });
+  };
+
+  const defaultUpcomingDays = tmdbMeta?.default_upcoming_days ?? 30;
+  const upcomingChartSelected = useMemo(() => {
+    if (setConfig.category !== "tmdb_charts") return false;
+    if (setConfig.selection_mode === "all") return true;
+    const hasUpcoming = setConfig.values.some((v) => v.toLowerCase() === "upcoming");
+    return setConfig.selection_mode === "include" ? hasUpcoming : !hasUpcoming;
+  }, [setConfig.category, setConfig.selection_mode, setConfig.values]);
+  const upcomingReleaseTypeOptions = useMemo(
+    () =>
+      sectionType === "show"
+        ? [
+            { value: "air_date", label: "Airing episodes" },
+            { value: "premiered", label: "Series premiere" },
+          ]
+        : [
+            { value: "theater", label: "Theatrical release" },
+            { value: "digital", label: "Digital release" },
+            { value: "physical", label: "Physical release" },
+            { value: "all", label: "Any release type" },
+          ],
+    [sectionType],
+  );
+
+  const uniqueMissingTotal = preview?.missing_from_arr_count ?? 0;
+  const wouldAddTotal = preview?.would_add_total ?? 0;
+  const dockSummaryExtra = useMemo(() => {
+    if (!preview || !childRows.length) return null;
+    if (tmdbCategory && autoAdd?.enabled && wouldAddTotal > 0) {
+      return `Set total: ${wouldAddTotal} unique to add across ${childRows.length} collection${
+        childRows.length === 1 ? "" : "s"
+      }`;
+    }
+    if (tmdbCategory && uniqueMissingTotal > 0) {
+      return `Set total: ${uniqueMissingTotal} unique not in catalog`;
+    }
+    return `${preview.set_built_count ?? childRows.length} of ${childRows.length} collections built`;
+  }, [preview, childRows.length, tmdbCategory, autoAdd?.enabled, wouldAddTotal, uniqueMissingTotal]);
+
+  const dockEmptyMessage = !hasLibrary
+    ? "Select a Plex library to preview this set."
+    : setConfig.selection_mode === "include" && setConfig.values.length === 0
+      ? `Pick one or more ${categoryMeta.label.toLowerCase()} values to preview.`
+      : preview && !childRows.length
+        ? "No collections match these settings yet."
+        : null;
+
+  const sheetFilmstripItems = useMemo(
+    () => filmstripForLibrary(buildFilmstrip(childPreview), focusLibraryId).filter((item) => !item.outsideLibrary),
+    [childPreview, focusLibraryId],
+  );
+
+  const actionButtons = (
+    <>
+      <button type="button" className={theme.cancelButton} onClick={props.onCancel}>
+        Cancel
+      </button>
+      <button
+        type="button"
+        disabled={!canSave || props.saving}
+        onClick={handleSave}
+        className={`rounded-lg px-4 py-2 text-[14px] font-headline uppercase tracking-wider ${FG_ON_ACCENT_TEXT_CLASS} disabled:opacity-40`}
+        style={accentFilledStyle(accentHex)}
+      >
+        {props.saving ? "Saving…" : "Save"}
+      </button>
+    </>
+  );
+
+  const configContent = (
+    <div className="flex flex-col gap-4 pb-6">
       <div className="flex items-center justify-between gap-3">
         <div>
           <h2 className={`text-[22px] font-headline uppercase tracking-wider ${theme.heading}`}>
             Collection Set
           </h2>
           <p className={`mt-1 text-[14px] max-w-2xl ${theme.muted}`}>
-            Build many Plex collections from one Collection Set. Select a category such as genre or decade,
-            then sync the values you want without writing a recipe for each.
+            Build many Plex collections from one Collection Set. Pick a catalog category or a live TMDB category,
+            then sync all selected collections without writing a recipe for each.
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          <button type="button" className={theme.cancelButton} onClick={props.onCancel}>
-            Cancel
-          </button>
-          <button
-            type="button"
-            disabled={!canSave || props.saving}
-            onClick={handleSave}
-            className={`rounded-lg px-4 py-2 text-[14px] font-headline uppercase tracking-wider ${FG_ON_ACCENT_TEXT_CLASS} disabled:opacity-40`}
-            style={accentFilledStyle(accentHex)}
-          >
-            {props.saving ? "Saving…" : "Save"}
-          </button>
-        </div>
+        <div className="flex items-center gap-2">{actionButtons}</div>
       </div>
 
       {props.saveError ? (
@@ -552,7 +967,7 @@ export function CollectionSetEditor(props: {
               className={theme.field}
               style={{ width: 240 }}
               value={name}
-              placeholder="e.g. Movie genres"
+              placeholder="e.g. TMDB Charts"
               onChange={(e) => setName(e.target.value)}
             />
           </label>
@@ -566,6 +981,10 @@ export function CollectionSetEditor(props: {
             />
           </label>
         </div>
+        <p className={`text-[12px] ${theme.muted}`}>
+          New collections appear in the library&apos;s Collections tab. To show them on Recommended, Home, or Shared
+          Home, use the Ordering page after you create the set.
+        </p>
         <div className="space-y-3">
           <div className={`text-[12px] font-headline uppercase tracking-wider ${theme.muted}`}>Schedule</div>
           <TaskScheduleEditor
@@ -654,38 +1073,62 @@ export function CollectionSetEditor(props: {
           </div>
         </div>
         <div className="flex flex-col gap-3">
-          <div className="flex flex-wrap gap-2">
-            {CATEGORY_OPTIONS.map((opt) => {
-              const active = setConfig.category === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() =>
-                    setSetConfig((prev) => ({
-                      ...defaultSetConfig(opt.value),
-                      selection_mode: prev.selection_mode,
-                      values: [],
-                      instance_key: opt.value === "tag" ? prev.instance_key || arrInstances[0]?.instance_key || null : null,
-                      release_basis:
-                        opt.value === "release_timing"
-                          ? sectionType === "show"
-                            ? "premiered"
-                            : "theater"
-                          : null,
-                      managed_by_section: prev.managed_by_section,
-                    }))
-                  }
-                  className={`rounded-lg px-3 py-1.5 text-[13px] border transition-colors ${
-                    active ? `${FG_ON_ACCENT_TEXT_CLASS} border-transparent` : theme.chipInactive
-                  }`}
-                  style={active ? accentFilledStyle(accentHex) : undefined}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className={`w-16 shrink-0 text-[11px] font-headline uppercase tracking-wider ${theme.muted}`}>
+                Catalog
+              </span>
+              {CATALOG_CATEGORY_OPTIONS.map((opt) => {
+                const active = setConfig.category === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => selectCategory(opt.value)}
+                    className={`rounded-lg px-3 py-1.5 text-[13px] border transition-colors ${
+                      active ? `${FG_ON_ACCENT_TEXT_CLASS} border-transparent` : theme.chipInactive
+                    }`}
+                    style={active ? accentFilledStyle(accentHex) : undefined}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className={`w-16 shrink-0 text-[11px] font-headline uppercase tracking-wider ${theme.muted}`}>
+                TMDB
+              </span>
+              {TMDB_CATEGORY_OPTIONS.map((opt) => {
+                const active = setConfig.category === opt.value;
+                const label =
+                  opt.value === "tmdb_studio"
+                    ? sectionType === "show"
+                      ? "TMDB Network"
+                      : "TMDB Studio"
+                    : opt.label;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => selectCategory(opt.value)}
+                    className={`rounded-lg px-3 py-1.5 text-[13px] border transition-colors ${
+                      active ? `${FG_ON_ACCENT_TEXT_CLASS} border-transparent` : theme.chipInactive
+                    }`}
+                    style={active ? accentFilledStyle(accentHex) : undefined}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
+
+          {tmdbCategory && tmdbMeta && !tmdbMeta.configured ? (
+            <p className="text-[13px] text-amber-300/90">
+              TMDB API key is not configured yet. Add one under Settings to use TMDB collection sets.
+            </p>
+          ) : null}
 
           {setConfig.category === "tag" ? (
             hasLibrary ? (
@@ -718,7 +1161,6 @@ export function CollectionSetEditor(props: {
             <label className={`flex items-center gap-2 ${theme.label}`}>
               Based on
               <BrandSelect
-                triggerClassName="min-w-[8rem] shrink-0"
                 value={setConfig.release_basis ?? (sectionType === "show" ? "premiered" : "theater")}
                 options={releaseBasisOptions.map((opt) => ({
                   value: opt.value,
@@ -816,6 +1258,7 @@ export function CollectionSetEditor(props: {
             Use <code className="font-mono">{"{value}"}</code> for the value label. Optional:{" "}
             <code className="font-mono">{"{category}"}</code>.
           </p>
+
           <label className={`flex items-center gap-2 ${theme.label}`}>
             Values
             <BrandSelect
@@ -835,6 +1278,35 @@ export function CollectionSetEditor(props: {
               ariaLabel="Values"
             />
           </label>
+
+          {setConfig.category === "tmdb_studio" && sectionType === "movie" && setConfig.selection_mode !== "all" ? (
+            <div className="space-y-2 max-w-md">
+              <div className="flex items-center gap-2">
+                <input
+                  className={`${theme.field} flex-1`}
+                  value={studioQuery}
+                  placeholder="Search any TMDB studio (e.g. A24, Pixar, Blumhouse)…"
+                  onChange={(e) => setStudioQuery(e.target.value)}
+                />
+                {studioSearching ? <span className={`text-[12px] ${theme.muted}`}>Searching…</span> : null}
+              </div>
+              {studioResults.length > 0 ? (
+                <div className="flex flex-wrap gap-1.5">
+                  {studioResults.map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => addCustomStudio(c)}
+                      className={`rounded-md px-2.5 py-1 text-[12px] border ${theme.chipInactive}`}
+                    >
+                      + {c.name}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           {setConfig.selection_mode !== "all" ? (
             <div className="flex flex-wrap gap-1.5">
               {catalogOptions.length ? (
@@ -867,133 +1339,313 @@ export function CollectionSetEditor(props: {
               {catalogOptions.length === 1 ? "" : "s"}.
             </p>
           )}
-        </div>
-      </div>
 
-      <div className={`${theme.blockCard} space-y-3 overflow-hidden p-4`}>
-        <div className={theme.blockHeader}>
-          <span className="material-symbols-outlined mt-0.5 shrink-0" style={{ fontSize: 16, color: accentHex }} aria-hidden>
-            display_settings
-          </span>
-          <div className="min-w-0 flex-1 space-y-1">
-            <div className={theme.blockTitle}>Display</div>
-            <div className={theme.blockSubtitle}>Visible On defaults when each set collection is created</div>
-          </div>
-        </div>
-        <div>
-          <VisibleOnAtCreationHelp
-            titleClassName={theme.blockTitle}
-            mutedClassName={theme.muted}
-            plexPassClassName={isLight ? "text-amber-800" : "text-amber-200"}
-          />
-          <div className="flex flex-col gap-2">
-            {(
-              [
-                { key: "library" as const, label: "Library Recommended" },
-                { key: "home" as const, label: "Home" },
-                { key: "shared" as const, label: "Shared users' Home" },
-              ] as const
-            ).map((opt) => {
-              const checked = Boolean(visibleOn[opt.key]);
-              return (
-                <label
-                  key={opt.key}
-                  className={`flex items-center gap-2 text-[13px] cursor-pointer ${theme.label}`}
-                >
-                  <BrandCheckbox
-                    checked={checked}
-                    size="sm"
-                    accentHex={accentHex}
-                    ariaLabel={opt.label}
-                    onChange={(next) =>
-                      setVisibleOn((prev) => ({
-                        ...prev,
-                        [opt.key]: next,
-                      }))
+          {tmdbCategory ? (
+            <div className="space-y-3 pt-1">
+              <div className="flex flex-wrap items-center gap-4">
+                <label className={`flex items-center gap-2 ${theme.label}`}>
+                  Region
+                  <BrandSelect
+                    triggerClassName="min-w-[11rem] shrink-0"
+                    value={setConfig.region ?? ""}
+                    options={regionSelectOptions}
+                    onChange={(value) =>
+                      setSetConfig((prev) => ({ ...prev, region: value || null }))
                     }
+                    ariaLabel="TMDB region"
                   />
-                  <span>{opt.label}</span>
                 </label>
-              );
-            })}
+                <label className={`flex items-center gap-2 ${theme.label}`}>
+                  Original language
+                  <BrandSelect
+                    triggerClassName="min-w-[10rem] shrink-0"
+                    value={setConfig.original_language ?? ""}
+                    options={ORIGINAL_LANGUAGE_OPTIONS}
+                    onChange={(value) =>
+                      setSetConfig((prev) => ({ ...prev, original_language: value || null }))
+                    }
+                    ariaLabel="TMDB original language"
+                  />
+                </label>
+              </div>
+              {upcomingChartSelected ? (
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className={theme.label}>Look at next</span>
+                    <input
+                      type="number"
+                      className={theme.field}
+                      style={{ width: 78 }}
+                      min={1}
+                      max={3650}
+                      placeholder={String(defaultUpcomingDays)}
+                      value={setConfig.upcoming_days ?? ""}
+                      aria-label="Upcoming lookahead days"
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        if (!raw) {
+                          setSetConfig((prev) => ({ ...prev, upcoming_days: null }));
+                          return;
+                        }
+                        const n = Number(raw);
+                        if (Number.isFinite(n) && n >= 1) {
+                          setSetConfig((prev) => ({
+                            ...prev,
+                            upcoming_days: Math.min(3650, Math.round(n)),
+                          }));
+                        }
+                      }}
+                    />
+                    <span className={theme.label}>days based on</span>
+                    <BrandSelect
+                      triggerClassName="min-w-[10.5rem] shrink-0"
+                      value={
+                        setConfig.upcoming_release_type ??
+                        (sectionType === "show" ? "air_date" : "theater")
+                      }
+                      options={upcomingReleaseTypeOptions}
+                      onChange={(value) =>
+                        setSetConfig((prev) => ({ ...prev, upcoming_release_type: value || null }))
+                      }
+                      ariaLabel="Upcoming release type"
+                    />
+                    <span className={theme.label}>for upcoming titles</span>
+                  </div>
+                  <p className={`text-[12px] ${theme.muted}`}>
+                    Leave days blank to follow your Coming Soon lookahead setting ({defaultUpcomingDays} days).
+                  </p>
+                </div>
+              ) : null}
+              <p className={`text-[12px] ${theme.muted}`}>
+                {setConfig.category === "tmdb_charts"
+                  ? "Region and language apply to Popular, Top Rated, and Upcoming via TMDB Discover. Trending Today and Trending This Week are always global on TMDB."
+                  : "Narrows TMDB Discover results by release region and original language."}
+              </p>
+            </div>
+          ) : null}
+
+          <div className={`flex flex-wrap items-center gap-4 border-t pt-3 ${theme.divider}`}>
+            <label className={`flex items-center gap-2 ${theme.label}`}>
+              Sort
+              <BrandSelect
+                value={(setConfig.sort ?? (tmdbCategory ? "popularity" : "title")) as string}
+                options={sortOptions}
+                onChange={(value) =>
+                  setSetConfig((prev) => ({ ...prev, sort: value as CollectionSortOption }))
+                }
+                ariaLabel="Sort order"
+              />
+            </label>
+            <label className={`flex items-center gap-2 ${theme.label}`}>
+              Max items per collection
+              <input
+                type="number"
+                className={theme.field}
+                style={{ width: 82 }}
+                min={1}
+                max={500}
+                placeholder={tmdbCategory ? "20" : "All"}
+                value={setConfig.limit ?? ""}
+                onChange={(e) => {
+                  const raw = e.target.value.trim();
+                  if (!raw) {
+                    setSetConfig((prev) => ({ ...prev, limit: null }));
+                    return;
+                  }
+                  const n = Number(raw);
+                  if (Number.isFinite(n) && n >= 1) {
+                    setSetConfig((prev) => ({ ...prev, limit: Math.min(500, Math.round(n)) }));
+                  }
+                }}
+              />
+            </label>
+            <label className={`flex items-center gap-2 ${theme.label}`}>
+              Min in Plex
+              <input
+                type="number"
+                className={theme.field}
+                style={{ width: 70 }}
+                min={0}
+                max={100}
+                value={setConfig.min_items ?? 1}
+                onChange={(e) => {
+                  const n = Number(e.target.value);
+                  setSetConfig((prev) => ({
+                    ...prev,
+                    min_items: Number.isFinite(n) && n >= 0 ? Math.min(100, Math.round(n)) : 1,
+                  }));
+                }}
+              />
+            </label>
           </div>
         </div>
       </div>
 
-      <div className={`${theme.blockCard} space-y-3 overflow-hidden p-4`}>
-        <div className={theme.blockHeader}>
-          <span className="material-symbols-outlined mt-0.5 shrink-0" style={{ fontSize: 16, color: accentHex }} aria-hidden>
-            preview
-          </span>
-          <div className="min-w-0 flex-1 space-y-1">
-            <div className={theme.blockTitle}>Preview</div>
-            <div className={theme.blockSubtitle}>
-              Titles in each selected Plex library that would join each collection. Row counts are unique across
-              those libraries.
-            </div>
-          </div>
-          <button
-            type="button"
-            className={`${theme.cancelButton} shrink-0`}
-            onClick={() => void runPreview()}
-            disabled={previewLoading}
-          >
-            {previewLoading ? "Refreshing…" : "Refresh"}
-          </button>
-        </div>
-        <div>
-          {previewError ? <p className="text-[13px] text-red-400 mb-2">{previewError}</p> : null}
-          {preview?.plex_error ? (
-            <p className="text-[13px] text-amber-400 mb-2">{preview.plex_error}</p>
-          ) : null}
-          {preview?.set_collections?.length ? (
-            <div className="overflow-x-auto">
-              <table className="w-full text-[13px]">
-                <thead>
-                  <tr className={`border-b ${theme.divider}`}>
-                    <th className={`py-2 text-left font-normal ${theme.muted}`}>Collection title</th>
-                    <th className={`py-2 text-left font-normal ${theme.muted}`}>Value</th>
-                    <th className={`py-2 text-right font-normal ${theme.muted}`}>In libraries</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {preview.set_collections.map((row) => (
-                    <tr key={row.title} className={`border-b ${theme.divider}`}>
-                      <td className="py-2">{row.title}</td>
-                      <td className={`py-2 ${theme.muted}`}>{row.value}</td>
-                      <td className="py-2 text-right font-mono">{row.selected}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              <div className={`mt-2 text-[12px] ${theme.muted} space-y-1`}>
-                <p>
-                  {preview.set_collection_count} collections
-                  {previewLibraryBreakdown.length > 1
-                    ? ` · ${preview.selected} unique titles across libraries`
-                    : ` · ${preview.selected} titles in library`}
-                </p>
-                {previewLibraryBreakdown.length ? (
-                  <p>
-                    {previewLibraryBreakdown.map((lib, index) => (
-                      <span key={lib.id}>
-                        {index > 0 ? " · " : null}
-                        {lib.title}: {lib.count}
-                      </span>
-                    ))}
-                  </p>
-                ) : null}
+      {tmdbCategory ? (
+        <div className={`${theme.blockCard} space-y-3 overflow-hidden p-4`}>
+          <div className={theme.blockHeader}>
+            <span className="material-symbols-outlined mt-0.5 shrink-0" style={{ fontSize: 16, color: accentHex }} aria-hidden>
+              playlist_add
+            </span>
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className={theme.blockTitle}>Auto Add to Arr</div>
+              <div className={theme.blockSubtitle}>
+                Automatically send missing titles across all selected collections to{" "}
+                {sectionType === "movie" ? "Radarr" : "Sonarr"} (deduplicated across the set).
               </div>
             </div>
-          ) : (
-            <p className={`text-[13px] ${theme.muted}`}>
-              {previewLoading
-                ? "Loading preview…"
-                : "No titles in the selected Plex libraries match this set yet."}
-            </p>
-          )}
+          </div>
+          <AutoAddFields
+            definition={currentDefinition}
+            sectionType={sectionType}
+            accentHex={accentHex}
+            onChange={setAutoAdd}
+          />
+          {autoAddEnabled && preview && uniqueMissingTotal > 0 ? (
+            wouldAddTotal > 0 ? (
+              <p className="text-[12px] text-amber-300/90">
+                Next sync will add up to {wouldAddTotal} unique missing title{wouldAddTotal === 1 ? "" : "s"} across{" "}
+                {childRows.length} collection{childRows.length === 1 ? "" : "s"} (titles shared across multiple
+                collections are counted once).
+              </p>
+            ) : previewLoading ? (
+              <p className="text-[12px] text-amber-300/70">
+                Calculating unique missing titles across {childRows.length} collection
+                {childRows.length === 1 ? "" : "s"}…
+              </p>
+            ) : null
+          ) : null}
         </div>
-      </div>
+      ) : null}
     </div>
+  );
+
+  return (
+    <CollectionThemeProvider value={theme}>
+      <BuilderShell
+        config={configContent}
+        dock={
+          <PreviewDock
+            themeMode={props.themeMode}
+            accentHex={accentHex}
+            preview={childPreview}
+            loading={previewLoading || childPreviewLoading}
+            error={previewError || childPreviewError || preview?.plex_error}
+            emptyMessage={dockEmptyMessage}
+            notice={childPreview?.placeholders_notice ?? null}
+            libraries={selectedLibraries}
+            focusLibraryId={focusLibraryId}
+            onFocusLibraryChange={setFocusLibraryId}
+            summaryExtra={dockSummaryExtra}
+            switcher={
+              <ChildSwitcher
+                themeMode={props.themeMode}
+                rows={childRows}
+                selectedTitle={selectedChild?.title ?? null}
+                onSelect={setSelectedChildTitle}
+                emptyPlaceholder={
+                  previewLoading ? "Loading collections…" : "No collections to preview yet"
+                }
+              />
+            }
+            onExpand={() => setSheetOpen(true)}
+            actions={actionButtons}
+          />
+        }
+        sheet={
+          <PreviewSheet
+            open={sheetOpen}
+            onClose={() => setSheetOpen(false)}
+            themeMode={props.themeMode}
+            title={name.trim() || "Collection Set preview"}
+            headerExtra={
+              <button
+                type="button"
+                className={theme.cancelButton}
+                onClick={() => void runPreview()}
+                disabled={previewLoading}
+              >
+                {previewLoading ? "Refreshing…" : "Refresh"}
+              </button>
+            }
+          >
+            <div className="grid gap-5 lg:grid-cols-[minmax(18rem,23rem)_minmax(0,1fr)]">
+              <div className="flex flex-col gap-3">
+                {previewError ? <p className="text-[13px] text-red-400">{previewError}</p> : null}
+                <ChildCollectionList
+                  themeMode={props.themeMode}
+                  accentHex={accentHex}
+                  rows={childRows}
+                  selectedTitle={selectedChild?.title ?? null}
+                  onSelect={setSelectedChildTitle}
+                  loading={previewLoading && !childRows.length}
+                  isTmdbSet={tmdbCategory}
+                  autoAddEnabled={Boolean(tmdbCategory && autoAdd?.enabled)}
+                  uniqueMissingTotal={uniqueMissingTotal}
+                  wouldAddTotal={wouldAddTotal}
+                />
+              </div>
+              <div className="min-w-0 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className={`text-[16px] font-headline font-bold ${isLight ? "text-slate-900" : "text-white"}`}>
+                      {selectedChild?.title ?? "Select a collection"}
+                    </div>
+                    {selectedChild ? (
+                      <div className={`text-[12px] ${theme.muted}`}>
+                        In Plex {selectedChild.in_target_library ?? selectedChild.selected}
+                        {tmdbCategory && selectedChild.after_filters != null
+                          ? ` · Top ${selectedChild.after_filters}`
+                          : ""}
+                        {tmdbCategory && (selectedChild.missing_from_arr_count ?? 0) > 0
+                          ? autoAdd?.enabled
+                            ? ` · Will add ${selectedChild.would_add ?? selectedChild.missing_from_arr_count}`
+                            : ` · ${selectedChild.missing_from_arr_count} not in catalog`
+                          : ""}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+                {childPreview?.lineup?.length && childPreview.lineup_summary ? (
+                  <LineupLegend
+                    mutedClass={theme.muted}
+                    summary={childPreview.lineup_summary}
+                    mode={childPreview.lineup_mode}
+                  />
+                ) : null}
+                {childPreviewError ? <p className="text-[13px] text-red-400">{childPreviewError}</p> : null}
+                {childPreviewLoading && !sheetFilmstripItems.length ? (
+                  <div className="grid grid-cols-[repeat(auto-fill,minmax(6.5rem,1fr))] gap-3">
+                    {Array.from({ length: 12 }).map((_, i) => (
+                      <div
+                        key={i}
+                        className={`aspect-[2/3] animate-pulse rounded-md ${theme.posterFallback}`}
+                      />
+                    ))}
+                  </div>
+                ) : sheetFilmstripItems.length ? (
+                  <div className="grid grid-cols-[repeat(auto-fill,minmax(6.5rem,1fr))] gap-3">
+                    {sheetFilmstripItems.map((item) => (
+                      <div key={item.key} className="min-w-0">
+                        <FilmstripPoster item={item} animate={false} width="100%" isLight={isLight} />
+                        <p className={`mt-1 truncate text-[11px] ${theme.muted}`} title={item.title}>
+                          {item.title}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className={`text-[13px] ${theme.muted}`}>
+                    {selectedChild
+                      ? "No titles to preview for this collection yet."
+                      : "Pick a collection on the left to inspect its titles."}
+                  </p>
+                )}
+              </div>
+            </div>
+          </PreviewSheet>
+        }
+      />
+    </CollectionThemeProvider>
   );
 }

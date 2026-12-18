@@ -81,7 +81,8 @@ def apply_placeholder_policy(
     """Mutate entity policy flags. Caller owns session commit.
 
     despite_sibling is ignored; multi-instance behavior follows Shared Placeholder Cleanup settings.
-    source: ``manual`` (UI), ``tag`` (Arr tag policies), or None (leave source unchanged).
+    source: ``manual`` (UI), ``tag`` (Arr tag policies), ``auto_add`` (Collections Auto Add prune),
+    or None (leave source unchanged).
     """
     del despite_sibling
     pol = str(policy or "auto").strip().lower()
@@ -100,9 +101,9 @@ def apply_placeholder_policy(
 
     if source is not None and hasattr(entity, "placeholder_policy_source"):
         src = str(source or "").strip().lower()
-        if pol == "auto" and src == "tag":
+        if pol == "auto" and src in ("tag", "auto_add"):
             entity.placeholder_policy_source = None
-        elif src in ("manual", "tag"):
+        elif src in ("manual", "tag", "auto_add"):
             entity.placeholder_policy_source = src
         elif src == "":
             entity.placeholder_policy_source = None

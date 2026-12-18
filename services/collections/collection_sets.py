@@ -20,7 +20,11 @@ SET_CATEGORIES = (
     "content_rating",
     "tag",
     "release_timing",
+    "tmdb_charts",
+    "tmdb_genre",
+    "tmdb_studio",
 )
+TMDB_SET_CATEGORIES = ("tmdb_charts", "tmdb_genre", "tmdb_studio")
 # Back-compat alias for older imports / call sites.
 SET_DIMENSIONS = SET_CATEGORIES
 SET_SELECTION_MODES = ("all", "include", "exclude")
@@ -31,6 +35,9 @@ DEFAULT_TITLE_PATTERNS = {
     "content_rating": "Rated · {value}",
     "tag": "Tag · {value}",
     "release_timing": "{value}",
+    "tmdb_charts": "{value}",
+    "tmdb_genre": "{value}",
+    "tmdb_studio": "{value}",
 }
 
 CATEGORY_LABELS = {
@@ -39,8 +46,98 @@ CATEGORY_LABELS = {
     "content_rating": "Content rating",
     "tag": "Tag",
     "release_timing": "Release timing",
+    "tmdb_charts": "TMDB Charts",
+    "tmdb_genre": "TMDB Genre",
+    "tmdb_studio": "TMDB Studio / Network",
 }
 DIMENSION_LABELS = CATEGORY_LABELS
+
+TMDB_CHART_PRESETS_MOVIE = (
+    ("trending_day", "Trending Today"),
+    ("trending_week", "Trending This Week"),
+    ("popular", "Popular Movies"),
+    ("top_rated", "Top Rated Movies"),
+    ("upcoming", "Upcoming Movies"),
+)
+TMDB_CHART_PRESETS_SHOW = (
+    ("trending_day", "Trending Today"),
+    ("trending_week", "Trending This Week"),
+    ("popular", "Popular TV"),
+    ("top_rated", "Top Rated TV"),
+    ("upcoming", "On the Air"),
+)
+TMDB_CHART_IDS = ("trending_day", "trending_week", "popular", "top_rated", "upcoming")
+
+CURATED_TMDB_STUDIOS: tuple[tuple[int, str], ...] = (
+    (41077, "A24"),
+    (3, "Pixar"),
+    (420, "Marvel Studios"),
+    (2, "Walt Disney Pictures"),
+    (174, "Warner Bros. Pictures"),
+    (33, "Universal Pictures"),
+    (5, "Columbia Pictures"),
+    (4, "Paramount Pictures"),
+    (1632, "Lionsgate"),
+    (3172, "Blumhouse Productions"),
+    (521, "DreamWorks Animation"),
+    (10342, "Studio Ghibli"),
+    (90733, "Neon"),
+    (127928, "20th Century Studios"),
+    (127929, "Searchlight Pictures"),
+    (14, "Miramax"),
+    (12, "New Line Cinema"),
+    (34, "Sony Pictures"),
+)
+
+CURATED_TMDB_NETWORKS: tuple[tuple[int, str], ...] = (
+    (49, "HBO"),
+    (213, "Netflix"),
+    (2552, "Apple TV+"),
+    (2739, "Disney+"),
+    (1024, "Prime Video"),
+    (453, "Hulu"),
+    (88, "FX"),
+    (174, "AMC"),
+    (67, "Showtime"),
+    (3353, "Peacock"),
+    (4330, "Paramount+"),
+    (6783, "Max"),
+    (318, "Starz"),
+    (6, "NBC"),
+    (16, "CBS"),
+    (2, "ABC"),
+    (19, "Fox"),
+    (4, "BBC One"),
+    (80, "Adult Swim"),
+    (1112, "Crunchyroll"),
+)
+
+
+def is_tmdb_category(category: str | None) -> bool:
+    return str(category or "").strip().lower() in TMDB_SET_CATEGORIES
+
+
+def tmdb_chart_presets(section_type: str | None) -> tuple[tuple[str, str], ...]:
+    return TMDB_CHART_PRESETS_SHOW if section_type == "show" else TMDB_CHART_PRESETS_MOVIE
+
+
+def parse_studio_value(raw: str) -> tuple[int, str]:
+    """Parse '41077:A24' (or curated id/name) into (tmdb_id, display_name)."""
+    text_val = str(raw or "").strip()
+    if ":" in text_val:
+        head, tail = text_val.split(":", 1)
+        try:
+            cid = int(head.strip())
+            label = tail.strip()
+            if cid > 0 and label:
+                return cid, label
+        except ValueError:
+            pass
+    low = text_val.lower()
+    for cid, name in (*CURATED_TMDB_STUDIOS, *CURATED_TMDB_NETWORKS):
+        if low == str(cid) or low == name.lower():
+            return cid, name
+    raise CollectionSetValidationError(f"invalid TMDB studio/network value: {raw!r}")
 
 # Preset time windows (not discovered from the catalog).
 RELEASE_TIMING_PRESETS = (
@@ -118,7 +215,12 @@ def default_release_basis(section_type: str | None) -> str:
 
 
 def allowed_release_bases(section_type: str | None) -> tuple[str, ...]:
-    return SHOW_RELEASE_BASES if section_type == "show" else MOVIE_RELEASE_BASES
+    if section_type == "show":
+        return SHOW_RELEASE_BASES
+    if section_type == "movie":
+        return MOVIE_RELEASE_BASES
+    # Untyped validation (definition-only) accepts either library's bases.
+    return (*MOVIE_RELEASE_BASES, *SHOW_RELEASE_BASES)
 
 
 def validate_collection_set_block(raw: Any, *, section_type: str | None = None) -> dict[str, Any]:
@@ -148,6 +250,11 @@ def validate_collection_set_block(raw: Any, *, section_type: str | None = None) 
     seen: set[str] = set()
     preset_ids = {key for key, _ in RELEASE_TIMING_PRESETS}
     preset_labels = {label.lower(): key for key, label in RELEASE_TIMING_PRESETS}
+    chart_ids = set(TMDB_CHART_IDS)
+    chart_labels = {
+        label.lower(): key
+        for key, label in (*TMDB_CHART_PRESETS_MOVIE, *TMDB_CHART_PRESETS_SHOW)
+    }
     for entry in values_raw:
         label = str(entry or "").strip()
         if not label:
@@ -165,6 +272,16 @@ def validate_collection_set_block(raw: Any, *, section_type: str | None = None) 
                 label = preset_labels[key]
             else:
                 raise CollectionSetValidationError(f"unknown release timing preset: {entry!r}")
+        elif category == "tmdb_charts":
+            if key in chart_ids:
+                label = key
+            elif key in chart_labels:
+                label = chart_labels[key]
+            else:
+                raise CollectionSetValidationError(f"unknown TMDB chart preset: {entry!r}")
+        elif category == "tmdb_studio":
+            cid, cname = parse_studio_value(label)
+            label = f"{cid}:{cname}"
         values.append(label)
     if selection_mode == "include" and not values:
         raise CollectionSetValidationError("include mode requires at least one value")
@@ -177,7 +294,7 @@ def validate_collection_set_block(raw: Any, *, section_type: str | None = None) 
     if sort is not None and str(sort).strip():
         sort = str(sort).strip()
     else:
-        sort = "title"
+        sort = "popularity" if is_tmdb_category(category) else "title"
 
     limit = raw.get("limit")
     if limit is not None:
@@ -212,6 +329,42 @@ def validate_collection_set_block(raw: Any, *, section_type: str | None = None) 
     else:
         release_basis = None
 
+    region: str | None = None
+    original_language: str | None = None
+    upcoming_days: int | None = None
+    upcoming_release_type: str | None = None
+    if is_tmdb_category(category):
+        raw_reg = str(raw.get("region") or "").strip().upper()
+        if raw_reg and raw_reg != "ALL":
+            if len(raw_reg) != 2 or not raw_reg.isalpha():
+                raise CollectionSetValidationError("region must be a two-letter ISO code or ALL")
+            region = raw_reg
+        raw_lang = str(raw.get("original_language") or "").strip().lower()
+        if raw_lang and raw_lang != "all":
+            if len(raw_lang) != 2 or not raw_lang.isalpha():
+                raise CollectionSetValidationError("original_language must be a two-letter ISO code or empty")
+            original_language = raw_lang
+    if category == "tmdb_charts":
+        raw_days = raw.get("upcoming_days")
+        if raw_days is not None and str(raw_days).strip() != "":
+            try:
+                upcoming_days = int(raw_days)
+            except (TypeError, ValueError) as exc:
+                raise CollectionSetValidationError("upcoming_days must be an integer") from exc
+            if upcoming_days < 1 or upcoming_days > 3650:
+                raise CollectionSetValidationError("upcoming_days must be between 1 and 3650")
+        raw_rtype = str(raw.get("upcoming_release_type") or "").strip().lower()
+        if raw_rtype:
+            allowed_rtypes = (
+                ("theater", "digital", "physical", "all")
+                if section_type != "show"
+                else ("air_date", "premiered")
+            )
+            if section_type in ("movie", "show") and raw_rtype not in allowed_rtypes:
+                upcoming_release_type = allowed_rtypes[0]
+            elif raw_rtype in ("theater", "digital", "physical", "all", "air_date", "premiered"):
+                upcoming_release_type = raw_rtype
+
     managed = raw.get("managed_by_section")
     managed_by_section: dict[str, list[str]] = {}
     if isinstance(managed, dict):
@@ -232,6 +385,10 @@ def validate_collection_set_block(raw: Any, *, section_type: str | None = None) 
         "min_items": min_items,
         "instance_key": instance_key or None,
         "release_basis": release_basis,
+        "region": region,
+        "original_language": original_language,
+        "upcoming_days": upcoming_days,
+        "upcoming_release_type": upcoming_release_type,
         "managed_by_section": managed_by_section,
     }
 
@@ -319,6 +476,25 @@ def discover_category_values(
     if category == "release_timing":
         return [{"id": key, "label": label} for key, label in RELEASE_TIMING_PRESETS]
 
+    if category == "tmdb_charts":
+        return [{"id": key, "label": label} for key, label in tmdb_chart_presets(section_type)]
+
+    if category == "tmdb_genre":
+        from services import tmdb_client
+
+        if not tmdb_client.tmdb_configured():
+            return []
+        media_type = "movie" if section_type == "movie" else "tv"
+        try:
+            genres = tmdb_client.fetch_genres(media_type)
+        except tmdb_client.TmdbError:
+            return []
+        return [{"id": str(g["id"]), "label": str(g["name"])} for g in genres if g.get("id") and g.get("name")]
+
+    if category == "tmdb_studio":
+        curated = CURATED_TMDB_STUDIOS if section_type == "movie" else CURATED_TMDB_NETWORKS
+        return [{"id": f"{cid}:{name}", "label": name} for cid, name in curated]
+
     raise CollectionSetValidationError(f"unknown collection_set category: {category!r}")
 
 
@@ -331,6 +507,7 @@ def select_active_values(
     *,
     selection_mode: str,
     values: list[str],
+    category: str = "",
 ) -> list[dict[str, str]]:
     by_id = {d["id"].lower(): d for d in discovered}
     by_label = {d["label"].lower(): d for d in discovered}
@@ -342,15 +519,23 @@ def select_active_values(
     if selection_mode == "include":
         out: list[dict[str, str]] = []
         seen: set[str] = set()
-        for key in selected_keys:
+        # Preserve discovered order for preset charts; custom values follow.
+        order_index = {d["id"].lower(): idx for idx, d in enumerate(discovered)}
+        for raw in values:
+            key = raw.lower()
             hit = by_id.get(key) or by_label.get(key)
             if hit and hit["id"].lower() not in seen:
                 out.append(hit)
                 seen.add(hit["id"].lower())
             elif key not in seen:
-                raw = next((v for v in values if v.lower() == key), key)
-                out.append({"id": raw, "label": raw})
+                if category == "tmdb_studio" and ":" in raw:
+                    cid, cname = parse_studio_value(raw)
+                    out.append({"id": f"{cid}:{cname}", "label": cname})
+                else:
+                    out.append({"id": raw, "label": raw})
                 seen.add(key)
+        if category == "tmdb_charts":
+            return sorted(out, key=lambda d: order_index.get(d["id"].lower(), 999))
         return sorted(out, key=lambda d: d["label"].lower())
 
     return [
@@ -369,6 +554,11 @@ def _release_timing_filter(value_id: str, release_basis: str) -> dict[str, Any]:
     return {"field": "release_window", "op": "within_past", "value": days, "basis": release_basis}
 
 
+def _tmdb_source_limit(limit: int | None) -> int:
+    eff = int(limit) if limit and int(limit) > 0 else 20
+    return max(40, min(eff * 2, 200))
+
+
 def category_filter_or_source(
     category: str,
     value_id: str,
@@ -379,6 +569,10 @@ def category_filter_or_source(
     limit: int | None,
     sort: str,
     release_basis: str | None = None,
+    region: str | None = None,
+    original_language: str | None = None,
+    upcoming_days: int | None = None,
+    upcoming_release_type: str | None = None,
 ) -> dict[str, Any]:
     """Build a child recipe definition for one category value."""
     if category == "tag":
@@ -400,6 +594,118 @@ def category_filter_or_source(
             "filters": [],
             "limit": limit,
             "sort": sort or "title",
+            "sort_provider": None,
+            "pins": {"include": [], "exclude": []},
+        }
+
+    reg_arg = str(region or "").strip().upper()
+    if reg_arg == "ALL":
+        reg_arg = ""
+    lang_arg = str(original_language or "").strip().lower()
+    if lang_arg == "all":
+        lang_arg = ""
+    has_locale = bool(reg_arg or lang_arg)
+
+    if category == "tmdb_charts":
+        from datetime import date
+
+        eff_limit = int(limit) if limit and int(limit) > 0 else 20
+        fetch_lim = _tmdb_source_limit(eff_limit)
+        chart_id = str(value_id or "").strip().lower()
+        if chart_id == "trending_day":
+            # TMDB /trending/.../day is strictly global (no region or original-language param).
+            source: dict[str, Any] = {"type": "tmdb_trending", "window": "day", "limit": fetch_lim}
+        elif chart_id == "trending_week":
+            # TMDB /trending/.../week is strictly global.
+            source = {"type": "tmdb_trending", "window": "week", "limit": fetch_lim}
+        elif chart_id == "popular":
+            if has_locale:
+                source = {
+                    "type": "tmdb_discover",
+                    "sort_by": "popularity.desc",
+                    "limit": fetch_lim,
+                    **({"region": reg_arg} if reg_arg else {}),
+                    **({"original_language": lang_arg} if lang_arg else {}),
+                }
+            else:
+                source = {"type": "tmdb_popular", "limit": fetch_lim}
+        elif chart_id == "top_rated":
+            if has_locale:
+                source = {
+                    "type": "tmdb_discover",
+                    "sort_by": "vote_average.desc",
+                    "min_vote_count": 200,
+                    "limit": fetch_lim,
+                    **({"region": reg_arg} if reg_arg else {}),
+                    **({"original_language": lang_arg} if lang_arg else {}),
+                }
+            else:
+                source = {"type": "tmdb_top_rated", "limit": fetch_lim}
+        elif chart_id == "upcoming":
+            source = {
+                "type": "tmdb_upcoming",
+                "limit": fetch_lim,
+                **({"region": reg_arg} if reg_arg else {}),
+                **({"original_language": lang_arg} if lang_arg else {}),
+                **({"days": int(upcoming_days)} if upcoming_days is not None else {}),
+                **({"release_type": upcoming_release_type} if upcoming_release_type else {}),
+            }
+        else:
+            raise CollectionSetValidationError(f"unknown TMDB chart preset: {value_id!r}")
+        return {
+            "sources": [source],
+            "filters": [],
+            "limit": eff_limit,
+            "sort": sort or "popularity",
+            "sort_provider": None,
+            "pins": {"include": [], "exclude": []},
+        }
+
+    if category == "tmdb_genre":
+        eff_limit = int(limit) if limit and int(limit) > 0 else 20
+        fetch_lim = _tmdb_source_limit(eff_limit)
+        try:
+            gid = int(value_id)
+        except (TypeError, ValueError) as exc:
+            raise CollectionSetValidationError(f"invalid TMDB genre id: {value_id!r}") from exc
+        return {
+            "sources": [
+                {
+                    "type": "tmdb_discover",
+                    "genre_ids": [gid],
+                    "sort_by": "popularity.desc",
+                    "limit": fetch_lim,
+                    **({"region": reg_arg} if reg_arg else {}),
+                    **({"original_language": lang_arg} if lang_arg else {}),
+                }
+            ],
+            "filters": [],
+            "limit": eff_limit,
+            "sort": sort or "popularity",
+            "sort_provider": None,
+            "pins": {"include": [], "exclude": []},
+        }
+
+    if category == "tmdb_studio":
+        eff_limit = int(limit) if limit and int(limit) > 0 else 20
+        fetch_lim = _tmdb_source_limit(eff_limit)
+        cid, _cname = parse_studio_value(value_id)
+        source_block: dict[str, Any] = {
+            "type": "tmdb_discover",
+            "sort_by": "popularity.desc",
+            "limit": fetch_lim,
+            **({"region": reg_arg} if reg_arg else {}),
+            **({"original_language": lang_arg} if lang_arg else {}),
+        }
+        if section_type == "movie":
+            source_block["company_ids"] = [cid]
+        else:
+            source_block["network_ids"] = [cid]
+        return {
+            "sources": [source_block],
+            "filters": [],
+            "limit": eff_limit,
+            "sort": sort or "popularity",
             "sort_provider": None,
             "pins": {"include": [], "exclude": []},
         }
@@ -446,6 +752,7 @@ def expand_collection_set(
         discovered,
         selection_mode=config["selection_mode"],
         values=config.get("values") or [],
+        category=category,
     )
     pattern = config.get("title_pattern") or default_title_pattern(category)
     out: list[dict[str, Any]] = []
@@ -464,8 +771,12 @@ def expand_collection_set(
                     section_type=section_type,
                     instance_key=config.get("instance_key"),
                     limit=config.get("limit"),
-                    sort=config.get("sort") or "title",
+                    sort=config.get("sort") or ("popularity" if is_tmdb_category(category) else "title"),
                     release_basis=config.get("release_basis"),
+                    region=config.get("region"),
+                    original_language=config.get("original_language"),
+                    upcoming_days=config.get("upcoming_days"),
+                    upcoming_release_type=config.get("upcoming_release_type"),
                 ),
             }
         )

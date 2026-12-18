@@ -24,6 +24,12 @@ import { ToggleSwitch } from "../ToggleSwitch";
 import { CollectionEditor } from "./CollectionEditor";
 import { CollectionSetEditor, isCollectionSetRecipe } from "./CollectionSetEditor";
 import { getCollectionTheme } from "./collectionTheme";
+import { CollectionsPostCreatePrompt } from "./next/CollectionsPostCreatePrompt";
+import { RecipeBuilder } from "./next/RecipeBuilder";
+import { RecipesGroupedList } from "./next/RecipesGroupedList";
+import { SplitAddButton } from "./next/SplitAddButton";
+
+type SaveOptions = { syncNow?: boolean };
 
 /** Scale with main until this floor, then horizontal scroll on main (header, card, footnote move together). */
 const COLLECTIONS_LIST_LAYOUT_CLASS = "w-full min-w-[max(100%,52rem)]";
@@ -87,10 +93,16 @@ export function CollectionsPanel(props: {
   onOpenPlexSettings?: () => void;
   /** Navigate to Settings → Optional APIs (TMDB / Trakt / Tautulli). */
   onOpenOptionalApis?: () => void;
-  /** True while the recipe editor has unsaved edits (for sidebar leave prompts). */
+  /** True while the recipe editor is open (for sidebar leave prompts). */
   onDraftDirty?: (dirty: boolean) => void;
+  /** Incrementing token from the parent shell to close any open recipe/set editor. */
+  exitEditorToken?: number;
   /** Dashboard clock format (12h / 24h). */
   clockFormat?: ClockFormat | string | null;
+  /** Navigate to Collections → Ordering. */
+  onOpenOrdering?: () => void;
+  /** Side-by-side Collections UX redesign (#201). */
+  useNextUi?: boolean;
 }) {
   const accentHex = props.accent.hex;
   const isLight = props.themeMode === "light";
@@ -116,12 +128,18 @@ export function CollectionsPanel(props: {
   const [titleConflict, setTitleConflict] = useState<{
     payload: RecipeWritePayload;
     conflicts: CollectionTitleConflict[];
+    options?: SaveOptions;
   } | null>(null);
   const [runningIds, setRunningIds] = useState<Set<number>>(new Set());
   const [actionError, setActionError] = useState<string | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<CollectionRecipe | null>(null);
   const [deletePlexToo, setDeletePlexToo] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [postCreatePrompt, setPostCreatePrompt] = useState<{ open: boolean; isSet: boolean }>({
+    open: false,
+    isSet: false,
+  });
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [ioBusy, setIoBusy] = useState(false);
   const [ioMessage, setIoMessage] = useState<string | null>(null);
@@ -134,7 +152,7 @@ export function CollectionsPanel(props: {
   }, []);
 
   useEffect(() => {
-    props.onDraftDirty?.(editing !== null && editorDirty);
+    props.onDraftDirty?.(editing !== null);
   }, [editing, editorDirty, props.onDraftDirty]);
 
   useEffect(() => {
@@ -147,6 +165,15 @@ export function CollectionsPanel(props: {
     setSaveError(null);
     setEditorDirty(false);
   };
+
+  const exitTokenRef = useRef(props.exitEditorToken ?? 0);
+  useEffect(() => {
+    const token = props.exitEditorToken ?? 0;
+    if (token !== exitTokenRef.current) {
+      exitTokenRef.current = token;
+      discardEditor();
+    }
+  }, [props.exitEditorToken]);
 
   const leaveEditor = () => {
     if (editorDirty) {
@@ -216,23 +243,39 @@ export function CollectionsPanel(props: {
     return () => window.clearInterval(timer);
   }, [runningIds, refresh, recipes]);
 
-  const persistRecipe = async (payload: RecipeWritePayload) => {
+  const persistRecipe = async (payload: RecipeWritePayload, options?: SaveOptions) => {
+    let savedId: number | null = null;
+    const creating = editing === "new" || editing === "new-set";
     if (editing && editing !== "new" && editing !== "new-set") {
       await updateCollectionRecipe(editing.id, payload);
+      savedId = editing.id;
     } else {
-      await createCollectionRecipe(payload);
+      const created = await createCollectionRecipe(payload);
+      savedId = created.recipe?.id ?? null;
     }
     setEditing(null);
     setTitleConflict(null);
     await refresh();
+    if (options?.syncNow && savedId != null) {
+      try {
+        await runCollectionRecipe(savedId);
+        setRunningIds((prev) => new Set(prev).add(savedId as number));
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : "Saved, but the sync could not start");
+      }
+    }
+    const creatingSet = editing === "new-set";
+    if ((props.useNextUi || creatingSet) && creating && props.onOpenOrdering) {
+      setPostCreatePrompt({ open: true, isSet: creatingSet });
+    }
   };
 
-  const handleSave = async (payload: RecipeWritePayload) => {
+  const handleSave = async (payload: RecipeWritePayload, options?: SaveOptions) => {
     setSaving(true);
     setSaveError(null);
     try {
       if (payload.definition.adopt_existing) {
-        await persistRecipe(payload);
+        await persistRecipe(payload, options);
         return;
       }
       const recipeId = editing && editing !== "new" && editing !== "new-set" ? editing.id : null;
@@ -246,10 +289,10 @@ export function CollectionsPanel(props: {
       });
       const blocking = (result.conflicts || []).filter((c) => c.reason !== "ours");
       if (blocking.length > 0) {
-        setTitleConflict({ payload, conflicts: blocking });
+        setTitleConflict({ payload, conflicts: blocking, options });
         return;
       }
-      await persistRecipe(payload);
+      await persistRecipe(payload, options);
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : "Failed to save collection");
     } finally {
@@ -262,10 +305,13 @@ export function CollectionsPanel(props: {
     setSaving(true);
     setSaveError(null);
     try {
-      await persistRecipe({
-        ...titleConflict.payload,
-        definition: { ...titleConflict.payload.definition, adopt_existing: true },
-      });
+      await persistRecipe(
+        {
+          ...titleConflict.payload,
+          definition: { ...titleConflict.payload.definition, adopt_existing: true },
+        },
+        titleConflict.options,
+      );
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : "Failed to save collection");
     } finally {
@@ -338,6 +384,43 @@ export function CollectionsPanel(props: {
       return;
     }
     setSelectedIds(new Set(recipes.map((r) => r.id)));
+  };
+
+  const handleRunSelected = async () => {
+    if (!plexReady || !selectedIds.size) return;
+    setActionError(null);
+    for (const id of selectedIds) {
+      const recipe = recipes.find((r) => r.id === id);
+      if (recipe) await handleRun(recipe);
+    }
+  };
+
+  const handleBulkSetEnabled = async (enabled: boolean) => {
+    if (!selectedIds.size) return;
+    setActionError(null);
+    for (const id of selectedIds) {
+      const recipe = recipes.find((r) => r.id === id);
+      if (recipe && recipe.enabled !== enabled) await handleToggle(recipe, enabled);
+    }
+  };
+
+  const handleBulkDelete = async () => {
+    if (!selectedIds.size || deleting) return;
+    setDeleting(true);
+    setActionError(null);
+    try {
+      for (const id of [...selectedIds]) {
+        await deleteCollectionRecipe(id, { deletePlex: false });
+      }
+      setSelectedIds(new Set());
+      setBulkDeleteOpen(false);
+      await refresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Delete failed");
+      await refresh();
+    } finally {
+      setDeleting(false);
+    }
   };
 
   const handleExportSelected = async () => {
@@ -539,6 +622,25 @@ export function CollectionsPanel(props: {
             onDirtyChange={handleEditorDirty}
             clockFormat={clockFormat}
           />
+        ) : props.useNextUi ? (
+          <RecipeBuilder
+            recipe={editing === "new" ? null : editing}
+            sections={sections}
+            tmdbConfigured={tmdbConfigured}
+            traktConfigured={traktConfigured}
+            tautulliConfigured={tautulliConfigured}
+            libraryItems={props.libraryItems}
+            libraryLoading={props.libraryLoading}
+            onEnsureLibrary={props.onEnsureLibrary}
+            accent={props.accent}
+            themeMode={props.themeMode}
+            saving={saving}
+            saveError={saveError}
+            onSave={(payload) => void handleSave(payload)}
+            onCancel={leaveEditor}
+            onDirtyChange={handleEditorDirty}
+            clockFormat={clockFormat}
+          />
         ) : (
           <CollectionEditor
             recipe={editing === "new" ? null : editing}
@@ -661,17 +763,43 @@ export function CollectionsPanel(props: {
           </label>
         </ConfirmModal>
       ) : null}
+      {bulkDeleteOpen ? (
+        <ConfirmModal
+          title="Delete selected recipes?"
+          message={`Remove ${selectedIds.size} collection recipe${selectedIds.size === 1 ? "" : "s"} from Placeholdarr? Plex collections are left in place unless you delete them separately.`}
+          confirmLabel={deleting ? "Deleting…" : "Delete"}
+          cancelLabel="Cancel"
+          accentHex={accentHex}
+          themeMode={props.themeMode}
+          onCancel={() => {
+            if (deleting) return;
+            setBulkDeleteOpen(false);
+          }}
+          onConfirm={() => void handleBulkDelete()}
+        />
+      ) : null}
+      <CollectionsPostCreatePrompt
+        open={postCreatePrompt.open}
+        isSet={postCreatePrompt.isSet}
+        themeMode={props.themeMode}
+        accentHex={accentHex}
+        onStay={() => setPostCreatePrompt({ open: false, isSet: false })}
+        onGoToOrdering={() => {
+          setPostCreatePrompt({ open: false, isSet: false });
+          props.onOpenOrdering?.();
+        }}
+      />
       <div className="mb-1 flex items-center gap-2">
         <div className="w-2 h-2 rounded-full bg-green-500" />
         <span className={`text-[12px] font-headline uppercase tracking-widest ${theme.iconMuted}`}>
           Rule-Based Plex Collections
         </span>
       </div>
-      <div className="mb-6 flex flex-col gap-3">
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <h1 className={`text-[32px] font-black tracking-tight font-headline ${isLight ? "text-slate-900" : "text-white"}`}>
           Collections
         </h1>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
           <input
             ref={importInputRef}
             type="file"
@@ -682,75 +810,113 @@ export function CollectionsPanel(props: {
               if (file) void handleImportFile(file);
             }}
           />
-          <button
-            type="button"
-            disabled={ioBusy || !plexReady}
-            title={!plexReady ? "Configure Plex before importing" : "Import collections from a JSON file"}
-            onClick={() => importInputRef.current?.click()}
-            className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[14px] font-headline uppercase tracking-wider disabled:opacity-40 disabled:cursor-not-allowed ${
-              isLight
-                ? "border-slate-200 text-slate-700 hover:bg-slate-50"
-                : "border-[#424753]/60 text-slate-200 hover:bg-[#1e2430]"
-            }`}
-          >
-            <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
-              upload
-            </span>
-            Import
-          </button>
-          <button
-            type="button"
-            disabled={ioBusy || selectedIds.size === 0}
-            title={selectedIds.size === 0 ? "Select collections to export" : "Export selected collections as JSON"}
-            onClick={() => void handleExportSelected()}
-            className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[14px] font-headline uppercase tracking-wider disabled:opacity-40 disabled:cursor-not-allowed ${
-              isLight
-                ? "border-slate-200 text-slate-700 hover:bg-slate-50"
-                : "border-[#424753]/60 text-slate-200 hover:bg-[#1e2430]"
-            }`}
-          >
-            <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
-              download
-            </span>
-            Export{selectedIds.size ? ` (${selectedIds.size})` : ""}
-          </button>
-          <button
-            type="button"
-            disabled={!plexReady}
-            title={!plexReady ? "Configure Plex in Settings before creating a collection" : undefined}
-            onClick={() => {
-              if (!plexReady) return;
-              setSaveError(null);
-              setEditing("new-set");
-            }}
-            className={`flex items-center gap-1.5 rounded-lg border px-4 py-2 text-[14px] font-headline uppercase tracking-wider disabled:opacity-40 disabled:cursor-not-allowed ${
-              isLight
-                ? "border-slate-200 text-slate-700 hover:bg-slate-50"
-                : "border-[#424753]/60 text-slate-200 hover:bg-[#1e2430]"
-            }`}
-          >
-            <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
-              category
-            </span>
-            Collection Set
-          </button>
-          <button
-            type="button"
-            disabled={!plexReady}
-            title={!plexReady ? "Configure Plex in Settings before creating a collection" : undefined}
-            onClick={() => {
-              if (!plexReady) return;
-              setSaveError(null);
-              setEditing("new");
-            }}
-            className={`flex items-center gap-1.5 rounded-lg px-4 py-2 text-[14px] font-headline uppercase tracking-wider ${FG_ON_ACCENT_TEXT_CLASS} disabled:opacity-40 disabled:cursor-not-allowed`}
-            style={accentFilledStyle(accentHex)}
-          >
-            <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
-              add
-            </span>
-            New Collection
-          </button>
+          {props.useNextUi ? (
+            <>
+              {props.onOpenOrdering ? (
+                <button
+                  type="button"
+                  disabled={!plexReady}
+                  onClick={props.onOpenOrdering}
+                  className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[14px] font-headline uppercase tracking-wider disabled:opacity-40 disabled:cursor-not-allowed ${
+                    isLight
+                      ? "border-slate-200 text-slate-700 hover:bg-slate-50"
+                      : "border-[#424753]/60 text-slate-200 hover:bg-[#1e2430]"
+                  }`}
+                >
+                  <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
+                    reorder
+                  </span>
+                  Ordering
+                </button>
+              ) : null}
+              <SplitAddButton
+                themeMode={props.themeMode}
+                accentHex={accentHex}
+                disabled={!plexReady}
+                ioBusy={ioBusy}
+                onPick={(kind) => {
+                  if (kind === "import") {
+                    importInputRef.current?.click();
+                    return;
+                  }
+                  setSaveError(null);
+                  setEditing(kind === "set" ? "new-set" : "new");
+                }}
+              />
+            </>
+          ) : (
+            <>
+            <button
+              type="button"
+              disabled={ioBusy || !plexReady}
+              title={!plexReady ? "Configure Plex before importing" : "Import collections from a JSON file"}
+              onClick={() => importInputRef.current?.click()}
+              className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[14px] font-headline uppercase tracking-wider disabled:opacity-40 disabled:cursor-not-allowed ${
+                isLight
+                  ? "border-slate-200 text-slate-700 hover:bg-slate-50"
+                  : "border-[#424753]/60 text-slate-200 hover:bg-[#1e2430]"
+              }`}
+            >
+              <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
+                upload
+              </span>
+              Import
+            </button>
+            <button
+              type="button"
+              disabled={ioBusy || selectedIds.size === 0}
+              title={selectedIds.size === 0 ? "Select collections to export" : "Export selected collections as JSON"}
+              onClick={() => void handleExportSelected()}
+              className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[14px] font-headline uppercase tracking-wider disabled:opacity-40 disabled:cursor-not-allowed ${
+                isLight
+                  ? "border-slate-200 text-slate-700 hover:bg-slate-50"
+                  : "border-[#424753]/60 text-slate-200 hover:bg-[#1e2430]"
+              }`}
+            >
+              <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
+                download
+              </span>
+              Export{selectedIds.size ? ` (${selectedIds.size})` : ""}
+            </button>
+            <button
+              type="button"
+              disabled={!plexReady}
+              title={!plexReady ? "Configure Plex in Settings before creating a collection" : undefined}
+              onClick={() => {
+                if (!plexReady) return;
+                setSaveError(null);
+                setEditing("new-set");
+              }}
+              className={`flex items-center gap-1.5 rounded-lg border px-4 py-2 text-[14px] font-headline uppercase tracking-wider disabled:opacity-40 disabled:cursor-not-allowed ${
+                isLight
+                  ? "border-slate-200 text-slate-700 hover:bg-slate-50"
+                  : "border-[#424753]/60 text-slate-200 hover:bg-[#1e2430]"
+              }`}
+            >
+              <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
+                category
+              </span>
+              Collection Set
+            </button>
+            <button
+              type="button"
+              disabled={!plexReady}
+              title={!plexReady ? "Configure Plex in Settings before creating a collection" : undefined}
+              onClick={() => {
+                if (!plexReady) return;
+                setSaveError(null);
+                setEditing("new");
+              }}
+              className={`flex items-center gap-1.5 rounded-lg px-4 py-2 text-[14px] font-headline uppercase tracking-wider ${FG_ON_ACCENT_TEXT_CLASS} disabled:opacity-40 disabled:cursor-not-allowed`}
+              style={accentFilledStyle(accentHex)}
+            >
+              <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
+                add
+              </span>
+              New Collection
+            </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -793,6 +959,48 @@ export function CollectionsPanel(props: {
         </div>
       ) : null}
 
+      {props.useNextUi && !loading && recipes.length ? (
+        <RecipesGroupedList
+          themeMode={props.themeMode}
+          accentHex={accentHex}
+          recipes={recipes}
+          sections={sections}
+          plexReady={plexReady}
+          selectedIds={selectedIds}
+          runningIds={runningIds}
+          describeSchedule={(recipe) => formatSchedule(recipe, clockFormat)}
+          describeLastRun={(recipe) => formatLastRun(recipe, clockFormat)}
+          onToggleSelected={toggleSelected}
+          onSetSelected={(ids, on) =>
+            setSelectedIds((prev) => {
+              const next = new Set(prev);
+              for (const id of ids) {
+                if (on) next.add(id);
+                else next.delete(id);
+              }
+              return next;
+            })
+          }
+          onEdit={(recipe) => {
+            setSaveError(null);
+            setEditing(recipe);
+          }}
+          onRun={(recipe) => void handleRun(recipe)}
+          onDelete={(recipe) => {
+            setDeletePlexToo(false);
+            setDeleteConfirm(recipe);
+          }}
+          onToggleEnabled={(recipe, enabled) => void handleToggle(recipe, enabled)}
+          onOpenOrdering={props.onOpenOrdering}
+          onExportSelected={() => void handleExportSelected()}
+          onRunSelected={() => void handleRunSelected()}
+          onEnableSelected={() => void handleBulkSetEnabled(true)}
+          onDisableSelected={() => void handleBulkSetEnabled(false)}
+          onDeleteSelected={() => setBulkDeleteOpen(true)}
+          onClearSelection={() => setSelectedIds(new Set())}
+          selectionBusy={ioBusy || deleting}
+        />
+      ) : (
       <div className={`${theme.blockCard} w-full overflow-hidden`}>
         {loading ? (
           <div className={`p-10 text-center text-[16px] ${theme.muted}`}>Loading collections…</div>
@@ -936,6 +1144,18 @@ export function CollectionsPanel(props: {
                             <span className="text-[12px] text-green-400/90">
                               +{summary.synced?.added ?? 0} / -{summary.synced?.removed ?? 0}
                             </span>
+                            {summary.auto_add && !summary.auto_add.skipped ? (
+                              <span
+                                className={`block text-[12px] ${theme.muted}`}
+                                title="Last run Auto Add activity (added to Arr, pruned or set to Never, and restored on re-entry)"
+                              >
+                                Auto Add +{summary.auto_add.added ?? 0} / -
+                                {(summary.auto_add.pruned ?? 0) + (summary.auto_add.soft_never ?? 0)}
+                                {(summary.auto_add.restored ?? 0) > 0
+                                  ? ` · ${summary.auto_add.restored} restored`
+                                  : ""}
+                              </span>
+                            ) : null}
                             {(summary.missing_from_arr_count ?? 0) > 0 ? (
                               <span
                                 className={`block text-[12px] ${theme.muted}`}
@@ -1046,6 +1266,7 @@ export function CollectionsPanel(props: {
           </table>
         )}
       </div>
+      )}
 
       <p className={`mt-4 text-[13px] ${theme.muted}`}>
         Enabled collections run automatically on the collections sync schedule (Settings → Library sync). Collections
