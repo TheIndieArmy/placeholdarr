@@ -498,9 +498,15 @@ export function OrderingNext(props: {
         </h1>
         {backControl}
       </div>
-      <p className={`mb-5 max-w-2xl text-[14px] leading-relaxed ${theme.muted}`}>
+      <p className={`mb-2 max-w-2xl text-[14px] leading-relaxed ${theme.muted}`}>
         Expand a library to manage its Recommended rows and Home / Shared visibility. Changes stay pending until you
         apply them, and collection sync never overwrites them.
+      </p>
+      <p className={`mb-5 max-w-2xl text-[13px] leading-relaxed ${theme.muted}`}>
+        <span className={`font-medium ${isLight ? "text-amber-800" : "text-amber-200"}`}>
+          Plex Pass required to use this feature.
+        </span>{" "}
+        Without it, collections still appear under each library&apos;s Collections tab.
       </p>
 
       {applyError ? <p className={`mb-3 text-[13px] ${isLight ? "text-red-700" : "text-red-300"}`}>{applyError}</p> : null}
