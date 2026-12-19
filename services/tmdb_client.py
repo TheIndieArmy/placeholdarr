@@ -261,10 +261,20 @@ def _normalize_item(raw: dict[str, Any], media_type: str) -> dict[str, Any] | No
     }
 
 
-def _fetch_paged(path: str, params: dict[str, Any], media_type: str, limit: int) -> list[dict[str, Any]]:
+def _fetch_paged(
+    path: str,
+    params: dict[str, Any],
+    media_type: str,
+    limit: int,
+    *,
+    min_date: Optional[str] = None,
+) -> list[dict[str, Any]]:
     """Fetch results pages until `limit` items collected or pages are exhausted."""
     limit = max(1, min(int(limit or 100), MAX_PAGES_PER_SOURCE * 20))
-    cache_key = _cache_key(path, {**params, "_limit": limit})
+    cache_params = {**params, "_limit": limit}
+    if min_date:
+        cache_params["_min_date"] = min_date
+    cache_key = _cache_key(path, cache_params)
     cached = _cache_get(cache_key, _CACHE_TTL_SECONDS)
     if cached is not None:
         return cached
@@ -280,6 +290,10 @@ def _fetch_paged(path: str, params: dict[str, Any], media_type: str, limit: int)
             normalized = _normalize_item(raw, media_type)
             if not normalized or normalized["tmdb_id"] in seen:
                 continue
+            if min_date:
+                item_date = str(normalized.get("date") or "")[:10]
+                if not item_date or item_date < min_date:
+                    continue
             seen.add(normalized["tmdb_id"])
             items.append(normalized)
             if len(items) >= limit:
@@ -330,21 +344,76 @@ def _discover_paired_dates(
     return gte_s, future
 
 
-UPCOMING_MOVIE_RELEASE_TYPES = ("theater", "digital", "physical", "all")
 UPCOMING_TV_RELEASE_TYPES = ("air_date", "premiered")
+
+PREFERRED_MOVIE_DATE_TO_TMDB_TYPE: dict[str, str] = {
+    "inCinemas": "2|3",
+    "digitalRelease": "4",
+    "physicalRelease": "5",
+}
+
+PREFERRED_MOVIE_DATE_LABELS: dict[str, str] = {
+    "inCinemas": "Theater release",
+    "digitalRelease": "Digital release",
+    "physicalRelease": "Physical release",
+}
+
+
+def global_upcoming_lookahead_days() -> int:
+    """Return global CALENDAR_LOOKAHEAD_DAYS (0 = off, -1 = unlimited, >0 = strict days)."""
+    try:
+        return int(settings.calendar_lookahead_days)
+    except (TypeError, ValueError):
+        return 30
+
+
+def preferred_movie_date_type() -> str:
+    """Return normalized PREFERRED_MOVIE_DATE_TYPE (inCinemas | digitalRelease | physicalRelease)."""
+    raw = str(getattr(settings, "PREFERRED_MOVIE_DATE_TYPE", "inCinemas") or "inCinemas").strip()
+    return raw if raw in PREFERRED_MOVIE_DATE_TO_TMDB_TYPE else "inCinemas"
+
+
+def preferred_movie_release_label() -> str:
+    return PREFERRED_MOVIE_DATE_LABELS[preferred_movie_date_type()]
+
+
+def effective_upcoming_days(override: Any = None, *, ignore_lookahead: bool = False) -> int:
+    """Compute effective Upcoming window in days (0 when Coming Soon is off and not ignored).
+
+    Global settings are authoritative unless ``ignore_lookahead=True``:
+    - ignore_lookahead=True -> override (1..3650) if set, else global if >0, 365 if <0, 30 if 0
+    - global == 0  -> 0 (Coming Soon off; Upcoming is paused)
+    - global < 0   -> override (clamped 1..3650) or 365 default
+    - global > 0   -> min(override, global) when override is set, else global
+    """
+    g = global_upcoming_lookahead_days()
+    ov: Optional[int] = None
+    if override is not None and str(override).strip() != "":
+        try:
+            parsed = int(override)
+            if parsed >= 1:
+                ov = min(parsed, 3650)
+        except (TypeError, ValueError):
+            ov = None
+    if ignore_lookahead:
+        if ov is not None:
+            return ov
+        if g < 0:
+            return 365
+        if g == 0:
+            return 30
+        return min(g, 3650)
+    if g == 0:
+        return 0
+    if g < 0:
+        return ov if ov is not None else 365
+    cap = min(g, 3650)
+    return min(ov, cap) if ov is not None else cap
 
 
 def default_upcoming_days() -> int:
     """Return the default lookahead window in days, following CALENDAR_LOOKAHEAD_DAYS."""
-    try:
-        raw = int(settings.calendar_lookahead_days)
-    except (TypeError, ValueError):
-        raw = 30
-    if raw > 0:
-        return min(raw, 3650)
-    if raw < 0:
-        return 365
-    return 30
+    return effective_upcoming_days(None)
 
 
 def fetch_upcoming(
@@ -355,89 +424,43 @@ def fetch_upcoming(
     original_language: Optional[str] = None,
     days: Optional[int] = None,
     release_type: Optional[str] = None,
+    ignore_lookahead: bool = False,
 ) -> list[dict[str, Any]]:
     """Upcoming movies / airing or premiering TV via TMDB Discover.
 
-    Uses ``/discover/movie`` (instead of TMDB's legacy ``/movie/upcoming`` which mixes in
-    re-releases and already-released streaming titles) with a lookahead window defaulting
-    to ``CALENDAR_LOOKAHEAD_DAYS``.
+    Uses ``/discover/movie`` and ``/discover/tv`` bounded by ``CALENDAR_LOOKAHEAD_DAYS``
+    (or freely by ``days`` when ``ignore_lookahead=True``).
+    For movies, the TMDB ``with_release_type`` filter is always derived from global
+    ``PREFERRED_MOVIE_DATE_TYPE`` (``inCinemas`` -> 2|3, ``digitalRelease`` -> 4,
+    ``physicalRelease`` -> 5) so results match placeholder determination.
     """
-    try:
-        lookahead = int(days) if days is not None else 0
-    except (TypeError, ValueError):
-        lookahead = 0
-    if lookahead < 1:
-        lookahead = default_upcoming_days()
-    lookahead = min(lookahead, 3650)
+    lookahead = effective_upcoming_days(days, ignore_lookahead=ignore_lookahead)
+    if lookahead <= 0:
+        return []
 
     today = date.today()
     tomorrow = (today + timedelta(days=1)).isoformat()
     end = (today + timedelta(days=lookahead)).isoformat()
 
     if media_type == "movie":
-        rtype = str(release_type or "theater").strip().lower()
-        if rtype not in UPCOMING_MOVIE_RELEASE_TYPES:
-            rtype = "theater"
+        tmdb_rtype = PREFERRED_MOVIE_DATE_TO_TMDB_TYPE[preferred_movie_date_type()]
         floor = (today - timedelta(days=365)).isoformat()
         reg = str(region or "").strip().upper()
-        has_region = bool(reg and reg != "ALL")
+        # TMDB only populates each result's release_date with the earliest matching
+        # release-type date when a region is passed; default to US so we can drop
+        # already-released titles (e.g. second-window SVOD) matching Radarr.
+        eff_region = reg if (reg and reg != "ALL") else "US"
 
-        if rtype == "theater":
-            if has_region:
-                return fetch_discover(
-                    "movie",
-                    release_date_gte=tomorrow,
-                    release_date_lte=end,
-                    primary_release_date_gte=floor,
-                    primary_release_date_lte=end,
-                    with_release_type="2|3",
-                    region=reg,
-                    original_language=original_language,
-                    sort_by="popularity.desc",
-                    limit=limit,
-                )
-            return fetch_discover(
-                "movie",
-                primary_release_date_gte=tomorrow,
-                primary_release_date_lte=end,
-                with_release_type="2|3",
-                original_language=original_language,
-                sort_by="popularity.desc",
-                limit=limit,
-            )
-        if rtype == "digital":
-            return fetch_discover(
-                "movie",
-                release_date_gte=tomorrow,
-                release_date_lte=end,
-                primary_release_date_gte=floor,
-                primary_release_date_lte=end,
-                with_release_type="4",
-                region=reg if has_region else None,
-                original_language=original_language,
-                sort_by="popularity.desc",
-                limit=limit,
-            )
-        if rtype == "physical":
-            return fetch_discover(
-                "movie",
-                release_date_gte=tomorrow,
-                release_date_lte=end,
-                primary_release_date_gte=floor,
-                primary_release_date_lte=end,
-                with_release_type="5",
-                region=reg if has_region else None,
-                original_language=original_language,
-                sort_by="popularity.desc",
-                limit=limit,
-            )
-        # rtype == "all"
         return fetch_discover(
             "movie",
-            primary_release_date_gte=tomorrow,
+            release_date_gte=tomorrow,
+            release_date_lte=end,
+            primary_release_date_gte=floor,
             primary_release_date_lte=end,
-            region=reg if has_region else None,
+            with_release_type=tmdb_rtype,
+            region=eff_region,
             original_language=original_language,
+            min_release_date=tomorrow,
             sort_by="popularity.desc",
             limit=limit,
         )
@@ -485,6 +508,7 @@ def fetch_discover(
     watch_region: Optional[str] = None,
     region: Optional[str] = None,
     original_language: Optional[str] = None,
+    min_release_date: Optional[str] = None,
     min_vote_average: Optional[float] = None,
     min_vote_count: Optional[int] = None,
     sort_by: str = "popularity.desc",
@@ -536,7 +560,7 @@ def fetch_discover(
                 params["release_date.lte"] = lte
         if with_release_type:
             params["with_release_type"] = str(with_release_type).strip()
-        return _fetch_paged("/discover/movie", params, "movie", limit)
+        return _fetch_paged("/discover/movie", params, "movie", limit, min_date=min_release_date)
     if year_from:
         params["first_air_date.gte"] = f"{int(year_from)}-01-01"
     if year_to:

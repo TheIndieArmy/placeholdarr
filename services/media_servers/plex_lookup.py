@@ -18,6 +18,11 @@ _plex_section_locks: dict[tuple[str, str], threading.Lock] = {}
 _plex_section_locks_guard = threading.Lock()
 
 
+def clear_plex_section_list_cache() -> None:
+    """Clear cached Plex LibrarySection.all() listings (e.g. after materializing new placeholders)."""
+    _plex_section_all_cache.clear()
+
+
 def _plex_section_list_cache_ttl() -> float:
     try:
         return max(5.0, float(getattr(settings, "PLEX_SECTION_LIST_CACHE_SECONDS", 90) or 90))

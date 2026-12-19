@@ -162,6 +162,10 @@ def test_preview_lineup_tags_arr_and_pending(monkeypatch):
         "services.collections.engine._candidate_poster_url",
         lambda c: f"https://img{c.get('tmdb_id')}",
     )
+    monkeypatch.setattr(
+        "services.collections.membership.classify_catalog_rows_for_preview",
+        lambda *a, **k: {"tmdb:1": "in_plex"},
+    )
 
     out = auto_add.preview_lineup(
         {
@@ -173,9 +177,9 @@ def test_preview_lineup_tags_arr_and_pending(monkeypatch):
         section_type="show",
     )
     assert out["lineup_mode"] == "auto_add"
-    assert out["lineup_summary"]["arr"] == 1
+    assert out["lineup_summary"]["in_plex"] == 1
     assert out["lineup_summary"]["pending"] == 1
-    assert [item["state"] for item in out["lineup"]] == ["arr", "pending"]
+    assert [item["state"] for item in out["lineup"]] == ["in_plex", "pending"]
     assert out["lineup"][1]["title"] == "Will Add"
 
 
@@ -369,8 +373,11 @@ def test_tmdb_collection_sets_expand_and_validate():
     assert [m["tmdb_id"] for m in deduped] == [1, 2, 3]
 
 
-def test_tmdb_collection_sets_region_and_language_routing():
+def test_tmdb_collection_sets_region_and_language_routing(monkeypatch):
+    from core.config import settings
     from services.collections import collection_sets as sets_mod
+
+    monkeypatch.setattr(settings, "CALENDAR_LOOKAHEAD_DAYS", 30)
 
     charts = sets_mod.validate_collection_set_block(
         {
@@ -381,15 +388,16 @@ def test_tmdb_collection_sets_region_and_language_routing():
             "limit": 20,
             "region": "us",
             "original_language": "EN",
-            "upcoming_days": 45,
+            "upcoming_days": 14,
             "upcoming_release_type": "digital",
         },
         section_type="movie",
     )
     assert charts["region"] == "US"
     assert charts["original_language"] == "en"
-    assert charts["upcoming_days"] == 45
-    assert charts["upcoming_release_type"] == "digital"
+    assert charts["upcoming_days"] == 14
+    # Movie release type is always derived from global PREFERRED_MOVIE_DATE_TYPE.
+    assert charts["upcoming_release_type"] is None
     expanded = {c["value_id"]: c["definition"]["sources"][0] for c in sets_mod.expand_collection_set(charts, "movie")}
 
     # Trending stays global (no region or original_language).
@@ -408,67 +416,86 @@ def test_tmdb_collection_sets_region_and_language_routing():
     assert expanded["top_rated"]["min_vote_count"] == 200
     assert expanded["top_rated"]["region"] == "US"
 
-    # Upcoming routes through tmdb_upcoming (which calls Discover with lookahead + release type).
+    # Upcoming routes through tmdb_upcoming with narrowed days and no movie release_type.
     assert expanded["upcoming"]["type"] == "tmdb_upcoming"
     assert expanded["upcoming"]["region"] == "US"
     assert expanded["upcoming"]["original_language"] == "en"
-    assert expanded["upcoming"]["days"] == 45
-    assert expanded["upcoming"]["release_type"] == "digital"
+    assert expanded["upcoming"]["days"] == 14
+    assert "release_type" not in expanded["upcoming"]
 
-    # TV upcoming passes through tmdb_upcoming with original_language + days.
-    tv_expanded = {c["value_id"]: c["definition"]["sources"][0] for c in sets_mod.expand_collection_set(charts, "show")}
+    # TV upcoming passes through tmdb_upcoming with original_language + days + release_type.
+    tv_charts = sets_mod.validate_collection_set_block(
+        {
+            "category": "tmdb_charts",
+            "selection_mode": "include",
+            "values": ["upcoming"],
+            "title_pattern": "{value}",
+            "limit": 20,
+            "original_language": "en",
+            "upcoming_days": 14,
+            "upcoming_release_type": "premiered",
+        },
+        section_type="show",
+    )
+    tv_expanded = {c["value_id"]: c["definition"]["sources"][0] for c in sets_mod.expand_collection_set(tv_charts, "show")}
     assert tv_expanded["upcoming"]["type"] == "tmdb_upcoming"
     assert tv_expanded["upcoming"]["original_language"] == "en"
-    assert tv_expanded["upcoming"]["days"] == 45
+    assert tv_expanded["upcoming"]["days"] == 14
+    assert tv_expanded["upcoming"]["release_type"] == "premiered"
 
 
 def test_tmdb_fetch_upcoming_uses_discover_and_lookahead(monkeypatch):
     from datetime import date, timedelta
+    from core.config import settings
     from services import tmdb_client
 
     calls = []
 
-    def fake_fetch_paged(path, params, media_type, limit):
-        calls.append((path, dict(params), media_type, limit))
+    def fake_fetch_paged(path, params, media_type, limit, *, min_date=None):
+        calls.append((path, dict(params), media_type, limit, min_date))
         return []
 
     monkeypatch.setattr(tmdb_client, "_fetch_paged", fake_fetch_paged)
-    monkeypatch.setattr(tmdb_client, "default_upcoming_days", lambda: 30)
+    monkeypatch.setattr(settings, "CALENDAR_LOOKAHEAD_DAYS", 30)
+    monkeypatch.setattr(settings, "PREFERRED_MOVIE_DATE_TYPE", "inCinemas")
 
     today = date.today()
     tomorrow = (today + timedelta(days=1)).isoformat()
     end_30 = (today + timedelta(days=30)).isoformat()
-    end_60 = (today + timedelta(days=60)).isoformat()
 
-    # Global theatrical movie defaults to CALENDAR_LOOKAHEAD_DAYS (30d) + primary_release_date + type 2|3.
+    # Global theatrical movie defaults to CALENDAR_LOOKAHEAD_DAYS (30d), region=US, type 2|3, min_date=tomorrow.
     tmdb_client.fetch_upcoming("movie", limit=20)
-    path, params, mt, lim = calls[-1]
-    assert path == "/discover/movie"
-    assert params["primary_release_date.gte"] == tomorrow
-    assert params["primary_release_date.lte"] == end_30
-    assert params["with_release_type"] == "2|3"
-
-    # Digital movie with region US and custom 60d lookahead uses release_date + type 4 + 1y primary floor.
-    tmdb_client.fetch_upcoming("movie", limit=20, region="US", original_language="en", days=60, release_type="digital")
-    path, params, mt, lim = calls[-1]
+    path, params, mt, lim, min_d = calls[-1]
     assert path == "/discover/movie"
     assert params["region"] == "US"
+    assert params["release_date.gte"] == tomorrow
+    assert params["release_date.lte"] == end_30
+    assert params["with_release_type"] == "2|3"
+    assert min_d == tomorrow
+
+    # Digital movie follows global PREFERRED_MOVIE_DATE_TYPE=digitalRelease and clamps days=60 to global 30d.
+    monkeypatch.setattr(settings, "PREFERRED_MOVIE_DATE_TYPE", "digitalRelease")
+    tmdb_client.fetch_upcoming("movie", limit=20, region="GB", original_language="en", days=60, release_type="theater")
+    path, params, mt, lim, min_d = calls[-1]
+    assert path == "/discover/movie"
+    assert params["region"] == "GB"
     assert params["with_original_language"] == "en"
     assert params["release_date.gte"] == tomorrow
-    assert params["release_date.lte"] == end_60
+    assert params["release_date.lte"] == end_30
     assert params["with_release_type"] == "4"
     assert params["primary_release_date.gte"] == (today - timedelta(days=365)).isoformat()
+    assert min_d == tomorrow
 
-    # TV airing episodes uses /discover/tv + air_date.
+    # TV airing episodes uses /discover/tv + air_date (clamped to global 30d).
     tmdb_client.fetch_upcoming("tv", limit=20, days=14, release_type="air_date")
-    path, params, mt, lim = calls[-1]
+    path, params, mt, lim, min_d = calls[-1]
     assert path == "/discover/tv"
     assert params["air_date.gte"] == today.isoformat()
     assert params["air_date.lte"] == (today + timedelta(days=14)).isoformat()
 
     # TV series premiere uses /discover/tv + first_air_date.
     tmdb_client.fetch_upcoming("tv", limit=20, days=30, release_type="premiered")
-    path, params, mt, lim = calls[-1]
+    path, params, mt, lim, min_d = calls[-1]
     assert path == "/discover/tv"
     assert params["first_air_date.gte"] == tomorrow
     assert params["first_air_date.lte"] == end_30
@@ -734,5 +761,767 @@ def test_restore_pruned_members_on_reentry_only_restores_auto_add_source(monkeyp
     # Still off cut remains Never.
     assert pruned_still_off.block_placeholder is True
     assert pruned_still_off.placeholder_policy_source == "auto_add"
+
+
+def test_effective_upcoming_days_follows_global_authority(monkeypatch):
+    from core.config import settings
+    from services import tmdb_client
+
+    monkeypatch.setattr(settings, "CALENDAR_LOOKAHEAD_DAYS", 30)
+    assert tmdb_client.effective_upcoming_days(None) == 30
+    assert tmdb_client.effective_upcoming_days(14) == 14
+    assert tmdb_client.effective_upcoming_days(60) == 30
+
+    monkeypatch.setattr(settings, "CALENDAR_LOOKAHEAD_DAYS", -1)
+    assert tmdb_client.effective_upcoming_days(None) == 365
+    assert tmdb_client.effective_upcoming_days(90) == 90
+
+    monkeypatch.setattr(settings, "CALENDAR_LOOKAHEAD_DAYS", 0)
+    assert tmdb_client.effective_upcoming_days(None) == 0
+    assert tmdb_client.effective_upcoming_days(14) == 0
+
+
+def test_upcoming_validation_clamps_days_and_drops_movie_release_type(monkeypatch):
+    from core.config import settings
+    from services.collections.collection_sets import validate_collection_set_block
+
+    monkeypatch.setattr(settings, "CALENDAR_LOOKAHEAD_DAYS", 30)
+
+    # Collection Set (movie): narrowing preserved, >= global normalized to None, release_type dropped.
+    narrowed = validate_collection_set_block(
+        {
+            "category": "tmdb_charts",
+            "selection_mode": "include",
+            "values": ["upcoming"],
+            "upcoming_days": 14,
+            "upcoming_release_type": "digital",
+        },
+        section_type="movie",
+    )
+    assert narrowed["upcoming_days"] == 14
+    assert narrowed["upcoming_release_type"] is None
+
+    widened = validate_collection_set_block(
+        {
+            "category": "tmdb_charts",
+            "selection_mode": "include",
+            "values": ["upcoming"],
+            "upcoming_days": 60,
+            "upcoming_release_type": "all",
+        },
+        section_type="movie",
+    )
+    assert widened["upcoming_days"] is None
+    assert widened["upcoming_release_type"] is None
+
+    # Collection Set (show): TV keeps air_date / premiered.
+    tv_cfg = validate_collection_set_block(
+        {
+            "category": "tmdb_charts",
+            "selection_mode": "include",
+            "values": ["upcoming"],
+            "upcoming_days": 10,
+            "upcoming_release_type": "premiered",
+        },
+        section_type="show",
+    )
+    assert tv_cfg["upcoming_days"] == 10
+    assert tv_cfg["upcoming_release_type"] == "premiered"
+
+    # Single recipe (movie): days >= global dropped, release_type dropped.
+    norm_movie = validate_definition(
+        {
+            "sources": [{"type": "tmdb", "subtype": "upcoming", "days": 90, "release_type": "digital"}],
+            "filters": [],
+        },
+        section_type="movie",
+    )
+    assert "days" not in norm_movie["sources"][0]
+    assert "release_type" not in norm_movie["sources"][0]
+
+    # Single recipe (show): keeps narrowed days and premiered.
+    norm_tv = validate_definition(
+        {
+            "sources": [{"type": "tmdb", "subtype": "upcoming", "days": 7, "release_type": "premiered"}],
+            "filters": [],
+        },
+        section_type="show",
+    )
+    assert norm_tv["sources"][0]["days"] == 7
+    assert norm_tv["sources"][0]["release_type"] == "premiered"
+
+
+def test_fetch_upcoming_movie_derives_type_and_filters_already_released(monkeypatch):
+    from datetime import date, timedelta
+    from core.config import settings
+    from services import tmdb_client
+
+    monkeypatch.setattr(settings, "CALENDAR_LOOKAHEAD_DAYS", 30)
+    monkeypatch.setattr(settings, "PREFERRED_MOVIE_DATE_TYPE", "digitalRelease")
+    tmdb_client.clear_cache()
+
+    captured = {}
+
+    def _fake_request(path, params):
+        captured["path"] = path
+        captured["params"] = dict(params)
+        today = date.today()
+        return {
+            "total_pages": 1,
+            "results": [
+                {
+                    "id": 101,
+                    "title": "Already Released SVOD",
+                    "release_date": (today - timedelta(days=30)).isoformat(),
+                    "popularity": 200.0,
+                },
+                {
+                    "id": 102,
+                    "title": "True Upcoming Digital",
+                    "release_date": (today + timedelta(days=10)).isoformat(),
+                    "popularity": 50.0,
+                },
+            ],
+        }
+
+    monkeypatch.setattr(tmdb_client, "_request", _fake_request)
+    items = tmdb_client.fetch_upcoming("movie", limit=20, region=None, days=60, release_type="theater")
+
+    assert captured["path"] == "/discover/movie"
+    assert captured["params"]["with_release_type"] == "4"
+    assert captured["params"]["region"] == "US"
+    # Even though days=60 was passed, clamped to global 30.
+    assert captured["params"]["release_date.lte"] == (date.today() + timedelta(days=30)).isoformat()
+    # Already-released second-window SVOD title is filtered out.
+    assert [m["tmdb_id"] for m in items] == [102]
+
+    # Global 0 returns empty without calling TMDB.
+    monkeypatch.setattr(settings, "CALENDAR_LOOKAHEAD_DAYS", 0)
+    called = []
+    monkeypatch.setattr(tmdb_client, "_request", lambda *a, **kw: called.append(a))
+    assert tmdb_client.fetch_upcoming("movie", limit=20) == []
+    assert called == []
+
+
+def test_auto_add_paused_preserves_members_and_active_cut():
+    prev = {
+        "auto_add": {
+            "members": {"tmdb:100@radarr": {"tmdb_id": 100, "since": "2026-12-01T00:00:00+00:00"}},
+            "active_cut": ["tmdb:100"],
+            "cut_count": 10,
+            "tag": "placeholdarr-auto-add",
+        }
+    }
+    res = auto_add.run_job(
+        recipe_id=5,
+        definition={
+            "auto_add": {
+                "enabled": True,
+                "targets": [{"arr_instance_key": "radarr", "quality_profile_id": 1, "root_folder_path": "/movies"}],
+            }
+        },
+        section_type="movie",
+        missing_items=[],
+        cut_keys=[],
+        previous_summary=prev,
+        paused=True,
+    )
+    assert res["skipped"] == "paused"
+    assert "tmdb:100@radarr" in res["members"]
+    assert res["active_cut"] == ["tmdb:100"]
+    assert res["cut_count"] == 10
+
+
+def test_ignore_lookahead_relaxes_upcoming_days_and_global_zero(monkeypatch):
+    from core.config import settings
+    from services import tmdb_client
+    from services.collections.collection_sets import validate_collection_set_block
+    from services.collections.engine import validate_definition
+
+    monkeypatch.setattr(settings, "CALENDAR_LOOKAHEAD_DAYS", 30)
+    assert tmdb_client.effective_upcoming_days(180, ignore_lookahead=False) == 30
+    assert tmdb_client.effective_upcoming_days(180, ignore_lookahead=True) == 180
+
+    monkeypatch.setattr(settings, "CALENDAR_LOOKAHEAD_DAYS", 0)
+    assert tmdb_client.effective_upcoming_days(None, ignore_lookahead=False) == 0
+    assert tmdb_client.effective_upcoming_days(None, ignore_lookahead=True) == 30
+    assert tmdb_client.effective_upcoming_days(90, ignore_lookahead=True) == 90
+
+    monkeypatch.setattr(settings, "CALENDAR_LOOKAHEAD_DAYS", 30)
+    set_cfg = validate_collection_set_block(
+        {
+            "category": "tmdb_charts",
+            "selection_mode": "include",
+            "values": ["upcoming"],
+            "upcoming_days": 180,
+        },
+        section_type="movie",
+        ignore_lookahead=True,
+    )
+    assert set_cfg["upcoming_days"] == 180
+
+    norm_single = validate_definition(
+        {
+            "sources": [{"type": "tmdb", "subtype": "upcoming", "days": 120}],
+            "filters": [],
+            "limit": 10,
+            "sort": "popularity",
+            "ignore_lookahead": True,
+        },
+        section_type="movie",
+    )
+    assert norm_single["ignore_lookahead"] is True
+    assert norm_single["sources"][0]["days"] == 120
+
+
+def test_determination_lookahead_exempt_bypasses_only_lookahead_and_respects_never(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+    from services.source_of_truth.determiner import (
+        _compute_determination,
+        _resolve_movie_determination,
+    )
+
+    today = date(2026, 12, 18)
+
+    # Without exemption, missing preferred date (e.g. digital_release_date=None) is not_needed.
+    assert (
+        _compute_determination(
+            has_placeholder=False,
+            has_file=False,
+            is_deleted=False,
+            target_date=None,
+            release_status="announced",
+            lookahead_days=30,
+            placeholders_enabled=True,
+            now_date=today,
+            lookahead_exempt=False,
+        )
+        == "not_needed"
+    )
+    # With lookahead_exempt=True, missing preferred date -> needs_placeholder!
+    assert (
+        _compute_determination(
+            has_placeholder=False,
+            has_file=False,
+            is_deleted=False,
+            target_date=None,
+            release_status="announced",
+            lookahead_days=30,
+            placeholders_enabled=True,
+            now_date=today,
+            lookahead_exempt=True,
+        )
+        == "needs_placeholder"
+    )
+    # Even when Coming Soon global lookahead is off (0), lookahead_exempt=True creates placeholder.
+    assert (
+        _compute_determination(
+            has_placeholder=False,
+            has_file=False,
+            is_deleted=False,
+            target_date=date(2027, 6, 1),
+            release_status="announced",
+            lookahead_days=0,
+            placeholders_enabled=False,
+            now_date=today,
+            lookahead_exempt=True,
+        )
+        == "needs_placeholder"
+    )
+
+    # Full movie resolver: Never (block_placeholder=True) STILL wins over lookahead_exempt=True.
+    monkeypatch.setattr("services.source_of_truth.determiner._movie_placeholder_path_drifts", lambda *a, **k: False)
+    monkeypatch.setattr(
+        "services.source_of_truth.determiner._apply_monitored_placeholder_suppression",
+        lambda session, *, base, entity, **kw: "not_needed" if not getattr(entity, "monitored", True) else base,
+    )
+    monkeypatch.setattr("services.source_of_truth.determiner.sibling_movie_has_file", lambda *a, **k: False)
+
+    hot_movie = SimpleNamespace(
+        id=1,
+        has_placeholder=False,
+        has_file=False,
+        is_deleted=False,
+        block_placeholder=False,
+        force_placeholder=False,
+        monitored=True,
+        radarr_release_status="announced",
+        theater_release_date=date(2026, 12, 25),
+        digital_release_date=None,
+        physical_release_date=None,
+    )
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "PREFERRED_MOVIE_DATE_TYPE", "digitalRelease")
+
+    assert (
+        _resolve_movie_determination(
+            None,
+            hot_movie,
+            placeholders_enabled=True,
+            lookahead_days=30,
+            now_date=today,
+            lookahead_exempt=False,
+        )[0]
+        == "not_needed"
+    )
+    assert (
+        _resolve_movie_determination(
+            None,
+            hot_movie,
+            placeholders_enabled=True,
+            lookahead_days=30,
+            now_date=today,
+            lookahead_exempt=True,
+        )[0]
+        == "needs_placeholder"
+    )
+
+    # Never policy wins even when lookahead_exempt=True.
+    hot_movie.block_placeholder = True
+    assert (
+        _resolve_movie_determination(
+            None,
+            hot_movie,
+            placeholders_enabled=True,
+            lookahead_days=30,
+            now_date=today,
+            lookahead_exempt=True,
+        )[0]
+        == "not_needed"
+    )
+
+    # Monitored suppression wins even when lookahead_exempt=True.
+    hot_movie.block_placeholder = False
+    hot_movie.monitored = False
+    assert (
+        _resolve_movie_determination(
+            None,
+            hot_movie,
+            placeholders_enabled=True,
+            lookahead_days=30,
+            now_date=today,
+            lookahead_exempt=True,
+        )[0]
+        == "not_needed"
+    )
+
+
+def test_explain_calendar_guard_reports_collection_lookahead_bypass():
+    from datetime import date
+    from services.source_of_truth.determination_explain import _calendar_guard_result
+
+    outcome, step = _calendar_guard_result(
+        has_placeholder=False,
+        has_file=False,
+        is_deleted=False,
+        target_date=None,
+        release_status="announced",
+        lookahead_days=30,
+        placeholders_enabled=True,
+        now_date=date(2026, 12, 18),
+        date_label="Digital release date",
+        lookahead_exempt=True,
+        exempt_recipes=["Popular Movies", "Trending This Week"],
+    )
+    assert outcome is None
+    assert step["status"] == "pass"
+    assert step["reason_code"] == "lookahead_bypassed_by_collection"
+    assert "Popular Movies" in step["detail"]
+    assert "Trending This Week" in step["detail"]
+
+
+def test_calendar_fallback_display_date_for_exempt_movies(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+    from core.config import settings
+    from services.source_of_truth.calendar_phase import _fallback_movie_display_release_date
+
+    monkeypatch.setattr(settings, "PREFERRED_MOVIE_DATE_TYPE", "digitalRelease")
+    m = SimpleNamespace(
+        digital_release_date=None,
+        physical_release_date=None,
+        theater_release_date=date(2026, 12, 25),
+    )
+    d, rtype, is_pref = _fallback_movie_display_release_date(m)
+    assert d == date(2026, 12, 25)
+    assert rtype == "inCinemas"
+    assert is_pref is False
+
+    # No dates at all -> (None, "digitalRelease", True) without fabricating a date.
+    m_empty = SimpleNamespace(
+        digital_release_date=None,
+        physical_release_date=None,
+        theater_release_date=None,
+    )
+    d2, rtype2, _ = _fallback_movie_display_release_date(m_empty)
+    assert d2 is None
+    assert rtype2 == "digitalRelease"
+
+
+def test_sync_recipe_memberships_active_grace_expiry_and_clear():
+    from datetime import datetime, timedelta, timezone
+    from services.collections.membership import sync_recipe_memberships
+    from services.postgres.models import CollectionMembership
+
+    class _FakeQuery:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def filter(self, *args, **kwargs):
+            return self
+
+        def all(self):
+            return list(self._rows)
+
+    class _FakeSession:
+        def __init__(self):
+            self.rows: list[CollectionMembership] = []
+
+        def query(self, model):
+            return _FakeQuery(self.rows)
+
+        def add(self, obj):
+            if obj not in self.rows:
+                self.rows.append(obj)
+
+        def delete(self, obj):
+            if obj in self.rows:
+                self.rows.remove(obj)
+
+    sess = _FakeSession()
+    t0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+
+    # First sync: 2 active titles.
+    r1 = sync_recipe_memberships(
+        sess,
+        recipe_id=7,
+        media_type="movie",
+        active_identities=[{"tmdb_id": 100}, {"tmdb_id": 200}],
+        prune_days=7,
+        ignore_lookahead=True,
+        now=t0,
+    )
+    assert r1 == {"active": 2, "grace": 0, "removed": 0}
+    assert len(sess.rows) == 2
+
+    # Second sync: 200 leaves the cut -> enters 7-day grace window.
+    t1 = t0 + timedelta(days=1)
+    r2 = sync_recipe_memberships(
+        sess,
+        recipe_id=7,
+        media_type="movie",
+        active_identities=[{"tmdb_id": 100}],
+        prune_days=7,
+        ignore_lookahead=True,
+        now=t1,
+    )
+    assert r2 == {"active": 1, "grace": 1, "removed": 0}
+    row_200 = [r for r in sess.rows if r.tmdb_id == 200][0]
+    assert row_200.in_active_cut is False
+    assert row_200.grace_until == t1 + timedelta(days=7)
+
+    # Truncated fetch (hold_grace=True) does NOT expire grace even after 10 days.
+    t2 = t1 + timedelta(days=10)
+    r3 = sync_recipe_memberships(
+        sess,
+        recipe_id=7,
+        media_type="movie",
+        active_identities=[{"tmdb_id": 100}],
+        prune_days=7,
+        ignore_lookahead=True,
+        hold_grace=True,
+        now=t2,
+    )
+    assert r3 == {"active": 1, "grace": 1, "removed": 0}
+
+    # Normal sync after grace expired deletes 200.
+    r4 = sync_recipe_memberships(
+        sess,
+        recipe_id=7,
+        media_type="movie",
+        active_identities=[{"tmdb_id": 100}],
+        prune_days=7,
+        ignore_lookahead=True,
+        hold_grace=False,
+        now=t2,
+    )
+    assert r4 == {"active": 1, "grace": 0, "removed": 1}
+    assert [r.tmdb_id for r in sess.rows] == [100]
+
+    # Disabling ignore_lookahead clears all rows.
+    r5 = sync_recipe_memberships(
+        sess,
+        recipe_id=7,
+        media_type="movie",
+        active_identities=[{"tmdb_id": 100}],
+        prune_days=7,
+        ignore_lookahead=False,
+        now=t2,
+    )
+    assert r5 == {"active": 0, "grace": 0, "removed": 1}
+    assert sess.rows == []
+
+
+def test_preview_classifier_distinguishes_honest_states(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+    from core.config import settings
+    from services.collections.membership import (
+        LookaheadExemptSets,
+        classify_catalog_rows_for_preview,
+    )
+
+    monkeypatch.setattr(settings, "CALENDAR_LOOKAHEAD_DAYS", 30)
+    monkeypatch.setattr(settings, "PREFERRED_MOVIE_DATE_TYPE", "digitalRelease")
+    monkeypatch.setattr("services.source_of_truth.determiner._movie_placeholder_path_drifts", lambda *a, **k: False)
+    monkeypatch.setattr(
+        "services.source_of_truth.determiner._apply_monitored_placeholder_suppression",
+        lambda session, *, base, entity, **kw: "not_needed" if not getattr(entity, "monitored", True) else base,
+    )
+    monkeypatch.setattr("services.source_of_truth.determiner.sibling_movie_has_file", lambda *a, **k: False)
+
+    today = date(2026, 12, 18)
+    m_lib = SimpleNamespace(
+        id=1, tmdbid=1, imdbid=None, has_file=True, has_placeholder=False, block_placeholder=False,
+        force_placeholder=False, monitored=True, is_deleted=False, radarr_release_status="released",
+        digital_release_date=None, physical_release_date=None, theater_release_date=None,
+    )
+    m_plex = SimpleNamespace(
+        id=2, tmdbid=2, imdbid=None, has_file=False, has_placeholder=True, block_placeholder=False,
+        force_placeholder=False, monitored=True, is_deleted=False, radarr_release_status="announced",
+        digital_release_date=None, physical_release_date=None, theater_release_date=None,
+    )
+    m_outside = SimpleNamespace(
+        id=3, tmdbid=3, imdbid=None, has_file=False, has_placeholder=False, block_placeholder=False,
+        force_placeholder=False, monitored=True, is_deleted=False, radarr_release_status="announced",
+        digital_release_date=None, physical_release_date=None, theater_release_date=date(2026, 12, 25),
+    )
+    m_never = SimpleNamespace(
+        id=4, tmdbid=4, imdbid=None, has_file=False, has_placeholder=False, block_placeholder=True,
+        force_placeholder=False, monitored=True, is_deleted=False, radarr_release_status="announced",
+        digital_release_date=None, physical_release_date=None, theater_release_date=None,
+    )
+    m_suppressed = SimpleNamespace(
+        id=5, tmdbid=5, imdbid=None, has_file=False, has_placeholder=False, block_placeholder=False,
+        force_placeholder=False, monitored=False, is_deleted=False, radarr_release_status="announced",
+        digital_release_date=None, physical_release_date=None, theater_release_date=None,
+    )
+
+    # Exercises real load_lookahead_exempt_sets(None, extra_recipe=...) end-to-end.
+    off = classify_catalog_rows_for_preview(
+        None, "movie", [m_lib, m_plex, m_outside, m_never, m_suppressed], ignore_lookahead=False, now_date=today
+    )
+    assert off == {
+        "tmdb:1": "in_library",
+        "tmdb:2": "in_plex",
+        "tmdb:3": "outside_lookahead",
+        "tmdb:4": "never",
+        "tmdb:5": "suppressed",
+    }
+
+    # With ignore_lookahead=True: m_outside flips to queued; Never and monitored stay never/suppressed!
+    on = classify_catalog_rows_for_preview(
+        None, "movie", [m_lib, m_plex, m_outside, m_never, m_suppressed], ignore_lookahead=True, now_date=today
+    )
+    assert on == {
+        "tmdb:1": "in_library",
+        "tmdb:2": "in_plex",
+        "tmdb:3": "queued",
+        "tmdb:4": "never",
+        "tmdb:5": "suppressed",
+    }
+
+
+def test_materialize_exempt_cut_titles_uses_valid_determiner_and_materializer_signatures(monkeypatch):
+    import inspect
+    from contextlib import contextmanager
+    from services.collections import membership
+    from services.source_of_truth import determiner, materializer
+
+    det_sig = inspect.signature(determiner.run_determination_for_entities)
+    mat_sig = inspect.signature(materializer.run_materialization_for_entities)
+    det_calls = []
+    mat_calls = []
+    cache_clears = []
+
+    class _FakeQuery:
+        def filter(self, *args, **kwargs):
+            return self
+
+        def all(self):
+            return [(101, 1003596), (202, 1170608)]
+
+    class _FakeSession:
+        def query(self, *args, **kwargs):
+            return _FakeQuery()
+
+    @contextmanager
+    def _fake_scope():
+        yield _FakeSession()
+
+    def _fake_det(*args, **kwargs):
+        det_sig.bind(*args, **kwargs)
+        det_calls.append(kwargs)
+        return {}
+
+    def _fake_mat(*args, **kwargs):
+        mat_sig.bind(*args, **kwargs)
+        mat_calls.append(kwargs)
+        return {"created": 2}
+
+    monkeypatch.setattr("services.postgres.db.session_scope", _fake_scope)
+    monkeypatch.setattr(determiner, "run_determination_for_entities", _fake_det)
+    monkeypatch.setattr(materializer, "run_materialization_for_entities", _fake_mat)
+    monkeypatch.setattr(
+        "services.media_servers.plex_collections.clear_plex_section_list_cache",
+        lambda: cache_clears.append("plex_lookup"),
+    )
+    monkeypatch.setattr(
+        "services.media_servers.plex_collections.clear_section_index_cache",
+        lambda: cache_clears.append("plex_collections"),
+    )
+
+    out = membership.materialize_exempt_cut_titles(
+        section_type="movie",
+        active_identities=[{"tmdb_id": 1003596}, {"tmdb_id": 1170608}],
+        recipe_name="test TMDB set",
+    )
+    assert out["movies"] == 2
+    assert out["episodes"] == 0
+    assert out["created"] == 2
+    assert out["expected_provider_key_groups"] == [["tmdb:1003596"], ["tmdb:1170608"]]
+    assert isinstance(out["since_epoch"], int) and out["since_epoch"] > 0
+    assert det_calls == [{"movie_ids": [101, 202], "episode_ids": None}]
+    assert mat_calls == [
+        {
+            "movie_ids": [101, 202],
+            "episode_ids": None,
+            "observation_source": "collection_lookahead_exempt",
+            "log_subject": "Collection test TMDB set",
+        }
+    ]
+    assert cache_clears == ["plex_lookup", "plex_collections"]
+
+
+def test_find_provider_keys_added_since_parses_movie_and_tv_guids(monkeypatch):
+    import xml.etree.ElementTree as ET
+    from services.media_servers import plex_collections
+
+    queries = []
+
+    class _FakePlex:
+        def query(self, path):
+            queries.append(path)
+            if "type=1" in path:
+                return ET.fromstring(
+                    """<MediaContainer>
+                        <Video ratingKey="480506" title="Avengers">
+                            <Guid id="tmdb://1003596"/>
+                            <Guid id="imdb://tt21357150"/>
+                        </Video>
+                        <Video ratingKey="480507" title="Fallback">
+                            <Media><Part file="/movies/Dune {tmdb-1170608}/Dune.mp4"/></Media>
+                        </Video>
+                    </MediaContainer>"""
+                )
+            return ET.fromstring(
+                """<MediaContainer>
+                    <Directory ratingKey="480481" title="Marshals">
+                        <Guid id="tvdb://463433"/>
+                        <Guid id="tmdb://290856"/>
+                    </Directory>
+                </MediaContainer>"""
+            )
+
+    monkeypatch.setattr(plex_collections, "get_plex_server", lambda: _FakePlex())
+
+    movie_keys = plex_collections.find_provider_keys_added_since(12, "movie", 1797646500)
+    assert movie_keys == {"tmdb:1003596", "tmdb:1170608"}
+    assert queries[0] == "/library/sections/12/all?type=1&addedAt>=1797646500&includeGuids=1"
+
+    tv_keys = plex_collections.find_provider_keys_added_since(6, "show", 1797646500)
+    assert tv_keys == {"tvdb:463433", "tmdb:290856"}
+    assert queries[1] == "/library/sections/6/all?type=2&addedAt>=1797646500&includeGuids=1"
+
+
+def test_post_materialization_followup_loop_verifies_plex_and_syncs_once(monkeypatch):
+    import threading
+    from services.collections import engine
+    from services.media_servers import plex_collections
+
+    monkeypatch.setattr(engine, "_POST_MAT_INITIAL_DELAY_SECONDS", 0.0)
+    monkeypatch.setattr(engine, "_POST_MAT_POLL_INTERVAL_SECONDS", 0.0)
+    monkeypatch.setattr(engine, "_POST_MAT_MAX_WAIT_SECONDS", 0.5)
+
+    # 1. Appears on 2nd poll -> runs follow-up sync once with recursion disabled.
+    polls = iter([{"tmdb:1003596"}, {"tmdb:1003596", "tmdb:1170608"}])
+    synced = []
+    monkeypatch.setattr(
+        plex_collections,
+        "find_provider_keys_added_since",
+        lambda sid, stype, since: next(polls, {"tmdb:1003596", "tmdb:1170608"}),
+    )
+    monkeypatch.setattr(
+        engine,
+        "run_recipe",
+        lambda rid, *, allow_post_materialization_followup=True: synced.append(
+            (rid, allow_post_materialization_followup)
+        )
+        or {"status": "ok"},
+    )
+
+    outcome = engine._run_post_materialization_followup_loop(
+        16,
+        section_ids=[12],
+        section_type="movie",
+        expected_provider_key_groups=[["tmdb:1003596"], ["tmdb:1170608"]],
+        since_epoch=1797646500,
+        recipe_name="test TMDB set",
+        cancel_event=threading.Event(),
+    )
+    assert outcome == "synced"
+    assert synced == [(16, False)]
+
+    # 2. Cancelled waiter never calls run_recipe.
+    synced.clear()
+    cancelled = threading.Event()
+    cancelled.set()
+    outcome2 = engine._run_post_materialization_followup_loop(
+        16,
+        section_ids=[12],
+        section_type="movie",
+        expected_provider_key_groups=[["tmdb:1003596"]],
+        since_epoch=1797646500,
+        recipe_name="test TMDB set",
+        cancel_event=cancelled,
+    )
+    assert outcome2 == "cancelled"
+    assert synced == []
+
+    # 3. Timeout with 0 items found does not call run_recipe.
+    synced.clear()
+    monkeypatch.setattr(engine, "_POST_MAT_MAX_WAIT_SECONDS", 0.01)
+    monkeypatch.setattr(
+        plex_collections,
+        "find_provider_keys_added_since",
+        lambda sid, stype, since: set(),
+    )
+    outcome3 = engine._run_post_materialization_followup_loop(
+        16,
+        section_ids=[12],
+        section_type="movie",
+        expected_provider_key_groups=[["tmdb:1003596"]],
+        since_epoch=1797646500,
+        recipe_name="test TMDB set",
+        cancel_event=threading.Event(),
+    )
+    assert outcome3 == "timeout"
+    assert synced == []
+
+
+
+
 
 

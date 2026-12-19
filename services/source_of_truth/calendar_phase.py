@@ -361,12 +361,34 @@ def _calendar_settings_snapshot(*, now_date: date | None = None) -> dict[str, An
     }
 
 
+def _fallback_movie_display_release_date(movie: Movie) -> tuple[date | None, str | None, bool]:
+    """For lookahead-exempt movies whose preferred date is unknown, fall back for display only."""
+    target_date, release_type, is_preferred = _preferred_movie_release_date(movie)
+    if target_date is not None:
+        return target_date, release_type, is_preferred
+    for rtype, field in (
+        ("physicalRelease", "physical_release_date"),
+        ("inCinemas", "theater_release_date"),
+        ("digitalRelease", "digital_release_date"),
+    ):
+        candidate = getattr(movie, field, None)
+        if candidate is not None:
+            return candidate, rtype, False
+    return None, release_type, True
+
+
 def _placeholder_force_pinned(session, placeholder: Placeholder) -> bool:
-    """True when the linked movie/episode is effectively pinned (series gate counts)."""
+    """True when the linked movie/episode is effectively pinned or collection lookahead-exempt."""
+    from services.collections.membership import load_lookahead_exempt_sets
+
     movie_id = getattr(placeholder, "movie_id", None)
     if movie_id is not None:
         movie = session.get(Movie, int(movie_id))
-        return bool(movie and getattr(movie, "force_placeholder", False))
+        if not movie:
+            return False
+        if bool(getattr(movie, "force_placeholder", False)):
+            return True
+        return load_lookahead_exempt_sets(session).is_movie_exempt(movie)
     episode_id = getattr(placeholder, "episode_id", None)
     if episode_id is not None:
         episode = session.get(Episode, int(episode_id))
@@ -374,14 +396,34 @@ def _placeholder_force_pinned(session, placeholder: Placeholder) -> bool:
             return False
         from services.source_of_truth.placeholder_policy import episode_effectively_pinned
 
-        return episode_effectively_pinned(session, episode)
+        if episode_effectively_pinned(session, episode):
+            return True
+        season = session.get(Season, int(episode.season_id)) if getattr(episode, "season_id", None) else None
+        series = session.get(Series, int(season.series_id)) if season and getattr(season, "series_id", None) else None
+        if series is not None:
+            exempt = load_lookahead_exempt_sets(session)
+            if exempt.is_series_exempt(series):
+                return int(episode.id) in exempt.next_unaired_episode_ids_for_series(session, [int(series.id)])
     return False
 
 
-def compute_calendar_decision_for_movie(movie: Movie, *, now_date: date | None = None) -> CalendarDecision:
+def compute_calendar_decision_for_movie(
+    movie: Movie,
+    *,
+    now_date: date | None = None,
+    session=None,
+) -> CalendarDecision:
     """Calendar status decision for a movie row (used by materializer dummy variant selection)."""
     snap = _calendar_settings_snapshot(now_date=now_date)
-    target_date, release_type, is_preferred = _preferred_movie_release_date(movie)
+    is_exempt = False
+    if session is not None:
+        from services.collections.membership import load_lookahead_exempt_sets
+
+        is_exempt = load_lookahead_exempt_sets(session).is_movie_exempt(movie)
+    if is_exempt:
+        target_date, release_type, is_preferred = _fallback_movie_display_release_date(movie)
+    else:
+        target_date, release_type, is_preferred = _preferred_movie_release_date(movie)
     return _compute_calendar_decision(
         target_date=target_date,
         has_file=bool(getattr(movie, "has_file", False)),
@@ -392,7 +434,7 @@ def compute_calendar_decision_for_movie(movie: Movie, *, now_date: date | None =
         now_date=snap["now_date"],
         release_type=release_type,
         release_type_preferred=is_preferred,
-        force_pinned=bool(getattr(movie, "force_placeholder", False)),
+        force_pinned=bool(getattr(movie, "force_placeholder", False)) or is_exempt,
         movie=movie,
     )
 
@@ -410,6 +452,17 @@ def compute_calendar_decision_for_episode(
         from services.source_of_truth.placeholder_policy import episode_effectively_pinned
 
         force_pinned = episode_effectively_pinned(session, episode)
+        if not force_pinned:
+            season = session.get(Season, int(episode.season_id)) if getattr(episode, "season_id", None) else None
+            series = session.get(Series, int(season.series_id)) if season and getattr(season, "series_id", None) else None
+            if series is not None:
+                from services.collections.membership import load_lookahead_exempt_sets
+
+                exempt = load_lookahead_exempt_sets(session)
+                if exempt.is_series_exempt(series):
+                    force_pinned = int(episode.id) in exempt.next_unaired_episode_ids_for_series(
+                        session, [int(series.id)], now_date=snap["now_date"]
+                    )
     return _compute_calendar_decision(
         target_date=getattr(episode, "air_date", None),
         has_file=bool(getattr(episode, "has_file", False)),
@@ -426,8 +479,8 @@ def compute_calendar_decision_for_episode(
     )
 
 
-def compute_dummy_variant_for_movie(movie: Movie, *, now_date: date | None = None) -> str:
-    decision = compute_calendar_decision_for_movie(movie, now_date=now_date)
+def compute_dummy_variant_for_movie(movie: Movie, *, now_date: date | None = None, session=None) -> str:
+    decision = compute_calendar_decision_for_movie(movie, now_date=now_date, session=session)
     return _dummy_variant_for_status(decision.status)
 
 
@@ -713,7 +766,12 @@ def _placeholder_target(session, placeholder: Placeholder) -> tuple[str | None, 
         movie = session.query(Movie).get(int(placeholder.movie_id))
         if not movie:
             return None, None, False, None, False
-        target_date, release_type, is_preferred = _preferred_movie_release_date(movie)
+        from services.collections.membership import load_lookahead_exempt_sets
+
+        if load_lookahead_exempt_sets(session).is_movie_exempt(movie):
+            target_date, release_type, is_preferred = _fallback_movie_display_release_date(movie)
+        else:
+            target_date, release_type, is_preferred = _preferred_movie_release_date(movie)
         return "movie", target_date, bool(getattr(movie, "has_file", False)), release_type, is_preferred
 
     if getattr(placeholder, "episode_id", None):

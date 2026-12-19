@@ -1174,6 +1174,8 @@ export function CollectionsPanel(props: {
                           <span className={`text-[12px] ${theme.muted}`}>Removed (out of window)</span>
                         ) : summary.status === "dormant" ? (
                           <span className={`text-[12px] ${theme.muted}`}>Kept (out of window)</span>
+                        ) : summary.status === "paused" ? (
+                          <span className={`text-[12px] ${theme.muted}`}>Paused (Coming Soon off)</span>
                         ) : (
                           <span className="text-[12px] text-red-400" title={summary.error}>
                             Failed

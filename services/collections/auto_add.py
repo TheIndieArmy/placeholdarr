@@ -229,6 +229,7 @@ def run_job(
     cut_keys: list[str],
     previous_summary: Optional[dict[str, Any]],
     paused: bool = False,
+    skip_prune: bool = False,
     other_active_keys: Optional[set[str]] = None,
 ) -> dict[str, Any]:
     """Add missing titles and prune Placeholdarr-owned Arr rows that left all cuts.
@@ -240,8 +241,20 @@ def run_job(
     block = block_from_definition(definition)
     if not block or not block["enabled"]:
         return {"skipped": "disabled"}
+    prev_block: dict[str, Any] = {}
+    if isinstance(previous_summary, dict) and isinstance(previous_summary.get("auto_add"), dict):
+        prev_block = dict(previous_summary["auto_add"])
     if paused:
-        return {"skipped": "paused"}
+        out_paused: dict[str, Any] = {"skipped": "paused"}
+        if isinstance(prev_block.get("members"), dict):
+            out_paused["members"] = dict(prev_block["members"])
+        if isinstance(prev_block.get("active_cut"), list):
+            out_paused["active_cut"] = list(prev_block["active_cut"])
+        if prev_block.get("cut_count"):
+            out_paused["cut_count"] = int(prev_block["cut_count"])
+        if prev_block.get("tag"):
+            out_paused["tag"] = prev_block["tag"]
+        return out_paused
 
     validate_enabled_block(block, section_type=section_type)
 
@@ -278,14 +291,12 @@ def run_job(
         )
 
     cut_set = {str(k) for k in cut_keys if k}
-    prev_block: dict[str, Any] = {}
-    if isinstance(previous_summary, dict) and isinstance(previous_summary.get("auto_add"), dict):
-        prev_block = dict(previous_summary["auto_add"])
     prev = dict(prev_block.get("members") or {})
 
     # Fetch-safety guard: a sharply truncated TMDB fetch must not start or advance prune.
     prev_cut_count = int(prev_block.get("cut_count") or 0) if not prev_block.get("fetch_untrusted") else 0
     fetch_untrusted = prev_cut_count >= 4 and len(cut_set) < max(1, prev_cut_count // 2)
+    hold_prune = fetch_untrusted or bool(skip_prune)
 
     if other_active_keys is None:
         other_active = _other_recipes_active_keys(
@@ -312,8 +323,8 @@ def run_job(
             entry.pop("missing_since", None)
             entry.setdefault("since", _iso(now))
             members[key] = entry
-        elif fetch_untrusted:
-            # Preserve existing ledger state untouched on a truncated fetch.
+        elif hold_prune:
+            # Preserve existing ledger state untouched on a truncated fetch or paused child.
             members[key] = entry
         else:
             if not entry.get("missing_since"):
@@ -390,7 +401,7 @@ def run_job(
     soft_never = 0
     prune_skipped = 0
 
-    if not fetch_untrusted:
+    if not hold_prune:
         for key, entry in list(members.items()):
             base = key.split("@", 1)[0]
             if base in protected_keys:
@@ -435,11 +446,13 @@ def run_job(
                         extra={"emoji_type": "info"},
                     )
 
-    active_cut = (
-        list(prev_block.get("active_cut") or [])
-        if fetch_untrusted and isinstance(prev_block.get("active_cut"), list)
-        else sorted(cut_set)
-    )
+    prev_active = list(prev_block.get("active_cut") or []) if isinstance(prev_block.get("active_cut"), list) else []
+    if fetch_untrusted and prev_active:
+        active_cut = prev_active
+    elif skip_prune and prev_active:
+        active_cut = sorted(set(prev_active) | cut_set)
+    else:
+        active_cut = sorted(cut_set)
     summary = {
         "added": added,
         "add_errors": add_errors,
@@ -809,12 +822,13 @@ def preview_lineup(
     *,
     section_type: str,
     section_ids: Optional[list[int]] = None,
+    recipe_id: Optional[int] = None,
 ) -> dict[str, Any]:
     """Ranked top-N lineup for the editor when Auto Add is on.
 
-    Each title is ``arr`` (already in the catalog) or ``pending`` (will be added on
-    the next sync). Returns ``{"placeholders_notice": ...}`` when the cut cannot be
-    built (same notice field the dock already shows for Create placeholders).
+    Dry-runs the real determination resolver so every title in the catalog shows
+    its honest state (``in_library``, ``in_plex``, ``queued``, ``outside_lookahead``,
+    ``suppressed``, or ``never``), while titles not yet in Arr show ``pending``.
     """
     from services.collections.engine import (
         MISSING_FROM_ARR_CAP,
@@ -832,8 +846,14 @@ def preview_lineup(
         tmdb_genre_ids_from_filters,
         validate_definition,
     )
+    from services.collections.membership import (
+        classify_catalog_rows_for_preview,
+        definition_ignores_lookahead,
+    )
+    from services.postgres.db import session_scope
+
     try:
-        normalized = validate_definition(definition)
+        normalized = validate_definition(definition, section_type=section_type)
     except RecipeValidationError as exc:
         return {"placeholders_notice": str(exc), "lineup_mode": "auto_add"}
 
@@ -844,12 +864,14 @@ def preview_lineup(
             "lineup_mode": "auto_add",
         }
 
+    ignore_lookahead = definition_ignores_lookahead(normalized)
     media_type = _media_type_for_section(section_type)
     genre_map = _tmdb_genre_map(media_type)
     candidates = _gather_source_candidates(
         normalized["sources"],
         media_type,
         tmdb_genre_ids=tmdb_genre_ids_from_filters(normalized["filters"]),
+        ignore_lookahead=ignore_lookahead,
     )
     if candidates is None:
         return {
@@ -871,23 +893,71 @@ def preview_lineup(
     if not cut:
         return {
             "lineup": [],
-            "lineup_summary": {"arr": 0, "sourced": 0, "pending": 0, "leaving": 0, "skipped": 0},
+            "lineup_summary": {
+                "arr": 0,
+                "in_library": 0,
+                "in_plex": 0,
+                "queued": 0,
+                "outside_lookahead": 0,
+                "suppressed": 0,
+                "never": 0,
+                "sourced": 0,
+                "pending": 0,
+                "leaving": 0,
+                "skipped": 0,
+            },
+            "outside_lookahead_count": 0,
             "lineup_mode": "auto_add",
         }
 
     id_sets = _candidate_id_sets(cut)
     rows = _load_catalog_rows(section_type, id_sets)
     catalog_ids = _catalog_id_sets(rows, section_type)
+    with session_scope() as session:
+        state_map = classify_catalog_rows_for_preview(
+            session,
+            section_type,
+            rows,
+            ignore_lookahead=ignore_lookahead,
+            exclude_recipe_id=recipe_id,
+            cut_identities=cut,
+        )
 
-    # Full cut in the dock (like Create placeholders pending slots). Auto Add does not
-    # put files in Plex, so skip per-library membership dimming.
     _ = section_ids
 
     lineup: list[dict[str, Any]] = []
-    summary = {"arr": 0, "sourced": 0, "pending": 0, "leaving": 0, "skipped": 0}
+    summary = {
+        "arr": 0,
+        "in_library": 0,
+        "in_plex": 0,
+        "queued": 0,
+        "outside_lookahead": 0,
+        "suppressed": 0,
+        "never": 0,
+        "sourced": 0,
+        "pending": 0,
+        "leaving": 0,
+        "skipped": 0,
+    }
     for rank, candidate in enumerate(cut, start=1):
         in_catalog = _candidate_in_catalog(candidate, catalog_ids)
-        state = "arr" if in_catalog else "pending"
+        if not in_catalog:
+            state = "pending"
+        else:
+            state = None
+            tid = candidate.get("tmdb_id")
+            vid = candidate.get("tvdb_id")
+            imdb = candidate.get("imdb_id")
+            if tid and f"tmdb:{int(tid)}" in state_map:
+                state = state_map[f"tmdb:{int(tid)}"]
+            elif vid and f"tvdb:{int(vid)}" in state_map:
+                state = state_map[f"tvdb:{int(vid)}"]
+            elif imdb and f"imdb:{str(imdb).strip()}" in state_map:
+                state = state_map[f"imdb:{str(imdb).strip()}"]
+            if state is None:
+                state = "in_plex"
+            if state in ("in_library", "in_plex"):
+                summary["arr"] = summary.get("arr", 0) + 1
         summary[state] = summary.get(state, 0) + 1
         lineup.append(
             {
@@ -901,4 +971,9 @@ def preview_lineup(
                 "in_libraries": None,
             }
         )
-    return {"lineup": lineup, "lineup_summary": summary, "lineup_mode": "auto_add"}
+    return {
+        "lineup": lineup,
+        "lineup_summary": summary,
+        "outside_lookahead_count": int(summary.get("outside_lookahead") or 0),
+        "lineup_mode": "auto_add",
+    }

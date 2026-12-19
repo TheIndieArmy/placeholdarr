@@ -171,6 +171,8 @@ def _calendar_guard_result(
     placeholders_enabled: bool,
     now_date: date,
     date_label: str,
+    lookahead_exempt: bool = False,
+    exempt_recipes: list[str] | None = None,
 ) -> tuple[str | None, dict[str, Any]]:
     """Return (outcome_if_calendar_decided, step) or (None, step) when calendar passes."""
     if has_file or is_deleted:
@@ -180,6 +182,19 @@ def _calendar_guard_result(
             "pass",
             detail="Title already has a file or is removed from the library, so the calendar window does not apply.",
         )
+
+    if lookahead_exempt:
+        names = [str(n).strip() for n in (exempt_recipes or []) if str(n or "").strip()]
+        by_label = f" ({', '.join(names)})" if names else ""
+        step = _step(
+            "calendar_window",
+            "Within calendar window",
+            "pass",
+            detail=f"Calendar lookahead bypassed by collection{by_label}.",
+        )
+        step["reason_code"] = "lookahead_bypassed_by_collection"
+        step["bypassed_by_collections"] = names
+        return None, step
 
     lookahead = int(lookahead_days)
     if not placeholders_enabled:
@@ -462,6 +477,12 @@ def explain_movie_determination(session, movie: Movie) -> dict[str, Any]:
     )
     steps.append(file_step)
 
+    from services.collections.membership import load_lookahead_exempt_sets
+
+    exempt_sets = load_lookahead_exempt_sets(session)
+    movie_exempt = exempt_sets.is_movie_exempt(movie)
+    movie_exempt_recipes = exempt_sets.movie_exempt_recipes(movie) if movie_exempt else []
+
     calendar_outcome, calendar_step = _calendar_guard_result(
         has_placeholder=has_placeholder,
         has_file=has_file,
@@ -472,6 +493,8 @@ def explain_movie_determination(session, movie: Movie) -> dict[str, Any]:
         placeholders_enabled=placeholders_enabled,
         now_date=now_date,
         date_label=date_label,
+        lookahead_exempt=movie_exempt,
+        exempt_recipes=movie_exempt_recipes,
     )
     steps.append(calendar_step)
     if calendar_outcome is not None:
@@ -840,6 +863,19 @@ def explain_episode_determination(session, episode: Episode) -> dict[str, Any]:
             )
         )
 
+    from services.collections.membership import load_lookahead_exempt_sets
+
+    exempt_sets = load_lookahead_exempt_sets(session)
+    ep_exempt = False
+    ep_exempt_recipes: list[str] = []
+    if series is not None and exempt_sets.is_series_exempt(series):
+        exempt_ep_ids = exempt_sets.next_unaired_episode_ids_for_series(
+            session, [int(series.id)], now_date=now_date
+        )
+        if int(episode.id) in exempt_ep_ids:
+            ep_exempt = True
+            ep_exempt_recipes = exempt_sets.series_exempt_recipes(series)
+
     calendar_outcome, calendar_step = _calendar_guard_result(
         has_placeholder=has_placeholder,
         has_file=has_file,
@@ -850,6 +886,8 @@ def explain_episode_determination(session, episode: Episode) -> dict[str, Any]:
         placeholders_enabled=placeholders_enabled,
         now_date=now_date,
         date_label="Air date",
+        lookahead_exempt=ep_exempt,
+        exempt_recipes=ep_exempt_recipes,
     )
     steps.append(calendar_step)
     if calendar_outcome is not None:

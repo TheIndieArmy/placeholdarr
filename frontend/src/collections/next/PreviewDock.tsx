@@ -10,8 +10,44 @@ import { buildFilmstrip, filmstripForLibrary, LINEUP_REASON_LABELS, type Filmstr
 import { PreviewLibraryChips } from "./PreviewLibraryChips";
 
 /** Border and caption for a Create placeholders / Auto Add lineup slot. */
-export const LINEUP_STYLE: Record<string, { outline: string; label: string | null; caption: string }> = {
-  arr: { outline: "outline outline-2 outline-offset-[-2px] outline-emerald-400", label: null, caption: "In Arr" },
+export const LINEUP_STYLE: Record<
+  string,
+  { outline: string; label: string | null; badgeClass?: string; caption: string }
+> = {
+  in_library: {
+    outline: "outline outline-2 outline-offset-[-2px] outline-emerald-400",
+    label: null,
+    caption: "In library",
+  },
+  in_plex: {
+    outline: "outline outline-2 outline-offset-[-2px] outline-emerald-400",
+    label: null,
+    caption: "In Plex (placeholder)",
+  },
+  queued: {
+    outline: "opacity-80 outline outline-2 outline-dashed outline-offset-[-2px] outline-amber-400",
+    label: "Queued",
+    badgeClass: "bg-amber-500/90 text-black",
+    caption: "Placeholder queued (created on next sync)",
+  },
+  outside_lookahead: {
+    outline: "opacity-75 outline outline-2 outline-dashed outline-offset-[-2px] outline-violet-400",
+    label: "Future",
+    badgeClass: "bg-violet-500/95 text-white",
+    caption: "Outside lookahead: in Arr, but no placeholder unless Match list is enabled",
+  },
+  suppressed: {
+    outline: "opacity-45 outline outline-1 outline-dashed outline-offset-[-1px] outline-slate-400/80",
+    label: null,
+    caption: "Monitored, no placeholder",
+  },
+  never: {
+    outline: "opacity-40 outline outline-1 outline-dashed outline-offset-[-1px] outline-slate-500/80",
+    label: "Never",
+    badgeClass: "bg-slate-700/95 text-slate-100",
+    caption: "Never policy: blocked from placeholder creation",
+  },
+  arr: { outline: "outline outline-2 outline-offset-[-2px] outline-emerald-400", label: null, caption: "In Plex" },
   sourced: {
     outline: "outline outline-2 outline-dashed outline-offset-[-2px] outline-cyan-400",
     label: null,
@@ -20,11 +56,13 @@ export const LINEUP_STYLE: Record<string, { outline: string; label: string | nul
   pending: {
     outline: "opacity-60 outline outline-2 outline-dashed outline-offset-[-2px] outline-amber-400",
     label: "New",
+    badgeClass: "bg-amber-500/90 text-black",
     caption: "Placeholder created on the next sync",
   },
   leaving: {
     outline: "opacity-60 outline outline-2 outline-dashed outline-offset-[-2px] outline-cyan-400",
     label: "Off list",
+    badgeClass: "bg-cyan-500/90 text-black",
     caption: "Dropped off the list; placeholder stays until grace days pass",
   },
   skipped: {
@@ -37,6 +75,7 @@ export const LINEUP_STYLE: Record<string, { outline: string; label: string | nul
 const AUTO_ADD_PENDING = {
   outline: LINEUP_STYLE.pending.outline,
   label: "Will add",
+  badgeClass: "bg-amber-500/90 text-black",
   caption: "Added to Arr on the next sync",
 };
 
@@ -79,7 +118,11 @@ export function FilmstripPoster(props: { item: FilmstripItem; animate: boolean; 
         <PosterTitleFallback title={item.title} className={theme.sampleFallback} />
       )}
       {lineup?.label ? (
-        <span className="absolute left-0.5 top-0.5 rounded bg-amber-500/90 px-1 text-[8px] font-headline uppercase tracking-wider text-black">
+        <span
+          className={`absolute left-0.5 top-0.5 rounded px-1 text-[8px] font-headline uppercase tracking-wider ${
+            lineup.badgeClass ?? "bg-amber-500/90 text-black"
+          }`}
+        >
           {lineup.label}
         </span>
       ) : null}
@@ -96,8 +139,31 @@ export function LineupLegend(props: {
   mode?: "placeholders" | "auto_add";
 }) {
   const pendingLabel = props.mode === "auto_add" ? "Will add on next sync" : "New on next sync";
+  const hasHonestStates =
+    (props.summary.in_library ?? 0) > 0 ||
+    (props.summary.in_plex ?? 0) > 0 ||
+    (props.summary.queued ?? 0) > 0 ||
+    (props.summary.outside_lookahead ?? 0) > 0 ||
+    (props.summary.suppressed ?? 0) > 0 ||
+    (props.summary.never ?? 0) > 0;
   const rows: { key: string; label: string; swatch: string }[] = [
-    { key: "arr", label: "In Arr", swatch: "outline outline-2 outline-emerald-400" },
+    { key: "in_library", label: "In library", swatch: "outline outline-2 outline-emerald-400" },
+    { key: "in_plex", label: "In Plex", swatch: "outline outline-2 outline-emerald-400" },
+    { key: "queued", label: "Placeholder queued", swatch: "outline outline-2 outline-dashed outline-amber-400" },
+    {
+      key: "outside_lookahead",
+      label: "Outside lookahead",
+      swatch: "outline outline-2 outline-dashed outline-violet-400",
+    },
+    {
+      key: "suppressed",
+      label: "Monitored, no placeholder",
+      swatch: "outline outline-1 outline-dashed outline-slate-400",
+    },
+    { key: "never", label: "Never", swatch: "outline outline-1 outline-dashed outline-slate-500" },
+    ...(!hasHonestStates
+      ? [{ key: "arr", label: "In Plex", swatch: "outline outline-2 outline-emerald-400" }]
+      : []),
     { key: "sourced", label: "Placeholder", swatch: "outline outline-2 outline-dashed outline-cyan-400" },
     { key: "pending", label: pendingLabel, swatch: "outline outline-2 outline-dashed outline-amber-400" },
     { key: "leaving", label: "Off list (grace)", swatch: "outline outline-2 outline-dashed outline-cyan-400 opacity-60" },
@@ -140,6 +206,14 @@ export function PreviewDock(props: {
   onFocusLibraryChange?: (sectionId: number | null) => void;
   /** Extra set-level summary stat appended to the dock stats line (e.g. unique missing count). */
   summaryExtra?: string | null;
+  /** Whether Ignore global lookahead is currently enabled on this recipe/set. */
+  ignoreLookahead?: boolean;
+  /** Optional override for outside-lookahead count on the currently shown list. */
+  outsideLookaheadCount?: number;
+  /** Optional unique outside-lookahead count across all collections in a Collection Set. */
+  setOutsideLookaheadCount?: number;
+  /** One-click action to enable Ignore global lookahead when items are outside the lookahead window. */
+  onEnableIgnoreLookahead?: () => void;
   switcher?: ReactNode;
   onExpand: () => void;
   actions: ReactNode;
@@ -200,13 +274,18 @@ export function PreviewDock(props: {
       : p?.in_target_library ?? items.length;
   const lineupSummary = p?.lineup?.length ? p.lineup_summary : null;
   const lineupMode = p?.lineup_mode;
+  const pendingCount = lineupSummary?.pending ?? 0;
+  const queuedCount = lineupSummary?.queued ?? 0;
   const stats = [
     ...(lineupSummary
       ? [
           `${p?.lineup?.length ?? 0} on the list`,
           lineupMode === "auto_add"
-            ? `${lineupSummary.pending ?? 0} will add to Arr`
-            : `${lineupSummary.pending ?? 0} placeholders to create`,
+            ? pendingCount > 0
+              ? `${pendingCount} will add to Arr`
+              : "All in Arr"
+            : `${pendingCount} placeholders to create`,
+          queuedCount > 0 ? `${queuedCount} placeholder${queuedCount === 1 ? "" : "s"} queued` : null,
         ]
       : [
           focusLibraryId != null
@@ -336,6 +415,42 @@ export function PreviewDock(props: {
         </div>
 
         {props.notice ? <p className="text-[12px] text-amber-300/90">{props.notice}</p> : null}
+        {(() => {
+          const listOutside =
+            props.outsideLookaheadCount ??
+            (p?.lineup_summary?.outside_lookahead ?? p?.outside_lookahead_count ?? 0);
+          const setOutside = props.setOutsideLookaheadCount ?? 0;
+          const totalOutside = Math.max(listOutside, setOutside);
+          if (!props.ignoreLookahead && totalOutside > 0 && props.onEnableIgnoreLookahead) {
+            const label =
+              setOutside > listOutside && listOutside > 0
+                ? `${listOutside} on this list (${setOutside} unique across set) outside your global lookahead window (will not appear in Plex yet).`
+                : setOutside > 0 && listOutside === 0
+                  ? `${setOutside} unique title${setOutside === 1 ? "" : "s"} across this set outside your global lookahead window (will not appear in Plex yet).`
+                  : `${listOutside} title${listOutside === 1 ? "" : "s"} outside your global lookahead window (will not appear in Plex yet).`;
+            return (
+              <div
+                className={`flex flex-wrap items-center gap-2 text-[12px] ${
+                  isLight ? "text-violet-700" : "text-violet-300"
+                }`}
+              >
+                <span>{label}</span>
+                <button
+                  type="button"
+                  onClick={props.onEnableIgnoreLookahead}
+                  className={`rounded border px-2 py-0.5 text-[11px] font-headline uppercase tracking-wider transition-colors ${
+                    isLight
+                      ? "border-violet-400 bg-violet-50 text-violet-800 hover:bg-violet-100"
+                      : "border-violet-400/60 bg-violet-500/15 text-violet-200 hover:bg-violet-500/25"
+                  }`}
+                >
+                  Switch to Match list
+                </button>
+              </div>
+            );
+          }
+          return null;
+        })()}
         {lineupSummary ? (
           <LineupLegend mutedClass={theme.muted} summary={lineupSummary} mode={lineupMode} />
         ) : null}

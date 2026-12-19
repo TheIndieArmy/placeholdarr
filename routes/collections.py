@@ -299,7 +299,16 @@ async def tmdb_meta(
     curated_payload = [{"id": cid, "name": name} for cid, name in curated]
 
     def _work() -> dict[str, Any]:
+        global_lookahead = tmdb_client.global_upcoming_lookahead_days()
         default_days = tmdb_client.default_upcoming_days()
+        pref_date_type = tmdb_client.preferred_movie_date_type()
+        pref_release_label = tmdb_client.preferred_movie_release_label()
+        upcoming_meta = {
+            "calendar_lookahead_days": global_lookahead,
+            "default_upcoming_days": default_days,
+            "preferred_movie_date_type": pref_date_type,
+            "preferred_movie_release_label": pref_release_label,
+        }
         if not tmdb_client.tmdb_configured():
             return {
                 "configured": False,
@@ -307,7 +316,7 @@ async def tmdb_meta(
                 "providers": [],
                 "regions": [],
                 "studios": curated_payload,
-                "default_upcoming_days": default_days,
+                **upcoming_meta,
             }
         return {
             "configured": True,
@@ -315,7 +324,7 @@ async def tmdb_meta(
             "providers": tmdb_client.fetch_watch_providers(media_type, region),
             "regions": tmdb_client.fetch_regions(),
             "studios": curated_payload,
-            "default_upcoming_days": default_days,
+            **upcoming_meta,
         }
 
     try:
@@ -607,6 +616,7 @@ async def preview(body: PreviewPayload):
             body.plex_section_type,
             extra_section_ids=body.plex_section_ids,
             auto_add_active=aa_enabled,
+            recipe_id=body.recipe_id,
         )
         section_ids = normalize_section_ids(body.plex_section_id, body.plex_section_ids)
         if aa_enabled and result.get("mode") != "collection_set":
@@ -615,6 +625,7 @@ async def preview(body: PreviewPayload):
                     definition,
                     section_type=body.plex_section_type,
                     section_ids=section_ids,
+                    recipe_id=body.recipe_id,
                 )
             )
         return result
@@ -1049,6 +1060,10 @@ async def update_recipe(
         row.run_interval_hours = run_hours
         row.run_schedule = run_schedule
         row.active_window = window
+        if not body.enabled or not bool(normalized.get("ignore_lookahead")):
+            from services.collections.membership import clear_recipe_memberships
+
+            clear_recipe_memberships(session, recipe_id)
         session.commit()
         session.refresh(row)
         payload = _serialize_recipe(row)
@@ -1067,6 +1082,10 @@ async def toggle_recipe(recipe_id: int, body: RecipeToggleRequest):
         if row is None:
             raise HTTPException(status_code=404, detail=f"Collection recipe {recipe_id} not found")
         row.enabled = body.enabled
+        if not body.enabled:
+            from services.collections.membership import clear_recipe_memberships
+
+            clear_recipe_memberships(session, recipe_id)
         session.commit()
         session.refresh(row)
         payload = _serialize_recipe(row)
@@ -1099,6 +1118,9 @@ async def delete_recipe(
         row = session.query(CollectionRecipe).filter(CollectionRecipe.id == recipe_id).first()
         if row is None:
             raise HTTPException(status_code=404, detail=f"Collection recipe {recipe_id} not found")
+        from services.collections.membership import clear_recipe_memberships
+
+        clear_recipe_memberships(session, recipe_id)
         session.delete(row)
         session.commit()
     _refresh_collections_schedule()

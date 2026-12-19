@@ -217,6 +217,7 @@ function setDefinition(
   adoptExisting = false,
   visibleOn: CollectionVisibleOn | null = null,
   autoAdd: CollectionAutoAdd | null = null,
+  ignoreLookahead = false,
 ): CollectionDefinition {
   const tmdb = isTmdbCategory(config.category);
   return {
@@ -228,6 +229,7 @@ function setDefinition(
     sort: config.sort ?? (tmdb ? "popularity" : "title"),
     pins: { include: [], exclude: [] },
     ...(adoptExisting ? { adopt_existing: true } : {}),
+    ...(ignoreLookahead ? { ignore_lookahead: true } : {}),
     visible_on: {
       library: Boolean(visibleOn?.library),
       home: Boolean(visibleOn?.home),
@@ -302,6 +304,10 @@ export function CollectionSetEditor(props: {
   const [autoAdd, setAutoAdd] = useState<CollectionAutoAdd | null>(
     () => props.recipe?.definition?.auto_add ?? null,
   );
+  const [ignoreLookahead, setIgnoreLookahead] = useState<boolean>(
+    () => Boolean(props.recipe?.definition?.ignore_lookahead),
+  );
+  const lookaheadTouchedRef = useRef(Boolean(props.recipe));
   const [nameCheck, setNameCheck] = useState<
     | { status: "idle" }
     | { status: "loading" }
@@ -333,6 +339,7 @@ export function CollectionSetEditor(props: {
         activeWindow,
         adoptExisting,
         visibleOn,
+        ignoreLookahead,
         autoAdd: tmdbCategory ? autoAdd : null,
         setConfig: {
           category: setConfig.category,
@@ -359,6 +366,7 @@ export function CollectionSetEditor(props: {
       activeWindow,
       adoptExisting,
       visibleOn,
+      ignoreLookahead,
       autoAdd,
       tmdbCategory,
       setConfig,
@@ -397,12 +405,18 @@ export function CollectionSetEditor(props: {
       setTmdbMeta(null);
       return;
     }
+    const mt = sectionType === "show" ? "tv" : "movie";
     getCollectionBuilderMeta(sectionType)
       .then(setBuilderMeta)
       .catch(() => setBuilderMeta(null));
-    getCollectionTmdbMeta(sectionType === "show" ? "tv" : "movie", "US")
-      .then(setTmdbMeta)
-      .catch(() => setTmdbMeta(null));
+    const refreshTmdbMeta = () => {
+      getCollectionTmdbMeta(mt, "US")
+        .then(setTmdbMeta)
+        .catch(() => setTmdbMeta(null));
+    };
+    refreshTmdbMeta();
+    window.addEventListener("focus", refreshTmdbMeta);
+    return () => window.removeEventListener("focus", refreshTmdbMeta);
   }, [hasLibrary, sectionType]);
 
   // Debounced TMDB company search for movie studios.
@@ -528,8 +542,8 @@ export function CollectionSetEditor(props: {
   }, [setConfig.category, setConfig.release_basis, sectionType, releaseBasisOptions]);
 
   const currentDefinition = useMemo(
-    () => setDefinition(setConfig, adoptExisting, visibleOn, tmdbCategory ? autoAdd : null),
-    [setConfig, adoptExisting, visibleOn, tmdbCategory, autoAdd],
+    () => setDefinition(setConfig, adoptExisting, visibleOn, tmdbCategory ? autoAdd : null, ignoreLookahead),
+    [setConfig, adoptExisting, visibleOn, tmdbCategory, autoAdd, ignoreLookahead],
   );
   const autoAddEnabled = Boolean(tmdbCategory && autoAdd?.enabled);
   const previewAutoAdd = useMemo<CollectionAutoAdd | null>(
@@ -537,8 +551,8 @@ export function CollectionSetEditor(props: {
     [autoAddEnabled],
   );
   const previewDefinition = useMemo(
-    () => setDefinition(setConfig, adoptExisting, visibleOn, previewAutoAdd),
-    [setConfig, adoptExisting, visibleOn, previewAutoAdd],
+    () => setDefinition(setConfig, adoptExisting, visibleOn, previewAutoAdd, ignoreLookahead),
+    [setConfig, adoptExisting, visibleOn, previewAutoAdd, ignoreLookahead],
   );
 
   const runCheckNames = async () => {
@@ -624,6 +638,7 @@ export function CollectionSetEditor(props: {
         plex_section_ids: sectionIds,
         plex_section_type: sectionType,
         definition: previewDefinition,
+        recipe_id: props.recipe?.id ?? null,
       });
       setPreview(result);
     } catch (err) {
@@ -657,6 +672,7 @@ export function CollectionSetEditor(props: {
     setConfig.upcoming_days,
     setConfig.upcoming_release_type,
     autoAddEnabled,
+    ignoreLookahead,
     runPreview,
   ]);
 
@@ -689,6 +705,7 @@ export function CollectionSetEditor(props: {
     setChildPreviewError(null);
     const childDef: CollectionDefinition = {
       ...selectedChild.definition,
+      ...(ignoreLookahead ? { ignore_lookahead: true } : {}),
       ...(previewAutoAdd ? { auto_add: previewAutoAdd } : {}),
     };
     previewCollectionDefinition({
@@ -696,6 +713,7 @@ export function CollectionSetEditor(props: {
       plex_section_ids: sectionIds,
       plex_section_type: sectionType,
       definition: childDef,
+      recipe_id: props.recipe?.id ?? null,
     })
       .then((res) => {
         if (!cancelled) setChildPreview(res);
@@ -712,7 +730,7 @@ export function CollectionSetEditor(props: {
     return () => {
       cancelled = true;
     };
-  }, [sectionId, sectionIds, sectionType, selectedChild, previewAutoAdd]);
+  }, [sectionId, sectionIds, sectionType, selectedChild, previewAutoAdd, ignoreLookahead, props.recipe?.id]);
 
   const toggleValue = (id: string) => {
     setSetConfig((prev) => {
@@ -770,7 +788,7 @@ export function CollectionSetEditor(props: {
       plex_section_ids: sectionIds,
       plex_section_type: sectionType,
       collection_title: pattern,
-      definition: setDefinition(config, adoptExisting, visibleOn, tmdbCategory ? autoAdd : null),
+      definition: setDefinition(config, adoptExisting, visibleOn, tmdbCategory ? autoAdd : null, ignoreLookahead),
       run_interval_hours: followGlobalSchedule
         ? null
         : runSchedule.mode === "interval"
@@ -833,27 +851,31 @@ export function CollectionSetEditor(props: {
     });
   };
 
-  const defaultUpcomingDays = tmdbMeta?.default_upcoming_days ?? 30;
+  const calendarLookaheadDays = tmdbMeta?.calendar_lookahead_days ?? 30;
+  const comingSoonOff = !ignoreLookahead && calendarLookaheadDays === 0;
+  const comingSoonUnlimited = ignoreLookahead || calendarLookaheadDays < 0;
+  const maxUpcomingDays = comingSoonUnlimited ? 3650 : Math.max(1, calendarLookaheadDays);
+  const defaultUpcomingDays =
+    calendarLookaheadDays < 0 ? 365 : calendarLookaheadDays === 0 ? 30 : calendarLookaheadDays;
+  const preferredMovieReleaseLabel = tmdbMeta?.preferred_movie_release_label ?? "Theater release";
+  const storedUpcomingExceedsGlobal =
+    !ignoreLookahead &&
+    !comingSoonOff &&
+    !comingSoonUnlimited &&
+    typeof setConfig.upcoming_days === "number" &&
+    setConfig.upcoming_days > calendarLookaheadDays;
   const upcomingChartSelected = useMemo(() => {
     if (setConfig.category !== "tmdb_charts") return false;
     if (setConfig.selection_mode === "all") return true;
     const hasUpcoming = setConfig.values.some((v) => v.toLowerCase() === "upcoming");
     return setConfig.selection_mode === "include" ? hasUpcoming : !hasUpcoming;
   }, [setConfig.category, setConfig.selection_mode, setConfig.values]);
-  const upcomingReleaseTypeOptions = useMemo(
-    () =>
-      sectionType === "show"
-        ? [
-            { value: "air_date", label: "Airing episodes" },
-            { value: "premiered", label: "Series premiere" },
-          ]
-        : [
-            { value: "theater", label: "Theatrical release" },
-            { value: "digital", label: "Digital release" },
-            { value: "physical", label: "Physical release" },
-            { value: "all", label: "Any release type" },
-          ],
-    [sectionType],
+  const upcomingTvReleaseTypeOptions = useMemo(
+    () => [
+      { value: "air_date", label: "Airing episodes" },
+      { value: "premiered", label: "Series premiere" },
+    ],
+    [],
   );
 
   const uniqueMissingTotal = preview?.missing_from_arr_count ?? 0;
@@ -1308,36 +1330,70 @@ export function CollectionSetEditor(props: {
           ) : null}
 
           {setConfig.selection_mode !== "all" ? (
-            <div className="flex flex-wrap gap-1.5">
-              {catalogOptions.length ? (
-                catalogOptions.map((opt) => {
-                  const active = setConfig.values.some((v) => v.toLowerCase() === opt.id.toLowerCase());
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => toggleValue(opt.id)}
-                      className={`rounded-md px-2.5 py-1 text-[12px] border ${
-                        active ? `${FG_ON_ACCENT_TEXT_CLASS} border-transparent` : theme.chipInactive
-                      }`}
-                      style={active ? accentFilledStyle(accentHex) : undefined}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })
-              ) : (
-                <span className={`text-[13px] ${theme.muted}`}>
-                  No {categoryMeta.label.toLowerCase()} values available yet.
-                </span>
-              )}
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap gap-1.5">
+                {catalogOptions.length ? (
+                  catalogOptions.map((opt) => {
+                    const active = setConfig.values.some((v) => v.toLowerCase() === opt.id.toLowerCase());
+                    const isDisabledUpcoming =
+                      setConfig.category === "tmdb_charts" &&
+                      opt.id.toLowerCase() === "upcoming" &&
+                      comingSoonOff;
+                    const lockDisabled = isDisabledUpcoming && !active;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={lockDisabled}
+                        title={isDisabledUpcoming ? "Coming Soon is off in Calendar settings" : undefined}
+                        onClick={() => toggleValue(opt.id)}
+                        className={`rounded-md px-2.5 py-1 text-[12px] border ${
+                          lockDisabled
+                            ? "opacity-45 cursor-not-allowed " + theme.chipInactive
+                            : active
+                              ? `${FG_ON_ACCENT_TEXT_CLASS} border-transparent`
+                              : theme.chipInactive
+                        }`}
+                        style={!lockDisabled && active ? accentFilledStyle(accentHex) : undefined}
+                      >
+                        {opt.label}
+                        {isDisabledUpcoming ? " (Coming Soon off)" : ""}
+                      </button>
+                    );
+                  })
+                ) : (
+                  <span className={`text-[13px] ${theme.muted}`}>
+                    No {categoryMeta.label.toLowerCase()} values available yet.
+                  </span>
+                )}
+              </div>
+              {setConfig.category === "tmdb_charts" && comingSoonOff ? (
+                <p className={`text-[12px] ${theme.muted}`}>
+                  Upcoming is unavailable while Coming Soon is off.{" "}
+                  <a href="/settings/calendar" target="_blank" rel="noopener noreferrer" className="underline hover:opacity-80">
+                    Enable it in Calendar settings
+                  </a>
+                  .
+                </p>
+              ) : null}
             </div>
           ) : (
-            <p className={`text-[13px] ${theme.muted}`}>
-              Will create a collection for each of {catalogOptions.length || "—"}{" "}
-              {categoryMeta.label.toLowerCase()}
-              {catalogOptions.length === 1 ? "" : "s"}.
-            </p>
+            <div className="space-y-1">
+              <p className={`text-[13px] ${theme.muted}`}>
+                Will create a collection for each of {catalogOptions.length || "—"}{" "}
+                {categoryMeta.label.toLowerCase()}
+                {catalogOptions.length === 1 ? "" : "s"}.
+              </p>
+              {setConfig.category === "tmdb_charts" && comingSoonOff ? (
+                <p className={`text-[12px] ${theme.muted}`}>
+                  Upcoming is paused while Coming Soon is off.{" "}
+                  <a href="/settings/calendar" target="_blank" rel="noopener noreferrer" className="underline hover:opacity-80">
+                    Change this in Calendar settings
+                  </a>
+                  .
+                </p>
+              ) : null}
+            </div>
           )}
 
           {tmdbCategory ? (
@@ -1368,8 +1424,109 @@ export function CollectionSetEditor(props: {
                   />
                 </label>
               </div>
-              {upcomingChartSelected ? (
-                <div className="space-y-1">
+              <p className={`text-[12px] ${theme.muted}`}>
+                {setConfig.category === "tmdb_charts"
+                  ? "Region and language apply to Popular, Top Rated, and Upcoming via TMDB Discover. Trending Today and Trending This Week are always global on TMDB."
+                  : "Narrows TMDB Discover results by release region and original language."}
+              </p>
+            </div>
+          ) : null}
+
+          <div className={`space-y-2.5 border-t pt-3 ${theme.divider}`}>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className={theme.label}>Placeholder lookahead</span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    lookaheadTouchedRef.current = true;
+                    setIgnoreLookahead(false);
+                  }}
+                  className={`rounded-md border px-2.5 py-1 text-[12px] transition-colors ${
+                    !ignoreLookahead
+                      ? `${FG_ON_ACCENT_TEXT_CLASS} border-transparent`
+                      : theme.chipInactive
+                  }`}
+                  style={!ignoreLookahead ? accentFilledStyle(accentHex) : undefined}
+                >
+                  Follow global (
+                  {calendarLookaheadDays === 0
+                    ? "Off"
+                    : calendarLookaheadDays < 0
+                      ? "Unlimited"
+                      : `${calendarLookaheadDays}d`}
+                  )
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    lookaheadTouchedRef.current = true;
+                    setIgnoreLookahead(true);
+                  }}
+                  className={`rounded-md border px-2.5 py-1 text-[12px] transition-colors ${
+                    ignoreLookahead
+                      ? `${FG_ON_ACCENT_TEXT_CLASS} border-transparent`
+                      : theme.chipInactive
+                  }`}
+                  style={ignoreLookahead ? accentFilledStyle(accentHex) : undefined}
+                >
+                  Match list (ignore global)
+                </button>
+              </div>
+            </div>
+            <p className={`text-[12px] ${theme.muted}`}>
+              {ignoreLookahead ? (
+                "Every title in this set gets a placeholder even outside your global lookahead window (or without a preferred release date yet). Never and monitored rules still apply; TV shows only create the next unaired episode."
+              ) : calendarLookaheadDays === 0 ? (
+                <>
+                  Global Coming Soon is off in{" "}
+                  <a href="/settings/calendar" target="_blank" rel="noopener noreferrer" className="underline hover:opacity-80">
+                    Calendar settings
+                  </a>
+                  . Upcoming is paused, and future titles without files stay hidden from Plex.
+                </>
+              ) : calendarLookaheadDays < 0 ? (
+                <>
+                  Following global lookahead (unlimited in{" "}
+                  <a href="/settings/calendar" target="_blank" rel="noopener noreferrer" className="underline hover:opacity-80">
+                    Calendar settings
+                  </a>
+                  ).
+                </>
+              ) : (
+                <>
+                  Only titles releasing within your global {calendarLookaheadDays}-day Coming Soon window get
+                  placeholders (
+                  <a href="/settings/calendar" target="_blank" rel="noopener noreferrer" className="underline hover:opacity-80">
+                    Calendar settings
+                  </a>
+                  ).
+                </>
+              )}
+            </p>
+
+            {tmdbCategory && upcomingChartSelected ? (
+              comingSoonOff ? (
+                <p className={`text-[12px] ${theme.muted}`}>
+                  Upcoming is paused while Following global (Off). Switch to{" "}
+                  <button
+                    type="button"
+                    className="underline hover:opacity-80"
+                    onClick={() => {
+                      lookaheadTouchedRef.current = true;
+                      setIgnoreLookahead(true);
+                    }}
+                  >
+                    Match list (ignore global)
+                  </button>{" "}
+                  or enable Coming Soon in{" "}
+                  <a href="/settings/calendar" target="_blank" rel="noopener noreferrer" className="underline hover:opacity-80">
+                    Calendar settings
+                  </a>
+                  .
+                </p>
+              ) : (
+                <div className="space-y-1 pt-0.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className={theme.label}>Look at next</span>
                     <input
@@ -1377,7 +1534,7 @@ export function CollectionSetEditor(props: {
                       className={theme.field}
                       style={{ width: 78 }}
                       min={1}
-                      max={3650}
+                      max={maxUpcomingDays}
                       placeholder={String(defaultUpcomingDays)}
                       value={setConfig.upcoming_days ?? ""}
                       aria-label="Upcoming lookahead days"
@@ -1391,38 +1548,74 @@ export function CollectionSetEditor(props: {
                         if (Number.isFinite(n) && n >= 1) {
                           setSetConfig((prev) => ({
                             ...prev,
-                            upcoming_days: Math.min(3650, Math.round(n)),
+                            upcoming_days: Math.min(maxUpcomingDays, Math.round(n)),
                           }));
                         }
                       }}
+                      onBlur={() => {
+                        if (
+                          !comingSoonUnlimited &&
+                          typeof setConfig.upcoming_days === "number" &&
+                          setConfig.upcoming_days >= calendarLookaheadDays
+                        ) {
+                          setSetConfig((prev) => ({ ...prev, upcoming_days: null }));
+                        }
+                      }}
                     />
-                    <span className={theme.label}>days based on</span>
-                    <BrandSelect
-                      triggerClassName="min-w-[10.5rem] shrink-0"
-                      value={
-                        setConfig.upcoming_release_type ??
-                        (sectionType === "show" ? "air_date" : "theater")
-                      }
-                      options={upcomingReleaseTypeOptions}
-                      onChange={(value) =>
-                        setSetConfig((prev) => ({ ...prev, upcoming_release_type: value || null }))
-                      }
-                      ariaLabel="Upcoming release type"
-                    />
-                    <span className={theme.label}>for upcoming titles</span>
+                    {sectionType === "show" ? (
+                      <>
+                        <span className={theme.label}>days based on</span>
+                        <BrandSelect
+                          triggerClassName="min-w-[10.5rem] shrink-0"
+                          value={setConfig.upcoming_release_type ?? "air_date"}
+                          options={upcomingTvReleaseTypeOptions}
+                          onChange={(value) =>
+                            setSetConfig((prev) => ({ ...prev, upcoming_release_type: value || null }))
+                          }
+                          ariaLabel="Upcoming TV release basis"
+                        />
+                        <span className={theme.label}>for upcoming titles</span>
+                      </>
+                    ) : (
+                      <>
+                        <span className={theme.label}>days for upcoming titles</span>
+                        <span className={`text-[12px] ${theme.muted}`}>
+                          · Based on {preferredMovieReleaseLabel} (
+                          <a href="/settings/calendar" target="_blank" rel="noopener noreferrer" className="underline hover:opacity-80">
+                            Settings
+                          </a>
+                          )
+                        </span>
+                      </>
+                    )}
                   </div>
                   <p className={`text-[12px] ${theme.muted}`}>
-                    Leave days blank to follow your Coming Soon lookahead setting ({defaultUpcomingDays} days).
+                    {ignoreLookahead ? (
+                      `Upcoming query window (1 to 3650 days). Leave blank for ${defaultUpcomingDays} days.`
+                    ) : storedUpcomingExceedsGlobal ? (
+                      <>
+                        Effective: {calendarLookaheadDays} days (global). Max {calendarLookaheadDays} days (set in{" "}
+                        <a href="/settings/calendar" target="_blank" rel="noopener noreferrer" className="underline hover:opacity-80">
+                          Settings
+                        </a>
+                        ).
+                      </>
+                    ) : comingSoonUnlimited ? (
+                      "Leave blank for 365 days. With Auto Add on, all titles in this window will be added to Arr."
+                    ) : (
+                      <>
+                        Max {calendarLookaheadDays} days while following global (
+                        <a href="/settings/calendar" target="_blank" rel="noopener noreferrer" className="underline hover:opacity-80">
+                          Settings
+                        </a>
+                        ). Leave blank to follow global.
+                      </>
+                    )}
                   </p>
                 </div>
-              ) : null}
-              <p className={`text-[12px] ${theme.muted}`}>
-                {setConfig.category === "tmdb_charts"
-                  ? "Region and language apply to Popular, Top Rated, and Upcoming via TMDB Discover. Trending Today and Trending This Week are always global on TMDB."
-                  : "Narrows TMDB Discover results by release region and original language."}
-              </p>
-            </div>
-          ) : null}
+              )
+            ) : null}
+          </div>
 
           <div className={`flex flex-wrap items-center gap-4 border-t pt-3 ${theme.divider}`}>
             <label className={`flex items-center gap-2 ${theme.label}`}>
@@ -1499,7 +1692,13 @@ export function CollectionSetEditor(props: {
             definition={currentDefinition}
             sectionType={sectionType}
             accentHex={accentHex}
-            onChange={setAutoAdd}
+            onChange={(next) => {
+              const turningOn = Boolean(next.enabled) && !autoAdd?.enabled;
+              if (turningOn && !lookaheadTouchedRef.current) {
+                setIgnoreLookahead(true);
+              }
+              setAutoAdd(next);
+            }}
           />
           {autoAddEnabled && preview && uniqueMissingTotal > 0 ? (
             wouldAddTotal > 0 ? (
@@ -1537,6 +1736,15 @@ export function CollectionSetEditor(props: {
             focusLibraryId={focusLibraryId}
             onFocusLibraryChange={setFocusLibraryId}
             summaryExtra={dockSummaryExtra}
+            ignoreLookahead={ignoreLookahead}
+            outsideLookaheadCount={
+              childPreview?.lineup_summary?.outside_lookahead ?? childPreview?.outside_lookahead_count ?? 0
+            }
+            setOutsideLookaheadCount={preview?.outside_lookahead_count ?? 0}
+            onEnableIgnoreLookahead={() => {
+              lookaheadTouchedRef.current = true;
+              setIgnoreLookahead(true);
+            }}
             switcher={
               <ChildSwitcher
                 themeMode={props.themeMode}
