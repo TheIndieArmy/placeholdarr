@@ -9,6 +9,10 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+### Fixed
+
+- **TV Collections preview and lookahead-exempt materialization**: Fixed TV placeholder queries in `services/collections/membership.py` using invalid `Placeholder.is_active` and `Episode.series_id` ORM attributes (now uses `Placeholder.has_placeholder` and joins `Season.series_id`).
+
 ## Pre-release
 
 ## Released

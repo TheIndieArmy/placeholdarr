@@ -525,7 +525,7 @@ def classify_catalog_rows_for_preview(
         session.query(Placeholder.series_id)
         .filter(
             Placeholder.series_id.in_(series_ids),
-            Placeholder.is_active.is_(True),  # noqa: E712
+            Placeholder.has_placeholder.is_(True),  # noqa: E712
         )
         .distinct()
         .all()
@@ -708,7 +708,7 @@ def materialize_exempt_cut_titles(
                         for (psid,) in session.query(Placeholder.series_id)
                         .filter(
                             Placeholder.series_id.in_(s_ids),
-                            Placeholder.is_active.is_(True),  # noqa: E712
+                            Placeholder.has_placeholder.is_(True),  # noqa: E712
                         )
                         .distinct()
                         .all()
@@ -722,7 +722,8 @@ def materialize_exempt_cut_titles(
                         )
                         if ep_id_set:
                             ep_rows = (
-                                session.query(Episode.id, Episode.series_id)
+                                session.query(Episode.id, Season.series_id)
+                                .join(Season, Episode.season_id == Season.id)
                                 .filter(
                                     Episode.id.in_(list(ep_id_set)),
                                     Episode.is_deleted.is_(False),  # noqa: E712
