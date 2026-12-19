@@ -43,6 +43,7 @@ Collections gains live TMDB Collection Sets, scheduled Auto Add to Radarr and So
 
 - **Plex status projection real-library guard**: Status projection no longer falls back from `plex_dummy_id` to `plex_id`, and `update_plex_item_text` refuses to lock titles or summaries on Plex items outside configured placeholder library sections (#241).
 - **Stale Plex collection index cache**: Invalidated both the 90s Plex section listing cache and the 5-minute `plex_collections` provider-ID index cache after Plex refresh jobs complete and at the start of every collection run.
+- **Frontend Vite security update**: Upgraded `vite` in `frontend/` to `8.4.4` to resolve the critical dev-server remote code execution advisory (`CVE-2026-140097` / `GHSA-p4f5-76q4-ffq7`, #242).
 
 ## [0.13.10] - 2026-12-12
 
