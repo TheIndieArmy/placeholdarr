@@ -644,6 +644,21 @@ NOTICES: tuple[WhatsNewNotice, ...] = (
         cta_path="/collections",
         requires_ack=True,
     ),
+    WhatsNewNotice(
+        id="collections-polish-0-14-1",
+        since_version="0.14.1",
+        title="Collections Auto Add and ordering polish",
+        body=(
+            "Auto Add Never prunes and re-entry restores now materialize TV placeholders cleanly, "
+            "pruning pauses if a sibling Auto Add recipe has not run within the grace window, and "
+            "Collection Sets skip stale Plex cleanup when a TMDB fetch is empty or incomplete. "
+            "Plex Hub Ordering matches collection titles case-insensitively, multi-library "
+            "follow-up syncs complete faster, and the Preview Dock keeps animations enabled without "
+            "an extra options popover."
+        ),
+        cta_label="Open Collections",
+        cta_path="/collections",
+    ),
 )
 
 
