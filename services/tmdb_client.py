@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import threading
 import time
+from datetime import date, timedelta
 from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse
 
@@ -260,10 +261,20 @@ def _normalize_item(raw: dict[str, Any], media_type: str) -> dict[str, Any] | No
     }
 
 
-def _fetch_paged(path: str, params: dict[str, Any], media_type: str, limit: int) -> list[dict[str, Any]]:
+def _fetch_paged(
+    path: str,
+    params: dict[str, Any],
+    media_type: str,
+    limit: int,
+    *,
+    min_date: Optional[str] = None,
+) -> list[dict[str, Any]]:
     """Fetch results pages until `limit` items collected or pages are exhausted."""
     limit = max(1, min(int(limit or 100), MAX_PAGES_PER_SOURCE * 20))
-    cache_key = _cache_key(path, {**params, "_limit": limit})
+    cache_params = {**params, "_limit": limit}
+    if min_date:
+        cache_params["_min_date"] = min_date
+    cache_key = _cache_key(path, cache_params)
     cached = _cache_get(cache_key, _CACHE_TTL_SECONDS)
     if cached is not None:
         return cached
@@ -279,6 +290,10 @@ def _fetch_paged(path: str, params: dict[str, Any], media_type: str, limit: int)
             normalized = _normalize_item(raw, media_type)
             if not normalized or normalized["tmdb_id"] in seen:
                 continue
+            if min_date:
+                item_date = str(normalized.get("date") or "")[:10]
+                if not item_date or item_date < min_date:
+                    continue
             seen.add(normalized["tmdb_id"])
             items.append(normalized)
             if len(items) >= limit:
@@ -304,44 +319,270 @@ def fetch_popular(media_type: str, limit: int = 100) -> list[dict[str, Any]]:
     return _fetch_paged(f"/{kind}/popular", {}, media_type, limit)
 
 
-def fetch_upcoming(media_type: str, limit: int = 100) -> list[dict[str, Any]]:
-    """Upcoming movies / currently-airing TV."""
+def fetch_top_rated(media_type: str, limit: int = 100) -> list[dict[str, Any]]:
+    kind = "movie" if media_type == "movie" else "tv"
+    return _fetch_paged(f"/{kind}/top_rated", {}, media_type, limit)
+
+
+def _discover_paired_dates(
+    *,
+    gte: Optional[str],
+    lte: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    """TMDB requires paired bounds when filtering by date."""
+    from datetime import date, timedelta
+
+    gte_s = str(gte or "").strip() or None
+    lte_s = str(lte or "").strip() or None
+    if not gte_s and not lte_s:
+        return None, None
+    if gte_s and lte_s:
+        return gte_s, lte_s
+    if lte_s and not gte_s:
+        return "1900-01-01", lte_s
+    future = (date.today() + timedelta(days=int(365 * 1.5))).isoformat()
+    return gte_s, future
+
+
+UPCOMING_TV_RELEASE_TYPES = ("air_date", "premiered")
+
+PREFERRED_MOVIE_DATE_TO_TMDB_TYPE: dict[str, str] = {
+    "inCinemas": "2|3",
+    "digitalRelease": "4",
+    "physicalRelease": "5",
+}
+
+PREFERRED_MOVIE_DATE_LABELS: dict[str, str] = {
+    "inCinemas": "Theater release",
+    "digitalRelease": "Digital release",
+    "physicalRelease": "Physical release",
+}
+
+
+def global_upcoming_lookahead_days() -> int:
+    """Return global CALENDAR_LOOKAHEAD_DAYS (0 = off, -1 = unlimited, >0 = strict days)."""
+    try:
+        return int(settings.calendar_lookahead_days)
+    except (TypeError, ValueError):
+        return 30
+
+
+def preferred_movie_date_type() -> str:
+    """Return normalized PREFERRED_MOVIE_DATE_TYPE (inCinemas | digitalRelease | physicalRelease)."""
+    raw = str(getattr(settings, "PREFERRED_MOVIE_DATE_TYPE", "inCinemas") or "inCinemas").strip()
+    return raw if raw in PREFERRED_MOVIE_DATE_TO_TMDB_TYPE else "inCinemas"
+
+
+def preferred_movie_release_label() -> str:
+    return PREFERRED_MOVIE_DATE_LABELS[preferred_movie_date_type()]
+
+
+def effective_upcoming_days(override: Any = None, *, ignore_lookahead: bool = False) -> int:
+    """Compute effective Upcoming window in days (0 when Coming Soon is off and not ignored).
+
+    Global settings are authoritative unless ``ignore_lookahead=True``:
+    - ignore_lookahead=True -> override (1..3650) if set, else global if >0, 365 if <0, 30 if 0
+    - global == 0  -> 0 (Coming Soon off; Upcoming is paused)
+    - global < 0   -> override (clamped 1..3650) or 365 default
+    - global > 0   -> min(override, global) when override is set, else global
+    """
+    g = global_upcoming_lookahead_days()
+    ov: Optional[int] = None
+    if override is not None and str(override).strip() != "":
+        try:
+            parsed = int(override)
+            if parsed >= 1:
+                ov = min(parsed, 3650)
+        except (TypeError, ValueError):
+            ov = None
+    if ignore_lookahead:
+        if ov is not None:
+            return ov
+        if g < 0:
+            return 365
+        if g == 0:
+            return 30
+        return min(g, 3650)
+    if g == 0:
+        return 0
+    if g < 0:
+        return ov if ov is not None else 365
+    cap = min(g, 3650)
+    return min(ov, cap) if ov is not None else cap
+
+
+def default_upcoming_days() -> int:
+    """Return the default lookahead window in days, following CALENDAR_LOOKAHEAD_DAYS."""
+    return effective_upcoming_days(None)
+
+
+def fetch_upcoming(
+    media_type: str,
+    limit: int = 100,
+    *,
+    region: Optional[str] = None,
+    original_language: Optional[str] = None,
+    days: Optional[int] = None,
+    release_type: Optional[str] = None,
+    ignore_lookahead: bool = False,
+) -> list[dict[str, Any]]:
+    """Upcoming movies / airing or premiering TV via TMDB Discover.
+
+    Uses ``/discover/movie`` and ``/discover/tv`` bounded by ``CALENDAR_LOOKAHEAD_DAYS``
+    (or freely by ``days`` when ``ignore_lookahead=True``).
+    For movies, the TMDB ``with_release_type`` filter is always derived from global
+    ``PREFERRED_MOVIE_DATE_TYPE`` (``inCinemas`` -> 2|3, ``digitalRelease`` -> 4,
+    ``physicalRelease`` -> 5) so results match placeholder determination.
+    """
+    lookahead = effective_upcoming_days(days, ignore_lookahead=ignore_lookahead)
+    if lookahead <= 0:
+        return []
+
+    today = date.today()
+    tomorrow = (today + timedelta(days=1)).isoformat()
+    end = (today + timedelta(days=lookahead)).isoformat()
+
     if media_type == "movie":
-        return _fetch_paged("/movie/upcoming", {}, media_type, limit)
-    return _fetch_paged("/tv/on_the_air", {}, media_type, limit)
+        tmdb_rtype = PREFERRED_MOVIE_DATE_TO_TMDB_TYPE[preferred_movie_date_type()]
+        floor = (today - timedelta(days=365)).isoformat()
+        reg = str(region or "").strip().upper()
+        # TMDB only populates each result's release_date with the earliest matching
+        # release-type date when a region is passed; default to US so we can drop
+        # already-released titles (e.g. second-window SVOD) matching Radarr.
+        eff_region = reg if (reg and reg != "ALL") else "US"
+
+        return fetch_discover(
+            "movie",
+            release_date_gte=tomorrow,
+            release_date_lte=end,
+            primary_release_date_gte=floor,
+            primary_release_date_lte=end,
+            with_release_type=tmdb_rtype,
+            region=eff_region,
+            original_language=original_language,
+            min_release_date=tomorrow,
+            sort_by="popularity.desc",
+            limit=limit,
+        )
+
+    rtype_tv = str(release_type or "air_date").strip().lower()
+    if rtype_tv not in UPCOMING_TV_RELEASE_TYPES:
+        rtype_tv = "air_date"
+    if rtype_tv == "premiered":
+        return fetch_discover(
+            "tv",
+            first_air_date_gte=tomorrow,
+            first_air_date_lte=end,
+            original_language=original_language,
+            sort_by="popularity.desc",
+            limit=limit,
+        )
+    return fetch_discover(
+        "tv",
+        air_date_gte=today.isoformat(),
+        air_date_lte=end,
+        original_language=original_language,
+        sort_by="popularity.desc",
+        limit=limit,
+    )
 
 
 def fetch_discover(
     media_type: str,
     *,
     genre_ids: Optional[list[int]] = None,
+    company_ids: Optional[list[int]] = None,
+    network_ids: Optional[list[int]] = None,
     year_from: Optional[int] = None,
     year_to: Optional[int] = None,
+    primary_release_date_gte: Optional[str] = None,
+    primary_release_date_lte: Optional[str] = None,
+    release_date_gte: Optional[str] = None,
+    release_date_lte: Optional[str] = None,
+    with_release_type: Optional[str] = None,
+    first_air_date_gte: Optional[str] = None,
+    first_air_date_lte: Optional[str] = None,
+    air_date_gte: Optional[str] = None,
+    air_date_lte: Optional[str] = None,
     provider_ids: Optional[list[int]] = None,
     watch_region: Optional[str] = None,
+    region: Optional[str] = None,
+    original_language: Optional[str] = None,
+    min_release_date: Optional[str] = None,
     min_vote_average: Optional[float] = None,
+    min_vote_count: Optional[int] = None,
     sort_by: str = "popularity.desc",
     limit: int = 100,
 ) -> list[dict[str, Any]]:
     params: dict[str, Any] = {"sort_by": sort_by}
     if genre_ids:
         params["with_genres"] = ",".join(str(g) for g in genre_ids)
+    if company_ids:
+        params["with_companies"] = "|".join(str(c) for c in company_ids)
+    if network_ids and media_type != "movie":
+        params["with_networks"] = "|".join(str(n) for n in network_ids)
     if provider_ids:
         params["with_watch_providers"] = "|".join(str(p) for p in provider_ids)
         params["watch_region"] = (watch_region or "US").upper()
     if min_vote_average is not None:
         params["vote_average.gte"] = min_vote_average
-        params["vote_count.gte"] = 25
+        params["vote_count.gte"] = int(min_vote_count) if min_vote_count is not None else 25
+    elif min_vote_count is not None and int(min_vote_count) > 0:
+        params["vote_count.gte"] = int(min_vote_count)
+    lang = str(original_language or "").strip().lower()
+    if lang and lang != "all":
+        params["with_original_language"] = lang
+    reg = str(region or "").strip().upper()
+    if reg and reg != "ALL":
+        params["region"] = reg
     if media_type == "movie":
         if year_from:
             params["primary_release_date.gte"] = f"{int(year_from)}-01-01"
         if year_to:
             params["primary_release_date.lte"] = f"{int(year_to)}-12-31"
-        return _fetch_paged("/discover/movie", params, "movie", limit)
+        if primary_release_date_gte or primary_release_date_lte:
+            gte, lte = _discover_paired_dates(
+                gte=primary_release_date_gte,
+                lte=primary_release_date_lte,
+            )
+            if gte:
+                params["primary_release_date.gte"] = gte
+            if lte:
+                params["primary_release_date.lte"] = lte
+        if release_date_gte or release_date_lte:
+            gte, lte = _discover_paired_dates(
+                gte=release_date_gte,
+                lte=release_date_lte,
+            )
+            if gte:
+                params["release_date.gte"] = gte
+            if lte:
+                params["release_date.lte"] = lte
+        if with_release_type:
+            params["with_release_type"] = str(with_release_type).strip()
+        return _fetch_paged("/discover/movie", params, "movie", limit, min_date=min_release_date)
     if year_from:
         params["first_air_date.gte"] = f"{int(year_from)}-01-01"
     if year_to:
         params["first_air_date.lte"] = f"{int(year_to)}-12-31"
+    if first_air_date_gte or first_air_date_lte:
+        gte, lte = _discover_paired_dates(
+            gte=first_air_date_gte,
+            lte=first_air_date_lte,
+        )
+        if gte:
+            params["first_air_date.gte"] = gte
+        if lte:
+            params["first_air_date.lte"] = lte
+    if air_date_gte or air_date_lte:
+        gte, lte = _discover_paired_dates(
+            gte=air_date_gte,
+            lte=air_date_lte,
+        )
+        if gte:
+            params["air_date.gte"] = gte
+        if lte:
+            params["air_date.lte"] = lte
     return _fetch_paged("/discover/tv", params, "tv", limit)
 
 
@@ -507,6 +748,31 @@ def fetch_genres(media_type: str) -> list[dict[str, Any]]:
     ]
     _cache_set(cache_key, genres)
     return genres
+
+
+def search_companies(query: str, limit: int = 20) -> list[dict[str, Any]]:
+    clean = str(query or "").strip()
+    if not clean:
+        return []
+    cache_key = f"meta:company_search:{clean.lower()}:{int(limit)}"
+    cached = _cache_get(cache_key, _CACHE_TTL_SECONDS)
+    if cached is not None:
+        return cached
+    data = _request("/search/company", {"query": clean, "page": 1})
+    out: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for raw in data.get("results") or []:
+        if not isinstance(raw, dict) or not raw.get("id"):
+            continue
+        cid = int(raw["id"])
+        if cid in seen:
+            continue
+        seen.add(cid)
+        out.append({"id": cid, "name": str(raw.get("name") or "").strip()})
+        if len(out) >= limit:
+            break
+    _cache_set(cache_key, out)
+    return out
 
 
 def fetch_watch_providers(media_type: str, watch_region: str = "US") -> list[dict[str, Any]]:

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { ThemeMode } from "../brandTypes";
 import { FG_ON_ACCENT_TEXT_CLASS, accentFilledStyle } from "../brandAccentUi";
 import { BrandCheckbox } from "../BrandCheckbox";
@@ -17,6 +17,13 @@ import {
   type RecipeWritePayload,
 } from "../api/collections";
 import { ArrAddModal } from "./ArrAddModal";
+import { CatalogSamplePoster, PosterTitleFallback } from "./collectionPreviewPosters";
+import { BuilderSection } from "./next/BuilderSection";
+import { BuilderShell } from "./next/BuilderShell";
+import { buildFilmstrip, filmstripForLibrary } from "./next/filmstrip";
+import { FilmstripPoster, LineupLegend, PreviewDock } from "./next/PreviewDock";
+import { PreviewSheet } from "./next/PreviewSheet";
+import { StickyActionBar } from "./next/StickyActionBar";
 import {
   CollectionThemeProvider,
   getCollectionTheme,
@@ -24,6 +31,7 @@ import {
 } from "./collectionTheme";
 import { AndOrToggle, ToggleSwitch } from "./ToggleSwitch";
 import { VisibleOnAtCreationHelp } from "./VisibleOnAtCreationHelp";
+import { AutoAddFields, autoAddBlocker, autoAddTargetsReady } from "./AutoAddFields";
 import {
   parseTaskSchedule,
   scheduleFromLegacyHours,
@@ -45,7 +53,6 @@ import type {
   CollectionPinnedItem,
   CollectionMissingFromArrItem,
   CollectionPreviewResponse,
-  CollectionPreviewSampleItem,
   CollectionRecipe,
   CollectionRatingProvider,
   CollectionSourceBlock,
@@ -66,6 +73,14 @@ const MOVIE_RATING_PROVIDERS: {
   { value: "metacritic", label: "Metacritic", max: 100 },
   { value: "rottenTomatoes", label: "Rotten Tomatoes", max: 100 },
 ];
+
+const NEXT_SORT_LABELS: Record<string, string> = {
+  popularity: "Popularity / list rank",
+  release_date: "Release date (newest)",
+  latest_aired: "Newest content first",
+  rating: "Rating (highest first)",
+  title: "Title (A–Z)",
+};
 
 const RATING_PROVIDER_LABELS: Record<string, string> = Object.fromEntries(
   MOVIE_RATING_PROVIDERS.map((p) => [p.value, p.label]),
@@ -156,6 +171,7 @@ function guessTmdbUrlKind(value: string): "list" | "person" | "company" | "keywo
 
 const FILTER_META: Record<CollectionFilterField, { label: string; icon: string }> = {
   genre: { label: "Genre", icon: "theater_comedy" },
+  tmdb_genre: { label: "Genre", icon: "theater_comedy" },
   year: { label: "Year", icon: "calendar_today" },
   certification: { label: "Certification", icon: "verified_user" },
   studio_network: { label: "Studio / Network", icon: "apartment" },
@@ -171,6 +187,29 @@ const FILTER_META: Record<CollectionFilterField, { label: string; icon: string }
 function filterMeta(field: string): { label: string; icon: string } {
   return FILTER_META[field as CollectionFilterField] ?? { label: field, icon: "filter_alt" };
 }
+
+/** Fold legacy standalone tmdb_genre rules into genre.tmdb_values. */
+function normalizeGenreFilterTree<T>(filters: T): T {
+  const walk = (node: any): any => {
+    if (!node) return node;
+    if (Array.isArray(node)) return node.map(walk);
+    if (typeof node !== "object") return node;
+    if (node.field === "tmdb_genre") {
+      return {
+        ...node,
+        field: "genre",
+        tmdb_values: Array.isArray(node.values) ? [...node.values] : [],
+        values: [],
+      };
+    }
+    if (Array.isArray(node.children)) {
+      return { ...node, children: node.children.map(walk) };
+    }
+    return node;
+  };
+  return walk(filters) as T;
+}
+
 
 function arrIncludeConstraintLabels(filters: CollectionFilters | undefined): string[] {
   const labels: string[] = [];
@@ -293,7 +332,10 @@ function collectionEditorSnapshot(parts: {
 function defaultFilterBlock(field: CollectionFilterField, sectionType: "movie" | "show"): CollectionFilterBlock {
   switch (field) {
     case "genre":
-      return { field, op: "includes_any", values: [] };
+      return { field: "genre", op: "includes_any", values: [], tmdb_values: [] };
+    case "tmdb_genre":
+      // Legacy Add path; prefer genre + tmdb_values.
+      return { field: "genre", op: "includes_any", values: [], tmdb_values: [] };
     case "year":
       return { field, op: "gte", value: 2000, basis: "premiered" };
     case "certification":
@@ -908,104 +950,6 @@ function PinPicker(props: {
   );
 }
 
-const POSTER_TITLE_MAX_PX = 18;
-const POSTER_TITLE_MIN_PX = 7;
-const POSTER_TITLE_LINE_HEIGHT = 1.2;
-
-function PosterTitleFallback(props: { title: string; className?: string }) {
-  const wrapRef = useRef<HTMLSpanElement>(null);
-  const [fontPx, setFontPx] = useState(POSTER_TITLE_MAX_PX);
-
-  useLayoutEffect(() => {
-    const el = wrapRef.current;
-    if (!el) return;
-
-    const fit = () => {
-      if (el.clientWidth <= 0 || el.clientHeight <= 0) return;
-      let size = POSTER_TITLE_MAX_PX;
-      el.style.fontSize = `${size}px`;
-      while (
-        size > POSTER_TITLE_MIN_PX &&
-        (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1)
-      ) {
-        size -= 0.5;
-        el.style.fontSize = `${size}px`;
-      }
-      setFontPx(size);
-    };
-
-    fit();
-    const ro = new ResizeObserver(fit);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [props.title]);
-
-  return (
-    <span
-      ref={wrapRef}
-      className={`flex h-full w-full items-center justify-center overflow-hidden p-1.5 text-center break-words ${props.className ?? ""}`}
-      style={{ fontSize: fontPx, lineHeight: POSTER_TITLE_LINE_HEIGHT }}
-    >
-      {props.title}
-    </span>
-  );
-}
-
-function fileStateOutline(state: CollectionPreviewSampleItem["file_state"]): string {
-  if (state === "file") return "outline outline-2 outline-offset-[-2px] outline-emerald-400";
-  if (state === "placeholder") return "outline outline-2 outline-dashed outline-offset-[-2px] outline-cyan-400";
-  if (state === "mixed") return "outline outline-2 outline-dashed outline-offset-[-2px] outline-violet-400";
-  return "";
-}
-
-function CatalogSamplePoster(props: {
-  item: CollectionPreviewSampleItem;
-  libraries: PlexSectionOption[];
-  dimmed: boolean;
-  showLibraryTicks: boolean;
-}) {
-  const theme = useCollectionTheme();
-  const state = props.item.file_state ?? "none";
-  const chip =
-    state === "file" ? "File" : state === "placeholder" ? "PH" : state === "mixed" ? "Mix" : null;
-  const inSet = new Set(props.item.in_libraries ?? []);
-  return (
-    <div
-      title={`${props.item.title}${props.item.year ? ` (${props.item.year})` : ""}${
-        chip ? ` · ${chip === "PH" ? "Placeholder" : chip === "Mix" ? "File + placeholder" : "Real file"}` : ""
-      }`}
-      className={`relative aspect-[2/3] w-full overflow-hidden rounded-md ${theme.posterFallback} ${fileStateOutline(state)} ${
-        props.dimmed ? "opacity-35" : ""
-      }`}
-    >
-      {props.item.poster ? (
-        <img src={props.item.poster} alt={props.item.title} className="h-full w-full object-cover" loading="lazy" />
-      ) : (
-        <PosterTitleFallback title={props.item.title} className={theme.sampleFallback} />
-      )}
-      {chip ? (
-        <span className="absolute left-0.5 top-0.5 rounded bg-black/70 px-1 text-[8px] font-headline uppercase tracking-wider text-white">
-          {chip}
-        </span>
-      ) : null}
-      {props.showLibraryTicks ? (
-        <span className="absolute inset-x-0 bottom-0 flex flex-wrap gap-0.5 bg-black/55 px-0.5 py-0.5">
-          {props.libraries.map((lib) => (
-            <span
-              key={lib.id}
-              className={`rounded px-0.5 text-[8px] font-headline uppercase leading-none ${
-                inSet.has(lib.id) ? "text-white" : "text-white/35"
-              }`}
-            >
-              {lib.title.slice(0, 3)}
-            </span>
-          ))}
-        </span>
-      ) : null}
-    </div>
-  );
-}
-
 export function CollectionEditor(props: {
   recipe: CollectionRecipe | null;
   sections: PlexSectionOption[];
@@ -1025,6 +969,8 @@ export function CollectionEditor(props: {
   onCancel: () => void;
   onDirtyChange?: (dirty: boolean) => void;
   clockFormat?: string | null;
+  /** Section builder with a pinned preview dock (Collections next UI). */
+  uiVariant?: "classic" | "next";
 }) {
   const accentHex = props.accent.hex;
   const isLight = props.themeMode === "light";
@@ -1051,11 +997,13 @@ export function CollectionEditor(props: {
     return parseTaskSchedule({ enabled: true, mode: "daily", time: "03:00" }, 24);
   });
   const [activeWindow, setActiveWindow] = useState<CollectionActiveWindow | null>(props.recipe?.active_window ?? null);
-  const [definition, setDefinition] = useState<CollectionDefinition>(
-    props.recipe?.definition && Array.isArray(props.recipe.definition.sources)
-      ? props.recipe.definition
-      : { sources: [], filters: [], limit: 50, sort: "popularity" },
-  );
+  const [definition, setDefinition] = useState<CollectionDefinition>(() => {
+    const raw =
+      props.recipe?.definition && Array.isArray(props.recipe.definition.sources)
+        ? props.recipe.definition
+        : { sources: [], filters: [], limit: 50, sort: "popularity" };
+    return { ...raw, filters: normalizeGenreFilterTree(raw.filters) };
+  });
   const [nameCheck, setNameCheck] = useState<
     | { status: "idle" }
     | { status: "loading" }
@@ -1142,6 +1090,17 @@ export function CollectionEditor(props: {
   useEffect(() => {
     if (props.tmdbConfigured) ensureMeta(mediaType, "US");
   }, [props.tmdbConfigured, mediaType, ensureMeta]);
+  useEffect(() => {
+    if (!props.tmdbConfigured) return;
+    const onFocus = () => {
+      const key = `${mediaType}:US`;
+      getCollectionTmdbMeta(mediaType, "US")
+        .then((meta) => setMetaCache((prev) => ({ ...prev, [key]: meta })))
+        .catch(() => {});
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [props.tmdbConfigured, mediaType]);
   const baseMeta = metaCache[`${mediaType}:US`] ?? null;
 
   // Builder metadata (arr instances / quality profiles / catalog languages) cached per section type.
@@ -1366,6 +1325,9 @@ export function CollectionEditor(props: {
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewPane, setPreviewPane] = useState<"catalog" | "missing">("catalog");
   const [sampleLibraryFilter, setSampleLibraryFilter] = useState<number | null>(null);
+  const [sheetOpen, setSheetOpen] = useState(false);
+  /** Dock focus library (always a concrete section when possible). */
+  const [focusLibraryId, setFocusLibraryId] = useState<number | null>(null);
   const [selectedMissing, setSelectedMissing] = useState<Set<string>>(new Set());
   const [arrModalOpen, setArrModalOpen] = useState(false);
   const previewSeq = useRef(0);
@@ -1384,6 +1346,7 @@ export function CollectionEditor(props: {
         plex_section_ids: sectionIds,
         plex_section_type: sectionType,
         definition: JSON.parse(definitionJson) as CollectionDefinition,
+        recipe_id: props.recipe?.id ?? null,
       })
         .then((result) => {
           if (previewSeq.current !== seq) return;
@@ -1467,11 +1430,18 @@ export function CollectionEditor(props: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [definitionJson, sectionId, sectionType, explainItem]);
 
+  const lookaheadTouchedRef = useRef(Boolean(props.recipe));
+  const ignoreLookahead = Boolean(definition.ignore_lookahead);
+  const autoAddOn = Boolean(definition.auto_add?.enabled);
+  const autoAddReady =
+    !autoAddOn || (autoAddBlocker(definition, sectionType) === null && autoAddTargetsReady(definition.auto_add));
+
   const canSave =
     name.trim().length > 0 &&
     collectionTitle.trim().length > 0 &&
     sectionId !== null &&
-    definition.sources.length > 0;
+    definition.sources.length > 0 &&
+    autoAddReady;
 
   // ----- render helpers -----
   function renderSourceConfig(block: CollectionSourceBlock, index: number) {
@@ -1487,10 +1457,43 @@ export function CollectionEditor(props: {
     const regionMeta = metaCache[`${mediaType}:${region}`] ?? baseMeta;
     const tmdbSubtype = block.type === "tmdb" ? (block.subtype ?? "trending") : null;
     const isTmdbTrending = block.type === "tmdb_trending" || tmdbSubtype === "trending";
+    const isTmdbUpcoming = block.type === "tmdb_upcoming" || tmdbSubtype === "upcoming";
     const isTmdbDiscover = block.type === "tmdb_discover" || tmdbSubtype === "discover";
     const isTmdbPage = block.type === "tmdb_url" || tmdbSubtype === "page";
     const tmdbUrlKind = isTmdbPage ? guessTmdbUrlKind(block.tmdb_ref ?? "") : null;
     const tmdbUrlSupportsSourceSort = tmdbUrlKind === "company" || tmdbUrlKind === "keyword";
+    const calendarLookaheadDays = baseMeta?.calendar_lookahead_days ?? 30;
+    const comingSoonOff = !ignoreLookahead && calendarLookaheadDays === 0;
+    const comingSoonUnlimited = ignoreLookahead || calendarLookaheadDays < 0;
+    const maxUpcomingDays = comingSoonUnlimited ? 3650 : Math.max(1, calendarLookaheadDays);
+    const defaultUpcomingDays =
+      calendarLookaheadDays < 0 ? 365 : calendarLookaheadDays === 0 ? 30 : calendarLookaheadDays;
+    const preferredMovieReleaseLabel = baseMeta?.preferred_movie_release_label ?? "Theater release";
+    const storedUpcomingExceedsGlobal =
+      !ignoreLookahead &&
+      !comingSoonOff &&
+      !comingSoonUnlimited &&
+      typeof block.days === "number" &&
+      block.days > calendarLookaheadDays;
+    const upcomingRegionOptions = [
+      { value: "", label: "Default (US)" },
+      ...(baseMeta?.regions?.length
+        ? baseMeta.regions.map((r) => ({ value: r.code, label: `${r.name} (${r.code})` }))
+        : [{ value: "US", label: "United States (US)" }]),
+    ];
+    const upcomingLanguageOptions = [
+      { value: "", label: "All languages" },
+      { value: "en", label: "English (en)" },
+      { value: "es", label: "Spanish (es)" },
+      { value: "fr", label: "French (fr)" },
+      { value: "de", label: "German (de)" },
+      { value: "ja", label: "Japanese (ja)" },
+      { value: "ko", label: "Korean (ko)" },
+      { value: "zh", label: "Chinese (zh)" },
+      { value: "hi", label: "Hindi (hi)" },
+      { value: "it", label: "Italian (it)" },
+      { value: "pt", label: "Portuguese (pt)" },
+    ];
     return (
       <div className="flex flex-col gap-3">
         {block.type === "tmdb" ? (
@@ -1502,7 +1505,11 @@ export function CollectionEditor(props: {
               options={[
                 { value: "trending", label: "Trending" },
                 { value: "popular", label: "Popular" },
-                { value: "upcoming", label: "Upcoming / On Air" },
+                {
+                  value: "upcoming",
+                  label: comingSoonOff ? "Upcoming / On Air (Coming Soon off)" : "Upcoming / On Air",
+                  disabled: comingSoonOff && tmdbSubtype !== "upcoming",
+                },
                 { value: "discover", label: "Discover" },
                 { value: "page", label: "Page URL" },
               ]}
@@ -1533,6 +1540,117 @@ export function CollectionEditor(props: {
               ariaLabel="Trending window"
             />
           </label>
+        ) : null}
+
+        {isTmdbUpcoming ? (
+          comingSoonOff ? (
+            <p className={`text-[13px] ${theme.muted}`}>
+              Upcoming / On Air is paused while Coming Soon lookahead is off. Sync skips it without removing existing
+              collections or pruning titles.{" "}
+              <a href="/settings/calendar" target="_blank" rel="noopener noreferrer" className="underline hover:opacity-80">
+                Enable it in Calendar settings
+              </a>
+              .
+            </p>
+          ) : (
+            <div className="flex flex-col gap-3">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className={theme.label}>Look at next</span>
+                  <NumberInput
+                    value={typeof block.days === "number" ? block.days : null}
+                    min={1}
+                    max={maxUpcomingDays}
+                    placeholder={String(defaultUpcomingDays)}
+                    onChange={(v) => {
+                      if (v == null) {
+                        updateSource(index, { days: null });
+                        return;
+                      }
+                      const clamped = Math.min(maxUpcomingDays, Math.max(1, Math.round(v)));
+                      updateSource(index, {
+                        days: !comingSoonUnlimited && clamped >= calendarLookaheadDays ? null : clamped,
+                      });
+                    }}
+                  />
+                  {sectionType === "show" ? (
+                    <>
+                      <span className={theme.label}>days based on</span>
+                      <BrandSelect
+                        triggerClassName="min-w-[10.5rem] shrink-0"
+                        value={block.release_type ?? "air_date"}
+                        options={[
+                          { value: "air_date", label: "Airing episodes" },
+                          { value: "premiered", label: "Series premiere" },
+                        ]}
+                        onChange={(value) => updateSource(index, { release_type: value || null })}
+                        ariaLabel="Upcoming TV release basis"
+                      />
+                      <span className={theme.label}>for upcoming titles</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className={theme.label}>days for upcoming titles</span>
+                      <span className={`text-[12px] ${theme.muted}`}>
+                        · Based on {preferredMovieReleaseLabel} (
+                        <a href="/settings/calendar" target="_blank" rel="noopener noreferrer" className="underline hover:opacity-80">
+                          Settings
+                        </a>
+                        )
+                      </span>
+                    </>
+                  )}
+                </div>
+                <p className={`text-[12px] ${theme.muted}`}>
+                  {ignoreLookahead ? (
+                    `Ignoring global lookahead (1 to 3650 days). Leave blank for ${defaultUpcomingDays} days.`
+                  ) : storedUpcomingExceedsGlobal ? (
+                    <>
+                      Effective: {calendarLookaheadDays} days (global). Max {calendarLookaheadDays} days (set in{" "}
+                      <a href="/settings/calendar" target="_blank" rel="noopener noreferrer" className="underline hover:opacity-80">
+                        Settings
+                      </a>
+                      ).
+                    </>
+                  ) : comingSoonUnlimited ? (
+                    "Leave blank for 365 days. With Auto Add on, all titles in this window will be added to Arr."
+                  ) : (
+                    <>
+                      Max {calendarLookaheadDays} days (set in{" "}
+                      <a href="/settings/calendar" target="_blank" rel="noopener noreferrer" className="underline hover:opacity-80">
+                        Settings
+                      </a>
+                      ). Leave blank to follow global.
+                    </>
+                  )}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-4">
+                {sectionType === "movie" ? (
+                  <label className={`flex items-center gap-2 ${theme.label}`}>
+                    Region
+                    <BrandSelect
+                      triggerClassName="min-w-[11rem] shrink-0"
+                      value={block.region ?? ""}
+                      options={upcomingRegionOptions}
+                      onChange={(value) => updateSource(index, { region: value || null })}
+                      ariaLabel="TMDB region"
+                    />
+                  </label>
+                ) : null}
+                <label className={`flex items-center gap-2 ${theme.label}`}>
+                  Original language
+                  <BrandSelect
+                    triggerClassName="min-w-[10rem] shrink-0"
+                    value={block.original_language ?? ""}
+                    options={upcomingLanguageOptions}
+                    onChange={(value) => updateSource(index, { original_language: value || null })}
+                    ariaLabel="TMDB original language"
+                  />
+                </label>
+              </div>
+            </div>
+          )
         ) : null}
 
         {block.type === "tmdb_list" ? (
@@ -1880,6 +1998,9 @@ export function CollectionEditor(props: {
 
         {isTmdbDiscover ? (
           <>
+            <p className={`text-[12px] ${theme.muted}`}>
+              Genres are set under Refine (not here). TMDB picks on the Genre filter feed Discover.
+            </p>
             <label className={`flex items-center gap-2 ${theme.label}`}>
               Sort from TMDB
               <BrandSelect
@@ -1897,22 +2018,6 @@ export function CollectionEditor(props: {
                 ariaLabel="Sort from TMDB"
               />
             </label>
-            <div>
-              <div className={`${theme.blockTitle} mb-1.5`}>Genres</div>
-              <MultiChipPicker
-                options={(regionMeta?.genres ?? []).map((g) => ({ key: String(g.id), label: g.name }))}
-                selected={(block.genre_ids ?? []).map(String)}
-                accentHex={accentHex}
-                emptyHint={props.tmdbConfigured ? "Loading genres…" : "Configure a TMDB API key in Settings → Optional APIs"}
-                onToggle={(key) => {
-                  const id = Number(key);
-                  const current = block.genre_ids ?? [];
-                  updateSource(index, {
-                    genre_ids: current.includes(id) ? current.filter((g) => g !== id) : [...current, id],
-                  });
-                }}
-              />
-            </div>
             <div className="flex flex-wrap items-center gap-3">
               <label className={`flex items-center gap-2 ${theme.label}`}>
                 Years
@@ -2033,26 +2138,112 @@ export function CollectionEditor(props: {
 
     switch (block.field) {
       case "genre":
+      case "tmdb_genre": {
+        const catalogSelected = block.field === "tmdb_genre" ? [] : (block.values ?? []);
+        const tmdbSelected =
+          block.field === "tmdb_genre" ? (block.values ?? []) : (block.tmdb_values ?? []);
+        const commitGenre = (patch: Partial<CollectionFilterBlock>) => {
+          update({
+            field: "genre",
+            values: catalogSelected,
+            tmdb_values: tmdbSelected,
+            ...patch,
+          });
+        };
+        const tmdbOptions = (baseMeta?.genres ?? []).map((g) => ({
+          key: String(g.id),
+          label: g.name,
+        }));
+        const catalogOptions = (builderMeta?.genres ?? []).map((name) => ({
+          key: name,
+          label: name,
+        }));
+        const tmdbEmpty = props.tmdbConfigured
+          ? "Loading TMDB genres…"
+          : "Configure a TMDB API key in Settings → Optional APIs";
+        const catalogEmpty = builderMeta
+          ? "No genres found in your catalog yet"
+          : "Loading genres…";
+        const sources = definition.sources ?? [];
+        const isTmdbShaped = (source: (typeof sources)[number]) =>
+          source.type === "tmdb"
+          || source.type === "tmdb_discover"
+          || source.type === "tmdb_trending"
+          || source.type === "tmdb_popular"
+          || source.type === "tmdb_upcoming"
+          || source.type === "tmdb_url";
+        const hasTmdbSource = sources.some(isTmdbShaped);
+        const hasCatalogSource = sources.some((source) => !isTmdbShaped(source));
+        // Movies: one TMDB-aligned list. TV: labeled lists for the vocabularies in play.
+        const showTmdbList =
+          sectionType === "movie" || hasTmdbSource || (!hasTmdbSource && !hasCatalogSource);
+        const showCatalogList =
+          sectionType === "show" && (hasCatalogSource || (!hasTmdbSource && !hasCatalogSource));
+        const tmdbPicker = (
+          <MultiChipPicker
+            options={tmdbOptions}
+            selected={tmdbSelected}
+            accentHex={accentHex}
+            emptyHint={tmdbEmpty}
+            onToggle={(key) => {
+              commitGenre({
+                tmdb_values: tmdbSelected.includes(key)
+                  ? tmdbSelected.filter((v) => v !== key)
+                  : [...tmdbSelected, key],
+              });
+            }}
+          />
+        );
+        const catalogPicker = (
+          <MultiChipPicker
+            options={catalogOptions}
+            selected={catalogSelected}
+            accentHex={accentHex}
+            emptyHint={catalogEmpty}
+            onToggle={(key) => {
+              commitGenre({
+                values: catalogSelected.includes(key)
+                  ? catalogSelected.filter((v) => v !== key)
+                  : [...catalogSelected, key],
+              });
+            }}
+          />
+        );
         return (
           <div className="flex flex-col gap-2">
             {opSelect([
               { value: "includes_any", label: "includes any of" },
               { value: "excludes", label: "excludes all of" },
             ])}
-            <MultiChipPicker
-              options={(builderMeta?.genres ?? []).map((name) => ({ key: name, label: name }))}
-              selected={block.values ?? []}
-              accentHex={accentHex}
-              emptyHint={builderMeta ? "No genres found in your catalog yet" : "Loading genres…"}
-              onToggle={(key) => {
-                const current = block.values ?? [];
-                update({
-                  values: current.includes(key) ? current.filter((v) => v !== key) : [...current, key],
-                });
-              }}
-            />
+            {sectionType === "movie" ? (
+              tmdbPicker
+            ) : (
+              <div className="flex flex-col gap-3">
+                {showTmdbList ? (
+                  <div className="flex flex-col gap-1.5">
+                    {showCatalogList ? (
+                      <span className={`text-[11px] font-headline uppercase tracking-wider ${theme.muted}`}>
+                        TMDB genres
+                      </span>
+                    ) : null}
+                    {tmdbPicker}
+                  </div>
+                ) : null}
+                {showCatalogList ? (
+                  <div className="flex flex-col gap-1.5">
+                    {showTmdbList ? (
+                      <span className={`text-[11px] font-headline uppercase tracking-wider ${theme.muted}`}>
+                        Catalog genres
+                      </span>
+                    ) : null}
+                    {catalogPicker}
+                  </div>
+                ) : null}
+              </div>
+            )}
           </div>
         );
+      }
       case "year":
         return (
           <div className="flex flex-wrap items-center gap-2">
@@ -2356,6 +2547,18 @@ export function CollectionEditor(props: {
     }
   }
 
+  const hasTmdbShapedSource = (definition.sources ?? []).some((source) =>
+    source.type === "tmdb"
+    || source.type === "tmdb_discover"
+    || source.type === "tmdb_trending"
+    || source.type === "tmdb_popular"
+    || source.type === "tmdb_upcoming"
+    || source.type === "tmdb_url",
+  );
+  const filterFieldOptions = (Object.keys(FILTER_META) as CollectionFilterField[]).filter(
+    (field) => field !== "tmdb_genre",
+  );
+
   // Advanced (nested) filter builder — recursive group cards with AND/OR toggles.
   function renderTreeGroup(group: CollectionFilterGroup, path: number[], depth: number): ReactNode {
     const children = group.children ?? [];
@@ -2411,7 +2614,7 @@ export function CollectionEditor(props: {
         <div className="mt-2.5 flex flex-wrap items-center gap-2">
           <AddBlockMenu
             label="Add rule"
-            options={(Object.keys(FILTER_META) as CollectionFilterField[]).map((field) => ({
+            options={filterFieldOptions.map((field) => ({
               key: field,
               label: FILTER_META[field].label,
               icon: FILTER_META[field].icon,
@@ -2431,6 +2634,11 @@ export function CollectionEditor(props: {
     );
   }
 
+  const availableTitles = preview?.tmdb_candidates ?? (preview?.lineup?.length || null);
+  const maxItemsNote =
+    definition.limit && availableTitles != null && definition.limit > availableTitles
+      ? `Your sources only return ${availableTitles} title${availableTitles === 1 ? "" : "s"}, so the list will never reach ${definition.limit}.`
+      : null;
   const missingCount = preview?.missing_from_arr_count ?? 0;
   const missingPrefilter = preview?.missing_from_arr_prefilter_count ?? 0;
   const missingGaps = preview?.missing_from_arr_filter_gaps ?? [];
@@ -2446,7 +2654,29 @@ export function CollectionEditor(props: {
   const showMissingPane = missingCount > 0 || missingPrefilter > 0 || missingGaps.length > 0;
   const missingKey = (item: CollectionMissingFromArrItem) =>
     `${item.tmdb_id ?? ""}:${item.tvdb_id ?? ""}:${item.imdb_id ?? ""}:${item.title}:${item.year ?? ""}`;
-  const previewStages: { label: string; value: number | null | undefined }[] = [
+  const lineupItems = preview?.lineup?.length
+    ? filmstripForLibrary(buildFilmstrip(preview), sectionIds.length === 1 ? sectionIds[0] : null)
+    : null;
+  const lineupOutside = lineupItems?.filter((item) => item.outsideLibrary).length ?? 0;
+  const lineupSummary = lineupItems ? preview?.lineup_summary ?? null : null;
+  const lineupStages: { label: string; value: number | null | undefined }[] = lineupSummary
+    ? [
+        { label: "On the list (top N)", value: lineupItems?.length },
+        { label: "Owned by Arr", value: lineupSummary.arr ?? 0 },
+        ...(preview?.lineup_mode === "auto_add"
+          ? [{ label: "Will add on next sync", value: lineupSummary.pending ?? 0 }]
+          : [
+              { label: "Placeholder exists", value: lineupSummary.sourced ?? 0 },
+              { label: "New on next sync", value: lineupSummary.pending ?? 0 },
+            ]),
+        ...(lineupSummary.leaving ? [{ label: "Off list (grace)", value: lineupSummary.leaving }] : []),
+        ...(lineupSummary.skipped ? [{ label: "No placeholder", value: lineupSummary.skipped }] : []),
+        ...(lineupOutside ? [{ label: "Not in this Plex library", value: lineupOutside }] : []),
+      ]
+    : [];
+  const previewStages: { label: string; value: number | null | undefined }[] = lineupSummary
+    ? lineupStages
+    : [
     { label: "List candidates", value: preview?.tmdb_candidates },
     { label: "Matched in catalog", value: preview?.matched_in_catalog },
     ...(showMissingPane ? [{ label: "Missing from catalog", value: missingCount }] : []),
@@ -2460,495 +2690,1300 @@ export function CollectionEditor(props: {
     },
   ];
 
-  return (
-    <CollectionThemeProvider value={theme}>
+  const handleSaveClick = () => {
+    if (!sectionId) return;
+    props.onSave({
+      name: name.trim(),
+      enabled,
+      plex_section_id: sectionId,
+      plex_section_ids: sectionIds,
+      plex_section_type: sectionType,
+      collection_title: collectionTitle.trim(),
+      definition,
+      run_interval_hours: followGlobalSchedule
+        ? null
+        : runSchedule.mode === "interval"
+          ? runSchedule.interval_hours
+          : null,
+      run_schedule: followGlobalSchedule ? null : runSchedule,
+      active_window: activeWindow
+        ? {
+            start: joinMonthDay(
+              splitMonthDay(activeWindow.start).month,
+              splitMonthDay(activeWindow.start).day,
+            ),
+            end: joinMonthDay(
+              splitMonthDay(activeWindow.end).month,
+              splitMonthDay(activeWindow.end).day,
+            ),
+            when_inactive:
+              activeWindow.when_inactive === "delete"
+                ? "delete"
+                : activeWindow.when_inactive === "clear"
+                  ? "clear"
+                  : "keep",
+          }
+        : null,
+    });
+  };
+
+  const librariesBlock = (
+    <div className="flex flex-col gap-1.5 min-w-[16rem]">
+      <span className={theme.label}>Plex libraries</span>
+      <p className={`mt-1 mb-2 text-[12px] ${theme.muted}`}>
+        New Placeholdarr destinations from Settings → Paths each map to their own Plex library. Select every
+        library that should get this collection; recipes do not auto-follow destination maps.
+      </p>
+      <p className={`text-[12px] font-normal normal-case tracking-normal ${theme.muted}`}>
+        Same collection name is created in each selected library (same type only).
+      </p>
+      <div className="flex flex-col gap-1 max-h-40 overflow-y-auto pr-1">
+        {props.sections.map((s) => {
+          const selected = sectionIds.includes(s.id);
+          const typeLocked = sectionType && s.type !== sectionType && sectionIds.length > 0;
+          return (
+            <label
+              key={s.id}
+              className={`flex items-center gap-2 text-[13px] ${typeLocked ? "opacity-40 pointer-events-none" : "cursor-pointer"} ${theme.label}`}
+            >
+              <BrandCheckbox
+                checked={selected}
+                disabled={typeLocked}
+                size="sm"
+                accentHex={accentHex}
+                ariaLabel={`${s.title} library`}
+                onChange={(next) => {
+                  setSectionIds((prev) => {
+                    if (!next) return prev.filter((id) => id !== s.id);
+                    if (prev.includes(s.id)) return prev;
+                    if (prev.length && s.type !== sectionType) return prev;
+                    return [...prev, s.id];
+                  });
+                }}
+              />
+              <span>
+                {s.title}{" "}
+                <span className="opacity-70">
+                  ({s.type === "movie" ? "Movies" : "TV"}, {s.item_count})
+                </span>
+              </span>
+            </label>
+          );
+        })}
+      </div>
+    </div>
+  );
+
+  const titleBlock = (
+    <div className="flex flex-col gap-1.5 min-w-0">
+      <label className={`flex flex-wrap items-center gap-2 ${theme.label}`}>
+        Collection title
+        <input
+          className={theme.field}
+          style={{ width: 220 }}
+          value={collectionTitle}
+          placeholder="e.g. Trending Now"
+          onChange={(e) => {
+            const next = e.target.value;
+            setCollectionTitle(next);
+            if (definition.adopt_existing) {
+              setDefinition((prev) => {
+                if (!prev.adopt_existing) return prev;
+                const { adopt_existing: _drop, ...rest } = prev;
+                return rest;
+              });
+            }
+          }}
+        />
+        <button
+          type="button"
+          className={theme.cancelButton}
+          disabled={!collectionTitle.trim() || sectionIds.length === 0 || nameCheck.status === "loading"}
+          onClick={() => void runCheckName()}
+        >
+          {nameCheck.status === "loading" ? "Checking…" : "Check name"}
+        </button>
+      </label>
+      {definition.adopt_existing ? (
+        <p className="text-[13px] text-amber-300/90 max-w-xl">
+          Will adopt the existing Plex collection(s) with this name. That reconnects a previous Placeholdarr
+          collection, or takes over a non-Placeholdarr one. Items that do not match this recipe will be removed
+          on sync.
+        </p>
+      ) : null}
+      {nameCheck.status === "ok" ? (
+        <p className="text-[13px] text-emerald-400">Name is available in the selected libraries.</p>
+      ) : null}
+      {nameCheck.status === "error" ? (
+        <p className="text-[13px] text-red-400">{nameCheck.message}</p>
+      ) : null}
+      {nameCheck.status === "conflict" ? (
+        <div className={`text-[13px] space-y-2 max-w-xl ${theme.muted}`}>
+          {nameCheck.conflicts.some((c) => c.reason === "other_recipe") ? (
+            <p className={isLight ? "text-amber-800" : "text-amber-200"}>
+              Another Placeholdarr recipe already uses this name in a selected library. Change this title, or
+              rename the other recipe&apos;s collection first.
+            </p>
+          ) : (
+            <p className={isLight ? "text-amber-800" : "text-amber-200"}>
+              This name is already used in a selected library. Rename, or adopt when you save to reconnect a
+              previous Placeholdarr collection (or take over a non-Placeholdarr one). Items that do not match
+              this recipe will be removed on sync.
+            </p>
+          )}
+          <ul className="space-y-1">
+            {nameCheck.conflicts.map((c) => (
+              <li key={`${c.section_id}:${c.title}:${c.rating_key || ""}`}>
+                <span className={isLight ? "text-slate-800 font-semibold" : "text-slate-200 font-semibold"}>
+                  {c.title}
+                </span>
+                {" · "}
+                {c.section_title}
+                {c.reason === "other_recipe"
+                  ? " (owned by another Placeholdarr recipe)"
+                  : ` (${c.item_count} item${c.item_count === 1 ? "" : "s"})`}
+              </li>
+            ))}
+          </ul>
+          {nameCheck.conflicts.every((c) => c.reason !== "other_recipe") ? (
+            <button
+              type="button"
+              className={`px-3 py-1.5 rounded-md text-[12px] font-headline uppercase tracking-wider ${FG_ON_ACCENT_TEXT_CLASS}`}
+              style={accentFilledStyle(accentHex)}
+              onClick={() => {
+                setDefinition((prev) => ({ ...prev, adopt_existing: true }));
+                setNameCheck({ status: "idle" });
+              }}
+            >
+              Adopt when saving
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+
+  const recipeNameBlock = (
+    <label className={`flex items-center gap-2 ${theme.label}`}>
+      Recipe name
+      <input
+        className={theme.field}
+        style={{ width: 220 }}
+        value={name}
+        placeholder="e.g. Trending This Week"
+        onChange={(e) => setName(e.target.value)}
+      />
+    </label>
+  );
+
+  const enabledBlock = (
+    <label className={`flex items-center gap-2 ${theme.label} cursor-pointer select-none`}>
+      <span>Enabled (runs on schedule)</span>
+      <ToggleSwitch
+        checked={enabled}
+        onChange={setEnabled}
+        accentHex={accentHex}
+        ariaLabel="Enable scheduled runs"
+      />
+    </label>
+  );
+
+  const scheduleBlock = (
+    <div className="space-y-3">
+      <div className={`text-[12px] font-headline uppercase tracking-wider ${theme.muted}`}>Schedule</div>
+      <TaskScheduleEditor
+        value={runSchedule}
+        allowFollowGlobal
+        followGlobal={followGlobalSchedule}
+        onFollowGlobalChange={setFollowGlobalSchedule}
+        accentHex={accentHex}
+        fallbackHours={24}
+        clockFormat={props.clockFormat}
+        onChange={setRunSchedule}
+      />
+    </div>
+  );
+
+  const seasonalBlock = (
+    <div className="flex flex-wrap items-center gap-4">
+      <label className={`flex items-center gap-2 ${theme.label} cursor-pointer select-none`}>
+        <span>Seasonal window</span>
+        <ToggleSwitch
+          checked={activeWindow !== null}
+          onChange={(checked) =>
+            setActiveWindow(checked ? { start: "12-01", end: "01-06", when_inactive: "keep" } : null)
+          }
+          accentHex={accentHex}
+          ariaLabel="Seasonal window"
+        />
+      </label>
+      {activeWindow ? (
+        <>
+          <label className={`flex items-center gap-2 ${theme.label}`}>
+            Active from
+            <MonthDayPicker
+              value={activeWindow.start}
+              onChange={(value) => setActiveWindow((prev) => (prev ? { ...prev, start: value } : prev))}
+            />
+          </label>
+          <label className={`flex items-center gap-2 ${theme.label}`}>
+            to
+            <MonthDayPicker
+              value={activeWindow.end}
+              onChange={(value) => setActiveWindow((prev) => (prev ? { ...prev, end: value } : prev))}
+            />
+          </label>
+          <label className={`flex items-center gap-2 ${theme.label}`}>
+            When dormant
+            <BrandSelect
+              triggerClassName="min-w-[8rem] shrink-0"
+              value={activeWindow.when_inactive}
+              options={[
+                { value: "keep", label: "Keep collection as-is" },
+                { value: "clear", label: "Empty the collection" },
+                { value: "delete", label: "Delete the collection" },
+              ]}
+              onChange={(value) =>
+                setActiveWindow((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        when_inactive:
+                          value === "delete" ? "delete" : value === "clear" ? "clear" : "keep",
+                      }
+                    : prev,
+                )
+              }
+              ariaLabel="When dormant"
+            />
+          </label>
+          {activeWindow.when_inactive === "delete" ? (
+            <span className={`text-[12px] font-normal normal-case tracking-normal ${theme.muted}`}>
+              Only collections Placeholdarr owns are deleted.
+            </span>
+          ) : null}
+        </>
+      ) : null}
+    </div>
+  );
+
+  const sourcesBlock = (
+    <div className="flex flex-col gap-2.5">
+      <div className={theme.sectionLabel}>Sources</div>
+      {definition.sources.length === 0 ? (
+        <p className="text-[13px] text-slate-500">
+          No source yet. Add one below; nothing is selected by default.
+        </p>
+      ) : null}
+      {definition.sources.map((block, index) => {
+        const legacyUrlKind =
+          block.type === "tmdb_url" || (block.type === "tmdb" && block.subtype === "page")
+            ? guessTmdbUrlKind(block.tmdb_ref ?? "")
+            : null;
+        const meta = SOURCE_META[block.type] ?? {
+          label: block.type,
+          icon: "help",
+          description: "",
+        };
+        const title =
+          block.type === "tmdb" && block.subtype
+            ? `TMDB · ${TMDB_UNIFIED_SUBTYPE_LABELS[block.subtype] ?? block.subtype}`
+            : block.type === "trakt" && block.subtype
+              ? `Trakt · ${TRAKT_UNIFIED_SUBTYPE_LABELS[block.subtype] ?? block.subtype}`
+              : block.type === "tmdb_url" && legacyUrlKind
+                ? `TMDB ${legacyUrlKind[0].toUpperCase()}${legacyUrlKind.slice(1)} Page`
+                : meta.label;
+        const subtitle =
+          block.type === "tmdb" && block.subtype === "page" && legacyUrlKind
+            ? `Paste a TMDB page URL. Detected: ${legacyUrlKind}.`
+            : block.type === "tmdb_url" && legacyUrlKind
+              ? `${meta.description}. ${
+                  legacyUrlKind === "company" || legacyUrlKind === "keyword"
+                    ? "Source sort matches TMDB."
+                    : "Uses TMDB’s native page order."
+                }`
+              : meta.description;
+        return (
+        <BlockCard
+          key={`${block.type}-${index}`}
+          icon={meta.icon}
+          title={title}
+          subtitle={subtitle}
+          accentHex={accentHex}
+          onRemove={() => removeSource(index)}
+        >
+          {renderSourceConfig(block, index)}
+        </BlockCard>
+        );
+      })}
+      <AddBlockMenu
+        label="Add source"
+        options={VISIBLE_SOURCE_TYPES.map((type) => {
+          const requires = SOURCE_META[type].requires;
+          const movieOnly = type === "stevenlu" || type === "tmdb_collection";
+          const needsArr = type === "arr_tag" && (builderMeta?.instances || []).length === 0;
+          const tautulliOk = props.tautulliConfigured ?? builderMeta?.tautulli_configured ?? false;
+          const disabled =
+            (requires === "tmdb" && !props.tmdbConfigured) ||
+            (requires === "trakt" && !props.traktConfigured) ||
+            (requires === "tautulli" && !tautulliOk) ||
+            (movieOnly && sectionType !== "movie") ||
+            needsArr;
+          return {
+            key: type,
+            label: SOURCE_META[type].label,
+            icon: SOURCE_META[type].icon,
+            description:
+              requires === "trakt" && !props.traktConfigured
+                ? "Add a Trakt Client ID in Settings → Optional APIs (creating an API app requires Trakt VIP)"
+                : requires === "tautulli" && !tautulliOk
+                  ? "Add Tautulli URL + API key in Settings → Optional APIs to enable"
+                  : movieOnly && sectionType !== "movie"
+                    ? "Movie libraries only"
+                    : needsArr
+                      ? "Configure a Radarr/Sonarr instance in Settings first"
+                      : SOURCE_META[type].description,
+            disabled,
+          };
+        })}
+        onAdd={(key) =>
+          setDefinition((prev) => ({
+            ...prev,
+            sources: [...prev.sources, defaultSourceBlock(key as CollectionSourceType)],
+          }))
+        }
+      />
+
+      {(() => {
+        const globalDays = metaCache[`${mediaType}:US`]?.calendar_lookahead_days ?? 30;
+        const globalBadge = globalDays === 0 ? "Off" : globalDays < 0 ? "Unlimited" : `${globalDays}d`;
+        return (
+          <div className={`mt-1 space-y-2 rounded-lg border p-3 ${theme.divider}`}>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className={theme.label}>Placeholder lookahead</span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    lookaheadTouchedRef.current = true;
+                    setDefinition((prev) => ({ ...prev, ignore_lookahead: false }));
+                  }}
+                  className={`rounded-md border px-2.5 py-1 text-[12px] transition-colors ${
+                    !ignoreLookahead
+                      ? `${FG_ON_ACCENT_TEXT_CLASS} border-transparent`
+                      : theme.chipInactive
+                  }`}
+                  style={!ignoreLookahead ? accentFilledStyle(accentHex) : undefined}
+                >
+                  Follow global ({globalBadge})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    lookaheadTouchedRef.current = true;
+                    setDefinition((prev) => ({ ...prev, ignore_lookahead: true }));
+                  }}
+                  className={`rounded-md border px-2.5 py-1 text-[12px] transition-colors ${
+                    ignoreLookahead
+                      ? `${FG_ON_ACCENT_TEXT_CLASS} border-transparent`
+                      : theme.chipInactive
+                  }`}
+                  style={ignoreLookahead ? accentFilledStyle(accentHex) : undefined}
+                >
+                  Match list (ignore global)
+                </button>
+              </div>
+            </div>
+            <p className={`text-[12px] ${theme.muted}`}>
+              {ignoreLookahead ? (
+                "Every title on this collection gets a placeholder even outside your global lookahead window (or without a preferred release date yet). Never and monitored rules still apply; TV shows only create the next unaired episode."
+              ) : globalDays === 0 ? (
+                <>
+                  Global Coming Soon is off in{" "}
+                  <a href="/settings/calendar" target="_blank" rel="noopener noreferrer" className="underline hover:opacity-80">
+                    Calendar settings
+                  </a>
+                  . Upcoming is paused, and future titles without files stay hidden from Plex.
+                </>
+              ) : globalDays < 0 ? (
+                <>
+                  Following global lookahead (unlimited in{" "}
+                  <a href="/settings/calendar" target="_blank" rel="noopener noreferrer" className="underline hover:opacity-80">
+                    Calendar settings
+                  </a>
+                  ).
+                </>
+              ) : (
+                <>
+                  Only titles releasing within your global {globalDays}-day Coming Soon window get placeholders (
+                  <a href="/settings/calendar" target="_blank" rel="noopener noreferrer" className="underline hover:opacity-80">
+                    Calendar settings
+                  </a>
+                  ).
+                </>
+              )}
+            </p>
+          </div>
+        );
+      })()}
+    </div>
+  );
+
+  const filtersBlock = (
+    <div className="flex flex-col gap-2.5">
+      <div className="flex items-center gap-3">
+        <div className={theme.sectionLabel}>
+          Filters{" "}
+          <span className={`normal-case tracking-normal font-normal ${theme.muted}`}>
+            {advancedFilters
+              ? "(advanced filtering: nest AND/OR groups up to 3 levels)"
+              : filterGroups.length > 1
+                ? "(a title passes if any group matches; all rules within a group must match)"
+                : "(all must match)"}
+          </span>
+        </div>
+        <label
+          className={`ml-auto flex items-center gap-2 ${theme.label} select-none ${
+            advancedFilters && !canUseSimpleFilters ? "cursor-not-allowed" : "cursor-pointer"
+          }`}
+          title={
+            advancedFilters && !canUseSimpleFilters
+              ? "This recipe uses logic the simple layout can't represent. Simplify groups to switch back"
+              : "Switch between simple OR groups and advanced filtering"
+          }
+        >
+          <span className={advancedFilters && !canUseSimpleFilters ? "opacity-60" : undefined}>
+            Advanced filtering
+          </span>
+          <ToggleSwitch
+            checked={advancedFilters}
+            disabled={advancedFilters && !canUseSimpleFilters}
+            onChange={handleAdvancedFiltersToggle}
+            accentHex={accentHex}
+            ariaLabel="Advanced filtering"
+          />
+        </label>
+      </div>
+      {advancedFilters ? (
+        renderTreeGroup(filterTree, [], 1)
+      ) : (
+        <>
+      {filterGroups.length === 0 ? (
+        <div className={theme.dashedPanel}>
+          No filters; every matched title passes through.
+        </div>
+      ) : null}
+      {filterGroups.map((group, groupIndex) => {
+        const groupBody = (
+          <>
+            <div className="flex flex-col gap-2.5">
+              {group.map((block, ruleIndex) => (
+                <BlockCard
+                  key={`${block.field}-${ruleIndex}`}
+                  icon={filterMeta(block.field).icon}
+                  title={filterMeta(block.field).label}
+                  accentHex={accentHex}
+                  onRemove={() => removeFilter(groupIndex, ruleIndex)}
+                >
+                  {renderFilterConfig(block, (patch) => updateFilter(groupIndex, ruleIndex, patch))}
+                </BlockCard>
+              ))}
+            </div>
+            <div className="mt-2.5">
+              <AddBlockMenu
+                label="Add filter"
+                options={filterFieldOptions.map((field) => ({
+                  key: field,
+                  label: FILTER_META[field].label,
+                  icon: FILTER_META[field].icon,
+                }))}
+                onAdd={(key) => addFilter(groupIndex, key as CollectionFilterField)}
+              />
+            </div>
+          </>
+        );
+        // A single group renders without group chrome — exactly like the flat layout.
+        if (filterGroups.length === 1) {
+          return <div key={groupIndex}>{groupBody}</div>;
+        }
+        return (
+          <div key={groupIndex}>
+            {groupIndex > 0 ? <PipelineConnector label="OR" accentHex={accentHex} /> : null}
+            <div className={`rounded-xl border p-3 ${theme.divider}`}>
+              <div className="mb-2 flex items-center gap-2">
+                <span
+                  className="rounded-md px-1.5 py-0.5 text-[11px] font-headline uppercase tracking-wider"
+                  style={{ color: accentHex, backgroundColor: `${accentHex}1f` }}
+                >
+                  Group {groupIndex + 1}
+                </span>
+                <span className={theme.muted}>all rules must match</span>
+                <button
+                  type="button"
+                  onClick={() => removeGroup(groupIndex)}
+                  className={`ml-auto material-symbols-outlined transition-colors ${theme.iconAction}`}
+                  style={{ fontSize: 17 }}
+                  title="Remove group"
+                >
+                  close
+                </button>
+              </div>
+              {groupBody}
+            </div>
+          </div>
+        );
+      })}
+      <AddBlockMenu
+        label={filterGroups.length ? "Add OR group" : "Add filter"}
+        options={filterFieldOptions.map((field) => ({
+          key: field,
+          label: FILTER_META[field].label,
+          icon: FILTER_META[field].icon,
+        }))}
+        onAdd={(key) => addGroup(key as CollectionFilterField)}
+      />
+        </>
+      )}
+    </div>
+  );
+
+  const pinsBlock = (
+    <div className="flex flex-col gap-2.5">
+      <div className={theme.sectionLabel}>
+        Pins <span className={`normal-case tracking-normal font-normal ${theme.muted}`}>(manual overrides)</span>
+      </div>
+      {!pinsExpanded ? (
+        <button type="button" onClick={() => setPinsExpanded(true)} className={`${theme.dashedButton} py-3`}>
+          <span className="material-symbols-outlined" style={{ fontSize: 16 }}>
+            push_pin
+          </span>
+          Pin specific titles to always include or exclude
+        </button>
+      ) : (
+        <>
+          <BlockCard
+            icon="add_circle"
+            title="Always include"
+            subtitle="Force these titles in, even if no source or filter matched them"
+            accentHex={accentHex}
+            overflowVisible
+          >
+            <PinPicker
+              items={includePins}
+              accentHex={accentHex}
+              catalog={pinCatalog}
+              catalogLoading={props.libraryLoading}
+              placeholder={`Search your ${sectionType === "movie" ? "movie" : "series"} catalog…`}
+              onAdd={(item) => addPin("include", item)}
+              onRemove={(index) => removePin("include", index)}
+            />
+          </BlockCard>
+          <BlockCard
+            icon="block"
+            title="Always exclude"
+            subtitle="Keep these titles out, no matter what the sources and filters say"
+            accentHex={accentHex}
+            overflowVisible
+          >
+            <PinPicker
+              items={excludePins}
+              accentHex={accentHex}
+              catalog={pinCatalog}
+              catalogLoading={props.libraryLoading}
+              placeholder={`Search your ${sectionType === "movie" ? "movie" : "series"} catalog…`}
+              onAdd={(item) => addPin("exclude", item)}
+              onRemove={(index) => removePin("exclude", index)}
+            />
+          </BlockCard>
+        </>
+      )}
+    </div>
+  );
+
+  const rankedSourceCount = (definition.sources ?? []).filter((source) => {
+    if (source.type === "tmdb") {
+      const kind = String(source.subtype ?? "trending");
+      return kind === "trending" || kind === "popular" || kind === "discover";
+    }
+    return source.type === "tmdb_trending" || source.type === "tmdb_popular" || source.type === "tmdb_discover";
+  }).length;
+  const sortFollowsList =
+    (definition.sort ?? "popularity") === "popularity" &&
+    rankedSourceCount === 1 &&
+    (definition.sources?.length ?? 0) === 1;
+  const arrangeSortNote =
+    rankedSourceCount > 1 && (definition.sort ?? "popularity") === "popularity"
+      ? "With more than one ranked source, Popularity merges by TMDB popularity, not each list's own rank."
+      : sortFollowsList
+        ? "Popularity / list rank follows this source's own order (Trending, Popular, or Discover)."
+        : null;
+
+  const arrangeBlock = (
+    <div>
+      <div className={`mb-2 ${theme.blockTitle}`}>
+        Arrange
+      </div>
+      <div className="flex flex-wrap items-center gap-4">
+        <label className={`flex items-center gap-2 ${theme.label}`}>
+          Sort by
+          <BrandSelect
+            triggerClassName="min-w-[8rem] shrink-0"
+            value={definition.sort ?? "popularity"}
+            options={[
+              { value: "popularity", label: "Popularity / list rank" },
+              {
+                value: "release_date",
+                label: "Release date (newest)",
+              },
+              {
+                value: "latest_aired",
+                label: `Newest content first${sectionType === "show" ? " (latest aired episode)" : ""}`,
+              },
+              { value: "rating", label: "Rating (highest first)" },
+              {
+                value: "title",
+                label: "Title (A–Z, ignoring a/an/the)",
+              },
+            ]}
+            onChange={(value) => {
+              const next = value as CollectionDefinition["sort"];
+              setDefinition((prev) => ({
+                ...prev,
+                sort: next,
+                sort_provider:
+                  next === "rating"
+                    ? sectionType === "movie"
+                      ? (prev.sort_provider ?? "imdb")
+                      : null
+                    : null,
+              }));
+            }}
+            ariaLabel="Sort by"
+          />
+        </label>
+        {definition.sort === "rating" ? (
+          sectionType === "movie" ? (
+            <label className={`flex items-center gap-2 ${theme.label}`}>
+              Source
+              <BrandSelect
+                triggerClassName="min-w-[8rem] shrink-0"
+                value={definition.sort_provider ?? "imdb"}
+                options={MOVIE_RATING_PROVIDERS.map((p) => ({
+                  value: p.value,
+                  label: p.label,
+                }))}
+                onChange={(value) =>
+                  setDefinition((prev) => ({
+                    ...prev,
+                    sort_provider: value as CollectionRatingProvider,
+                  }))
+                }
+                ariaLabel="Rating source"
+              />
+            </label>
+          ) : (
+            <span
+              className="text-[13px] text-slate-500"
+              title="Sonarr exposes a single score from Skyhook (usually IMDb when mapped)"
+            >
+              Sonarr rating
+            </span>
+          )
+        ) : null}
+        <label className={`flex items-center gap-2 ${theme.label}`}>
+          Max items
+          <NumberInput
+            value={definition.limit ?? null}
+            min={1}
+            max={500}
+            placeholder="50"
+            onChange={(v) => setDefinition((prev) => ({ ...prev, limit: v }))}
+          />
+        </label>
+        {maxItemsNote ? (
+          <p className="basis-full text-[12px] text-amber-400">{maxItemsNote}</p>
+        ) : null}
+        {arrangeSortNote ? <p className={`basis-full text-[12px] ${theme.muted}`}>{arrangeSortNote}</p> : null}
+      </div>
+    </div>
+  );
+
+  const visibleOnBlock = (
+    <>
+      <VisibleOnAtCreationHelp
+        titleClassName={theme.blockTitle}
+        mutedClassName={theme.muted}
+        plexPassClassName={isLight ? "text-amber-800" : "text-amber-200"}
+      />
+      <div className="flex flex-col gap-2">
+        {(
+          [
+            { key: "library" as const, label: "Library Recommended" },
+            { key: "home" as const, label: "Home" },
+            { key: "shared" as const, label: "Shared users' Home" },
+          ] as const
+        ).map((opt) => {
+          const checked = Boolean(definition.visible_on?.[opt.key]);
+          return (
+            <label
+              key={opt.key}
+              className={`flex items-center gap-2 text-[13px] cursor-pointer ${theme.label}`}
+            >
+              <BrandCheckbox
+                checked={checked}
+                size="sm"
+                accentHex={accentHex}
+                ariaLabel={opt.label}
+                onChange={(next) =>
+                  setDefinition((prev) => ({
+                    ...prev,
+                    visible_on: {
+                      library: Boolean(prev.visible_on?.library),
+                      home: Boolean(prev.visible_on?.home),
+                      shared: Boolean(prev.visible_on?.shared),
+                      [opt.key]: next,
+                    },
+                  }))
+                }
+              />
+              <span>{opt.label}</span>
+            </label>
+          );
+        })}
+      </div>
+    </>
+  );
+
+  const autoAddCard = (
+    <BlockCard
+      icon="playlist_add"
+      title="Auto Add to Arr"
+      subtitle="Optional. Automatically add missing titles from this recipe to Arr, then clean up when they leave the result list"
+      accentHex={accentHex}
+      overflowVisible
+    >
+      <AutoAddFields
+        definition={definition}
+        sectionType={sectionType}
+        accentHex={accentHex}
+        onChange={(next) =>
+          setDefinition((prev) => {
+            const turningOn = Boolean(next.enabled) && !prev.auto_add?.enabled;
+            const autoEnableLookahead = turningOn && !lookaheadTouchedRef.current;
+            return {
+              ...prev,
+              auto_add: next,
+              ...(autoEnableLookahead ? { ignore_lookahead: true } : {}),
+              // Demote sourced placeholders when configuring Auto Add.
+              placeholders: prev.placeholders ? { ...prev.placeholders, enabled: false } : prev.placeholders,
+            };
+          })
+        }
+      />
+    </BlockCard>
+  );
+
+  const previewColumn = (
+    <aside className="w-full min-w-0 lg:flex-1 lg:min-w-[20rem]">
+      <div className={theme.previewRail}>
+        <div className={theme.previewHeader}>
+          <span className="material-symbols-outlined" style={{ fontSize: 18, color: accentHex }}>
+            preview
+          </span>
+          <span className={theme.heading}>Live preview</span>
+          {previewLoading ? (
+            <span className="ml-auto h-2 w-2 animate-pulse rounded-full" style={{ backgroundColor: accentHex }} />
+          ) : null}
+        </div>
+
+        <div className="px-4 py-3">
+          {!sectionId ? (
+            <p className={theme.muted}>Pick a target Plex library to see live counts.</p>
+          ) : previewError ? (
+            <p className="text-[13px] text-red-300">{previewError}</p>
+          ) : (
+            <>
+              <div className="flex flex-col">
+                {previewStages.map((stage, idx) => (
+                  <div key={stage.label} className="flex items-center gap-3 py-1.5">
+                    <div className="flex flex-col items-center self-stretch">
+                      <span
+                        className={`h-2 w-2 rounded-full ${stage.value == null ? theme.stageLineInactive : ""}`}
+                        style={stage.value != null ? { backgroundColor: accentHex } : undefined}
+                      />
+                      {idx < previewStages.length - 1 ? <span className={`w-px flex-1 ${theme.stageLine}`} /> : null}
+                    </div>
+                    <span className={theme.previewStage}>{stage.label}</span>
+                    <span className={theme.previewValue}>{stage.value == null ? "—" : stage.value}</span>
+                  </div>
+                ))}
+              </div>
+              {preview?.plex_error ? (
+                <p className="mt-2 text-[12px] text-yellow-400/90">{preview.plex_error}</p>
+              ) : null}
+              {!lineupSummary && preview && preview.unresolved != null && preview.unresolved > 0 ? (
+                <p className="mt-2 text-[12px] text-slate-500">
+                  {preview.unresolved} matched title{preview.unresolved === 1 ? "" : "s"} not present in
+                  {sectionIds.length > 1 ? " a selected library" : " the target library"} and will be skipped there.
+                </p>
+              ) : null}
+              {preview?.libraries && preview.libraries.length > 1 ? (
+                <div className="mt-2 flex flex-col gap-0.5">
+                  {preview.libraries.map((lib) => {
+                    const title = props.sections.find((s) => s.id === lib.plex_section_id)?.title ?? `Section ${lib.plex_section_id}`;
+                    return (
+                      <p key={lib.plex_section_id} className={`text-[12px] ${theme.muted}`}>
+                        {title}: {lib.in_target_library ?? "—"} in library
+                        {lib.unresolved ? ` · ${lib.unresolved} missing` : ""}
+                        {lib.plex_error ? ` · ${lib.plex_error}` : ""}
+                      </p>
+                    );
+                  })}
+                </div>
+              ) : null}
+
+              <div className={`mt-3 border-t pt-3 ${theme.divider}`}>
+                <div className={`${theme.sectionLabel} mb-2`}>Check a title</div>
+            <div className="relative" ref={explainBoxRef}>
+              <input
+                className={`${theme.field} w-full`}
+                value={explainQuery}
+                placeholder="Search your catalog…"
+                disabled={!sectionId}
+                onChange={(e) => {
+                  setExplainQuery(e.target.value);
+                  setExplainOpen(true);
+                }}
+                onFocus={() => setExplainOpen(true)}
+              />
+              {explainOpen && explainResults.length ? (
+                <div className={`${theme.dropdown} max-h-48 overflow-y-auto`}>
+                  {explainResults.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setExplainItem({
+                          tmdb_id: item.tmdb_id ?? null,
+                          tvdb_id: item.tvdb_id ?? null,
+                          imdb_id: item.imdb_id ?? null,
+                          title: item.title,
+                          year: item.year ?? null,
+                          poster: item.poster_url ?? null,
+                        });
+                        setExplainQuery("");
+                        setExplainOpen(false);
+                      }}
+                      className={`${theme.dropdownItem} items-center gap-2 px-3 py-1.5`}
+                    >
+                      <span className={`flex-1 min-w-0 truncate text-[13px] ${theme.pinTitle}`}>{item.title}</span>
+                      <span className={`text-[12px] ${theme.pinYear}`}>{item.year ?? ""}</span>
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+            {explainItem ? (
+              <div className="mt-3">
+                <div className="flex items-center gap-2">
+                  {explainItem.poster ? (
+                    <img src={explainItem.poster} alt="" className="h-9 w-6 rounded-sm object-cover" />
+                  ) : null}
+                  <span className={`flex-1 min-w-0 truncate text-[13px] ${theme.pinTitle}`}>
+                    {explainItem.title}
+                    {explainItem.year ? <span className={theme.pinYear}> ({explainItem.year})</span> : null}
+                  </span>
+                  {explainLoading ? (
+                    <span className="h-2 w-2 animate-pulse rounded-full" style={{ backgroundColor: accentHex }} />
+                  ) : explainResult ? (
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[11px] font-headline uppercase tracking-wider ${
+                        explainResult.in_collection
+                          ? "border-emerald-500/40 text-emerald-400"
+                          : "border-red-500/40 text-red-400"
+                      }`}
+                    >
+                      {explainResult.in_collection ? "In collection" : "Not included"}
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExplainItem(null);
+                      setExplainResult(null);
+                      setExplainError(null);
+                    }}
+                    className={`material-symbols-outlined transition-colors ${theme.iconAction}`}
+                    style={{ fontSize: 16 }}
+                    title="Clear"
+                  >
+                    close
+                  </button>
+                </div>
+                {explainError ? <p className="mt-1.5 text-[12px] text-red-300">{explainError}</p> : null}
+                {explainResult ? (
+                  <div className="mt-2 flex flex-col gap-1">
+                    {explainResult.stages.map((stage) => (
+                      <div key={stage.key}>
+                        <div className="flex items-center gap-2 py-0.5">
+                          <ExplainStatusIcon status={stage.status} />
+                          <span
+                            className={`flex-1 text-[13px] ${
+                              stage.status === "skip" ? theme.explainSkip : theme.explainStage
+                            }`}
+                          >
+                            {EXPLAIN_STAGE_LABELS[stage.key] ?? stage.key}
+                            {stage.status === "skip" ? " (not reached)" : ""}
+                          </span>
+                        </div>
+                        {stage.detail ? <p className="ml-6 text-[12px] text-slate-500">{stage.detail}</p> : null}
+                        {stage.key === "filters" && stage.tree ? (
+                          <div className="ml-6 flex flex-col gap-0.5">
+                            <ExplainTreeNodeView node={collapseTrivialExplainNode(stage.tree)} />
+                          </div>
+                        ) : null}
+                        {stage.checks.length ? (
+                          <div className="ml-6 flex flex-col gap-0.5">
+                            {stage.checks.map((check, i) => (
+                              <div key={i} className="flex items-center gap-1.5">
+                                <ExplainStatusIcon status={check.status} />
+                                <span className={`flex-1 min-w-0 truncate text-[12px] ${theme.explainCheck}`}>
+                                  {stage.key === "sources"
+                                    ? explainSourceCheckLabel(check)
+                                    : explainRuleCheckLabel(check)}
+                                </span>
+                              </div>
+                            ))}
+                            {stage.checks.some((c) => c.detail) ? (
+                              <p className="text-[11px] text-slate-600">
+                                {stage.checks.find((c) => c.detail)?.detail}
+                              </p>
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <p className={`mt-2 ${theme.muted}`}>
+                Trace a catalog title through sources, filters, pins, and the final cut.
+              </p>
+            )}
+              </div>
+
+              {lineupItems && lineupSummary ? (
+                <div className={`mt-3 border-t pt-3 ${theme.divider}`}>
+                  <div className={`${theme.sectionLabel} mb-2`}>Top {lineupItems.length} in list order</div>
+                  <div className="mb-2">
+                    <LineupLegend
+                      mutedClass={theme.muted}
+                      summary={lineupSummary}
+                      outside={lineupOutside}
+                      mode={preview?.lineup_mode}
+                    />
+                  </div>
+                  <div className="grid grid-cols-4 gap-2 sm:grid-cols-5 xl:grid-cols-6">
+                    {lineupItems.map((item) => (
+                      <FilmstripPoster
+                        key={item.key}
+                        item={item}
+                        animate={false}
+                        width="100%"
+                        isLight={props.themeMode === "light"}
+                      />
+                    ))}
+                  </div>
+                </div>
+              ) : preview?.sample?.length || showMissingPane ? (
+                <div className={`mt-3 border-t pt-3 ${theme.divider}`}>
+                  {showMissingPane ? (
+                    <div className="mb-2 flex flex-wrap gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewPane("catalog")}
+                        className={`rounded-md border px-2 py-1 text-[11px] font-headline uppercase tracking-wider ${
+                          previewPane === "catalog" ? FG_ON_ACCENT_TEXT_CLASS : theme.chipInactive
+                        }`}
+                        style={previewPane === "catalog" ? { ...accentFilledStyle(accentHex), borderColor: accentHex } : undefined}
+                      >
+                        In catalog
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewPane("missing")}
+                        className={`rounded-md border px-2 py-1 text-[11px] font-headline uppercase tracking-wider ${
+                          previewPane === "missing" ? FG_ON_ACCENT_TEXT_CLASS : theme.chipInactive
+                        }`}
+                        style={previewPane === "missing" ? { ...accentFilledStyle(accentHex), borderColor: accentHex } : undefined}
+                      >
+                        Missing from catalog ({missingCount})
+                      </button>
+                    </div>
+                  ) : (
+                    <div className={`${theme.sectionLabel} mb-2`}>Sample</div>
+                  )}
+                  {autoAddOn && showMissingPane ? (
+                    <div className={`mb-2 flex flex-col gap-1.5 text-[12px] ${theme.muted}`}>
+                      <p>
+                        Auto Add will send up to {missingCount} missing title{missingCount === 1 ? "" : "s"} to Arr on
+                        the next sync (unmonitored, no search). Manual Add below still works for a one-off batch.
+                      </p>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="inline-block h-2.5 w-2.5 rounded-sm outline outline-2 outline-dashed outline-amber-400" />
+                        Will add on next sync
+                      </span>
+                    </div>
+                  ) : null}
+                  {previewPane === "missing" && showMissingPane ? (
+                    <>
+                      {missingItems.length ? (
+                      <div className="mb-3 flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          className={`rounded-md border px-2.5 py-1 text-[11px] font-headline uppercase tracking-wider ${theme.chipInactive}`}
+                          onClick={() =>
+                            setSelectedMissing(
+                              new Set(missingItems.slice(0, ARR_ADD_BATCH_CAP).map(missingKey)),
+                            )
+                          }
+                        >
+                          Select all
+                        </button>
+                        {selectFirstCount > 0 ? (
+                          <button
+                            type="button"
+                            className={`rounded-md border px-2.5 py-1 text-[11px] font-headline uppercase tracking-wider ${theme.chipInactive}`}
+                            onClick={() =>
+                              setSelectedMissing(
+                                new Set(missingItems.slice(0, selectFirstCount).map(missingKey)),
+                              )
+                            }
+                          >
+                            Select first {selectFirstCount}
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className={`rounded-md border px-2.5 py-1 text-[11px] font-headline uppercase tracking-wider ${theme.chipInactive}`}
+                          onClick={() => setSelectedMissing(new Set())}
+                        >
+                          Select none
+                        </button>
+                        <span className={`text-[12px] ${theme.muted}`}>
+                          {selectedMissing.size} selected
+                          {missingItems.length > ARR_ADD_BATCH_CAP
+                            ? ` (max ${ARR_ADD_BATCH_CAP} per add)`
+                            : ""}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={selectedMissing.size < 1 || selectedMissing.size > ARR_ADD_BATCH_CAP}
+                          onClick={() => setArrModalOpen(true)}
+                          className={`ml-auto rounded-lg px-4 py-1.5 text-[13px] font-headline uppercase tracking-wider ${FG_ON_ACCENT_TEXT_CLASS} disabled:opacity-40`}
+                          style={accentFilledStyle(accentHex)}
+                        >
+                          Add to {sectionType === "movie" ? "Radarr" : "Sonarr"}
+                        </button>
+                      </div>
+                      ) : null}
+                      {missingItems.length && missingGaps.length ? (
+                        <div className="mb-2 text-[12px] text-yellow-400/90">
+                          <p>The following filters cannot be applied because the source list did not include this data:</p>
+                          <ul className="mt-1 list-disc pl-4">
+                            {missingGaps.map((gap) => (
+                              <li key={gap}>{gap}</li>
+                            ))}
+                          </ul>
+                          <p className="mt-1">
+                            This list may include extra {sectionType === "movie" ? "titles" : "series"} that would
+                            not pass those filters. Add the {sectionType === "movie" ? "titles" : "series"} you want
+                            to {sectionType === "movie" ? "Radarr" : "Sonarr"}. After the next Placeholdarr sync, the
+                            collection recipe filters them in or out as usual.
+                          </p>
+                        </div>
+                      ) : null}
+                      {missingItems.length ? (
+                      <div className="grid grid-cols-4 gap-2 sm:grid-cols-5 xl:grid-cols-6">
+                        {missingItems.map((item) => {
+                          const key = missingKey(item);
+                          const selected = selectedMissing.has(key);
+                          return (
+                            <button
+                              type="button"
+                              key={key}
+                              title={`${item.title}${item.year ? ` (${item.year})` : ""}${
+                                autoAddOn ? " · Will add on next sync" : ""
+                              }`}
+                              onClick={() => {
+                                setSelectedMissing((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(key)) next.delete(key);
+                                  else if (next.size < ARR_ADD_BATCH_CAP) next.add(key);
+                                  return next;
+                                });
+                              }}
+                              className={`relative aspect-[2/3] w-full overflow-hidden rounded-md ${theme.posterFallback} ${
+                                autoAddOn
+                                  ? "opacity-60 outline outline-2 outline-dashed outline-offset-[-2px] outline-amber-400"
+                                  : ""
+                              }`}
+                              style={selected ? { boxShadow: `0 0 0 2px ${accentHex}` } : undefined}
+                            >
+                              {item.poster ? (
+                                <img
+                                  src={item.poster}
+                                  alt={item.title}
+                                  className={`h-full w-full object-cover ${autoAddOn ? "grayscale-[50%]" : ""}`}
+                                  loading="lazy"
+                                />
+                              ) : (
+                                <PosterTitleFallback title={item.title} />
+                              )}
+                              {autoAddOn ? (
+                                <span className="absolute left-0.5 top-0.5 rounded bg-amber-500/90 px-1 text-[8px] font-headline uppercase tracking-wider text-black">
+                                  Will add
+                                </span>
+                              ) : null}
+                              <span className="absolute right-1 top-1 rounded bg-black/60 px-1 text-[10px] text-white">
+                                {selected ? "✓" : ""}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      ) : arrIncludeLabels.length ? (
+                        <div className={`mb-2 ${theme.muted}`}>
+                          <p>
+                            The following filters only apply to {sectionType === "movie" ? "titles" : "series"} already
+                            in {sectionType === "movie" ? "Radarr" : "Sonarr"}:
+                          </p>
+                          <ul className="mt-1 list-disc pl-4">
+                            {arrIncludeLabels.map((label) => (
+                              <li key={label}>{label}</li>
+                            ))}
+                          </ul>
+                          <p className="mt-1">
+                            {sectionType === "movie" ? "Titles" : "Series"} that are not in{" "}
+                            {sectionType === "movie" ? "Radarr" : "Sonarr"} cannot satisfy them, so none are listed.
+                          </p>
+                        </div>
+                      ) : (
+                        <p className={`mb-2 ${theme.muted}`}>
+                          No {sectionType === "movie" ? "titles" : "series"} left after the filters we could apply from
+                          the list.
+                        </p>
+                      )}
+                    </>
+                  ) : preview?.sample?.length ? (
+                    <>
+                      <div className={`mb-2 flex flex-wrap items-center gap-2 ${theme.muted}`}>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="inline-block h-2.5 w-2.5 rounded-sm outline outline-2 outline-emerald-400" />
+                          File
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="inline-block h-2.5 w-2.5 rounded-sm outline outline-2 outline-dashed outline-cyan-400" />
+                          Placeholder
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="inline-block h-2.5 w-2.5 rounded-sm outline outline-2 outline-dashed outline-violet-400" />
+                          Both
+                        </span>
+                        {!showLibraryTicks ? (
+                          <span className="inline-flex items-center gap-1">
+                            <span className="inline-block h-2.5 w-2.5 rounded-sm opacity-40 outline outline-1 outline-dashed outline-slate-500" />
+                            Not in this Plex library
+                          </span>
+                        ) : null}
+                      </div>
+                      {showLibraryTicks ? (
+                        <div className="mb-2 flex flex-wrap gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setSampleLibraryFilter(null)}
+                            className={`rounded-md border px-2 py-1 text-[11px] font-headline uppercase tracking-wider ${
+                              sampleLibraryFilter == null ? FG_ON_ACCENT_TEXT_CLASS : theme.chipInactive
+                            }`}
+                            style={
+                              sampleLibraryFilter == null
+                                ? { ...accentFilledStyle(accentHex), borderColor: accentHex }
+                                : undefined
+                            }
+                          >
+                            All libraries
+                          </button>
+                          {targetLibraries.map((lib) => (
+                            <button
+                              key={lib.id}
+                              type="button"
+                              onClick={() => setSampleLibraryFilter(lib.id)}
+                              className={`rounded-md border px-2 py-1 text-[11px] font-headline uppercase tracking-wider ${
+                                sampleLibraryFilter === lib.id ? FG_ON_ACCENT_TEXT_CLASS : theme.chipInactive
+                              }`}
+                              style={
+                                sampleLibraryFilter === lib.id
+                                  ? { ...accentFilledStyle(accentHex), borderColor: accentHex }
+                                  : undefined
+                              }
+                            >
+                              {lib.title}
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
+                      <div className="grid grid-cols-4 gap-2 sm:grid-cols-5 xl:grid-cols-6">
+                        {preview.sample.map((item) => (
+                          <CatalogSamplePoster
+                            key={item.id}
+                            item={item}
+                            libraries={targetLibraries}
+                            showLibraryTicks={showLibraryTicks}
+                            dimmed={
+                              sampleLibraryFilter != null
+                                ? !(item.in_libraries ?? []).includes(sampleLibraryFilter)
+                                : !showLibraryTicks && !(item.in_libraries ?? []).includes(sectionIds[0])
+                            }
+                          />
+                        ))}
+                      </div>
+                    </>
+                  ) : (
+                    <p className={theme.muted}>No catalog sample for this recipe.</p>
+                  )}
+                </div>
+              ) : null}
+            </>
+          )}
+
+        </div>
+      </div>
+    </aside>
+  );
+
+  const classicLayout = (
     <div className="flex flex-col gap-6 lg:flex-row lg:items-start">
       {/* Recipe column — capped so leftover width goes to the preview rail instead of stretching cards */}
       <div className="flex flex-1 min-w-0 flex-col gap-4 lg:max-w-3xl">
         {/* Recipe identity + target — picking the library first drives media type, genres, pins, and preview */}
         <div className={`${theme.identityCard} flex flex-col gap-3`}>
           <div className="flex flex-wrap items-center gap-4">
-            <div className="flex flex-col gap-1.5 min-w-[16rem]">
-              <span className={theme.label}>Plex libraries</span>
-              <p className={`mt-1 mb-2 text-[12px] ${theme.muted}`}>
-                New Placeholdarr destinations from Settings → Paths each map to their own Plex library. Select every
-                library that should get this collection; recipes do not auto-follow destination maps.
-              </p>
-              <p className={`text-[12px] font-normal normal-case tracking-normal ${theme.muted}`}>
-                Same collection name is created in each selected library (same type only).
-              </p>
-              <div className="flex flex-col gap-1 max-h-40 overflow-y-auto pr-1">
-                {props.sections.map((s) => {
-                  const selected = sectionIds.includes(s.id);
-                  const typeLocked = sectionType && s.type !== sectionType && sectionIds.length > 0;
-                  return (
-                    <label
-                      key={s.id}
-                      className={`flex items-center gap-2 text-[13px] ${typeLocked ? "opacity-40 pointer-events-none" : "cursor-pointer"} ${theme.label}`}
-                    >
-                      <BrandCheckbox
-                        checked={selected}
-                        disabled={typeLocked}
-                        size="sm"
-                        accentHex={accentHex}
-                        ariaLabel={`${s.title} library`}
-                        onChange={(next) => {
-                          setSectionIds((prev) => {
-                            if (!next) return prev.filter((id) => id !== s.id);
-                            if (prev.includes(s.id)) return prev;
-                            if (prev.length && s.type !== sectionType) return prev;
-                            return [...prev, s.id];
-                          });
-                        }}
-                      />
-                      <span>
-                        {s.title}{" "}
-                        <span className="opacity-70">
-                          ({s.type === "movie" ? "Movies" : "TV"}, {s.item_count})
-                        </span>
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
-            <div className="flex flex-col gap-1.5 min-w-0">
-              <label className={`flex flex-wrap items-center gap-2 ${theme.label}`}>
-                Collection title
-                <input
-                  className={theme.field}
-                  style={{ width: 220 }}
-                  value={collectionTitle}
-                  placeholder="e.g. Trending Now"
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    setCollectionTitle(next);
-                    if (definition.adopt_existing) {
-                      setDefinition((prev) => {
-                        if (!prev.adopt_existing) return prev;
-                        const { adopt_existing: _drop, ...rest } = prev;
-                        return rest;
-                      });
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  className={theme.cancelButton}
-                  disabled={!collectionTitle.trim() || sectionIds.length === 0 || nameCheck.status === "loading"}
-                  onClick={() => void runCheckName()}
-                >
-                  {nameCheck.status === "loading" ? "Checking…" : "Check name"}
-                </button>
-              </label>
-              {definition.adopt_existing ? (
-                <p className="text-[13px] text-amber-300/90 max-w-xl">
-                  Will adopt the existing Plex collection(s) with this name. That reconnects a previous Placeholdarr
-                  collection, or takes over a non-Placeholdarr one. Items that do not match this recipe will be removed
-                  on sync.
-                </p>
-              ) : null}
-              {nameCheck.status === "ok" ? (
-                <p className="text-[13px] text-emerald-400">Name is available in the selected libraries.</p>
-              ) : null}
-              {nameCheck.status === "error" ? (
-                <p className="text-[13px] text-red-400">{nameCheck.message}</p>
-              ) : null}
-              {nameCheck.status === "conflict" ? (
-                <div className={`text-[13px] space-y-2 max-w-xl ${theme.muted}`}>
-                  {nameCheck.conflicts.some((c) => c.reason === "other_recipe") ? (
-                    <p className={isLight ? "text-amber-800" : "text-amber-200"}>
-                      Another Placeholdarr recipe already uses this name in a selected library. Change this title, or
-                      rename the other recipe&apos;s collection first.
-                    </p>
-                  ) : (
-                    <p className={isLight ? "text-amber-800" : "text-amber-200"}>
-                      This name is already used in a selected library. Rename, or adopt when you save to reconnect a
-                      previous Placeholdarr collection (or take over a non-Placeholdarr one). Items that do not match
-                      this recipe will be removed on sync.
-                    </p>
-                  )}
-                  <ul className="space-y-1">
-                    {nameCheck.conflicts.map((c) => (
-                      <li key={`${c.section_id}:${c.title}:${c.rating_key || ""}`}>
-                        <span className={isLight ? "text-slate-800 font-semibold" : "text-slate-200 font-semibold"}>
-                          {c.title}
-                        </span>
-                        {" · "}
-                        {c.section_title}
-                        {c.reason === "other_recipe"
-                          ? " (owned by another Placeholdarr recipe)"
-                          : ` (${c.item_count} item${c.item_count === 1 ? "" : "s"})`}
-                      </li>
-                    ))}
-                  </ul>
-                  {nameCheck.conflicts.every((c) => c.reason !== "other_recipe") ? (
-                    <button
-                      type="button"
-                      className={`px-3 py-1.5 rounded-md text-[12px] font-headline uppercase tracking-wider ${FG_ON_ACCENT_TEXT_CLASS}`}
-                      style={accentFilledStyle(accentHex)}
-                      onClick={() => {
-                        setDefinition((prev) => ({ ...prev, adopt_existing: true }));
-                        setNameCheck({ status: "idle" });
-                      }}
-                    >
-                      Adopt when saving
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-            <label className={`flex items-center gap-2 ${theme.label}`}>
-              Recipe name
-              <input
-                className={theme.field}
-                style={{ width: 220 }}
-                value={name}
-                placeholder="e.g. Trending This Week"
-                onChange={(e) => setName(e.target.value)}
-              />
-            </label>
-            <label className={`flex items-center gap-2 ${theme.label} cursor-pointer select-none`}>
-              <span>Enabled (runs on schedule)</span>
-              <ToggleSwitch
-                checked={enabled}
-                onChange={setEnabled}
-                accentHex={accentHex}
-                ariaLabel="Enable scheduled runs"
-              />
-            </label>
+            {librariesBlock}
+            {titleBlock}
+            {recipeNameBlock}
+            {enabledBlock}
           </div>
-          <div className="space-y-3">
-            <div className={`text-[12px] font-headline uppercase tracking-wider ${theme.muted}`}>Schedule</div>
-            <TaskScheduleEditor
-              value={runSchedule}
-              allowFollowGlobal
-              followGlobal={followGlobalSchedule}
-              onFollowGlobalChange={setFollowGlobalSchedule}
-              accentHex={accentHex}
-              fallbackHours={24}
-              clockFormat={props.clockFormat}
-              onChange={setRunSchedule}
-            />
-          </div>
-          <div className="flex flex-wrap items-center gap-4">
-            <label className={`flex items-center gap-2 ${theme.label} cursor-pointer select-none`}>
-              <span>Seasonal window</span>
-              <ToggleSwitch
-                checked={activeWindow !== null}
-                onChange={(checked) =>
-                  setActiveWindow(checked ? { start: "12-01", end: "01-06", when_inactive: "keep" } : null)
-                }
-                accentHex={accentHex}
-                ariaLabel="Seasonal window"
-              />
-            </label>
-            {activeWindow ? (
-              <>
-                <label className={`flex items-center gap-2 ${theme.label}`}>
-                  Active from
-                  <MonthDayPicker
-                    value={activeWindow.start}
-                    onChange={(value) => setActiveWindow((prev) => (prev ? { ...prev, start: value } : prev))}
-                  />
-                </label>
-                <label className={`flex items-center gap-2 ${theme.label}`}>
-                  to
-                  <MonthDayPicker
-                    value={activeWindow.end}
-                    onChange={(value) => setActiveWindow((prev) => (prev ? { ...prev, end: value } : prev))}
-                  />
-                </label>
-                <label className={`flex items-center gap-2 ${theme.label}`}>
-                  When dormant
-                  <BrandSelect
-                    triggerClassName="min-w-[8rem] shrink-0"
-                    value={activeWindow.when_inactive}
-                    options={[
-                      { value: "keep", label: "Keep collection as-is" },
-                      { value: "clear", label: "Empty the collection" },
-                      { value: "delete", label: "Delete the collection" },
-                    ]}
-                    onChange={(value) =>
-                      setActiveWindow((prev) =>
-                        prev
-                          ? {
-                              ...prev,
-                              when_inactive:
-                                value === "delete" ? "delete" : value === "clear" ? "clear" : "keep",
-                            }
-                          : prev,
-                      )
-                    }
-                    ariaLabel="When dormant"
-                  />
-                </label>
-                {activeWindow.when_inactive === "delete" ? (
-                  <span className={`text-[12px] font-normal normal-case tracking-normal ${theme.muted}`}>
-                    Only collections Placeholdarr owns are deleted.
-                  </span>
-                ) : null}
-              </>
-            ) : null}
-          </div>
+          {scheduleBlock}
+          {seasonalBlock}
         </div>
 
-        {/* Sources */}
-        <div className="flex flex-col gap-2.5">
-          <div className={theme.sectionLabel}>Sources</div>
-          {definition.sources.length === 0 ? (
-            <p className="text-[13px] text-slate-500">
-              No source yet. Add one below; nothing is selected by default.
-            </p>
-          ) : null}
-          {definition.sources.map((block, index) => {
-            const legacyUrlKind =
-              block.type === "tmdb_url" || (block.type === "tmdb" && block.subtype === "page")
-                ? guessTmdbUrlKind(block.tmdb_ref ?? "")
-                : null;
-            const meta = SOURCE_META[block.type] ?? {
-              label: block.type,
-              icon: "help",
-              description: "",
-            };
-            const title =
-              block.type === "tmdb" && block.subtype
-                ? `TMDB · ${TMDB_UNIFIED_SUBTYPE_LABELS[block.subtype] ?? block.subtype}`
-                : block.type === "trakt" && block.subtype
-                  ? `Trakt · ${TRAKT_UNIFIED_SUBTYPE_LABELS[block.subtype] ?? block.subtype}`
-                  : block.type === "tmdb_url" && legacyUrlKind
-                    ? `TMDB ${legacyUrlKind[0].toUpperCase()}${legacyUrlKind.slice(1)} Page`
-                    : meta.label;
-            const subtitle =
-              block.type === "tmdb" && block.subtype === "page" && legacyUrlKind
-                ? `Paste a TMDB page URL. Detected: ${legacyUrlKind}.`
-                : block.type === "tmdb_url" && legacyUrlKind
-                  ? `${meta.description}. ${
-                      legacyUrlKind === "company" || legacyUrlKind === "keyword"
-                        ? "Source sort matches TMDB."
-                        : "Uses TMDB’s native page order."
-                    }`
-                  : meta.description;
-            return (
-            <BlockCard
-              key={`${block.type}-${index}`}
-              icon={meta.icon}
-              title={title}
-              subtitle={subtitle}
-              accentHex={accentHex}
-              onRemove={() => removeSource(index)}
-            >
-              {renderSourceConfig(block, index)}
-            </BlockCard>
-            );
-          })}
-          <AddBlockMenu
-            label="Add source"
-            options={VISIBLE_SOURCE_TYPES.map((type) => {
-              const requires = SOURCE_META[type].requires;
-              const movieOnly = type === "stevenlu" || type === "tmdb_collection";
-              const needsArr = type === "arr_tag" && (builderMeta?.instances || []).length === 0;
-              const tautulliOk = props.tautulliConfigured ?? builderMeta?.tautulli_configured ?? false;
-              const disabled =
-                (requires === "tmdb" && !props.tmdbConfigured) ||
-                (requires === "trakt" && !props.traktConfigured) ||
-                (requires === "tautulli" && !tautulliOk) ||
-                (movieOnly && sectionType !== "movie") ||
-                needsArr;
-              return {
-                key: type,
-                label: SOURCE_META[type].label,
-                icon: SOURCE_META[type].icon,
-                description:
-                  requires === "trakt" && !props.traktConfigured
-                    ? "Add a Trakt Client ID in Settings → Optional APIs (creating an API app requires Trakt VIP)"
-                    : requires === "tautulli" && !tautulliOk
-                      ? "Add Tautulli URL + API key in Settings → Optional APIs to enable"
-                      : movieOnly && sectionType !== "movie"
-                        ? "Movie libraries only"
-                        : needsArr
-                          ? "Configure a Radarr/Sonarr instance in Settings first"
-                          : SOURCE_META[type].description,
-                disabled,
-              };
-            })}
-            onAdd={(key) =>
-              setDefinition((prev) => ({
-                ...prev,
-                sources: [...prev.sources, defaultSourceBlock(key as CollectionSourceType)],
-              }))
-            }
-          />
-        </div>
+        {sourcesBlock}
 
         {/* Filters — simple mode: AND within a group, OR between groups; Advanced: full nesting */}
-        <div className="flex flex-col gap-2.5">
-          <div className="flex items-center gap-3">
-            <div className={theme.sectionLabel}>
-              Filters{" "}
-              <span className={`normal-case tracking-normal font-normal ${theme.muted}`}>
-                {advancedFilters
-                  ? "(advanced filtering: nest AND/OR groups up to 3 levels)"
-                  : filterGroups.length > 1
-                    ? "(a title passes if any group matches; all rules within a group must match)"
-                    : "(all must match)"}
-              </span>
-            </div>
-            <label
-              className={`ml-auto flex items-center gap-2 ${theme.label} select-none ${
-                advancedFilters && !canUseSimpleFilters ? "cursor-not-allowed" : "cursor-pointer"
-              }`}
-              title={
-                advancedFilters && !canUseSimpleFilters
-                  ? "This recipe uses logic the simple layout can't represent. Simplify groups to switch back"
-                  : "Switch between simple OR groups and advanced filtering"
-              }
-            >
-              <span className={advancedFilters && !canUseSimpleFilters ? "opacity-60" : undefined}>
-                Advanced filtering
-              </span>
-              <ToggleSwitch
-                checked={advancedFilters}
-                disabled={advancedFilters && !canUseSimpleFilters}
-                onChange={handleAdvancedFiltersToggle}
-                accentHex={accentHex}
-                ariaLabel="Advanced filtering"
-              />
-            </label>
-          </div>
-          {advancedFilters ? (
-            renderTreeGroup(filterTree, [], 1)
-          ) : (
-            <>
-          {filterGroups.length === 0 ? (
-            <div className={theme.dashedPanel}>
-              No filters; every matched title passes through.
-            </div>
-          ) : null}
-          {filterGroups.map((group, groupIndex) => {
-            const groupBody = (
-              <>
-                <div className="flex flex-col gap-2.5">
-                  {group.map((block, ruleIndex) => (
-                    <BlockCard
-                      key={`${block.field}-${ruleIndex}`}
-                      icon={filterMeta(block.field).icon}
-                      title={filterMeta(block.field).label}
-                      accentHex={accentHex}
-                      onRemove={() => removeFilter(groupIndex, ruleIndex)}
-                    >
-                      {renderFilterConfig(block, (patch) => updateFilter(groupIndex, ruleIndex, patch))}
-                    </BlockCard>
-                  ))}
-                </div>
-                <div className="mt-2.5">
-                  <AddBlockMenu
-                    label="Add filter"
-                    options={(Object.keys(FILTER_META) as CollectionFilterField[]).map((field) => ({
-                      key: field,
-                      label: FILTER_META[field].label,
-                      icon: FILTER_META[field].icon,
-                    }))}
-                    onAdd={(key) => addFilter(groupIndex, key as CollectionFilterField)}
-                  />
-                </div>
-              </>
-            );
-            // A single group renders without group chrome — exactly like the flat layout.
-            if (filterGroups.length === 1) {
-              return <div key={groupIndex}>{groupBody}</div>;
-            }
-            return (
-              <div key={groupIndex}>
-                {groupIndex > 0 ? <PipelineConnector label="OR" accentHex={accentHex} /> : null}
-                <div className={`rounded-xl border p-3 ${theme.divider}`}>
-                  <div className="mb-2 flex items-center gap-2">
-                    <span
-                      className="rounded-md px-1.5 py-0.5 text-[11px] font-headline uppercase tracking-wider"
-                      style={{ color: accentHex, backgroundColor: `${accentHex}1f` }}
-                    >
-                      Group {groupIndex + 1}
-                    </span>
-                    <span className={theme.muted}>all rules must match</span>
-                    <button
-                      type="button"
-                      onClick={() => removeGroup(groupIndex)}
-                      className={`ml-auto material-symbols-outlined transition-colors ${theme.iconAction}`}
-                      style={{ fontSize: 17 }}
-                      title="Remove group"
-                    >
-                      close
-                    </button>
-                  </div>
-                  {groupBody}
-                </div>
-              </div>
-            );
-          })}
-          <AddBlockMenu
-            label={filterGroups.length ? "Add OR group" : "Add filter"}
-            options={(Object.keys(FILTER_META) as CollectionFilterField[]).map((field) => ({
-              key: field,
-              label: FILTER_META[field].label,
-              icon: FILTER_META[field].icon,
-            }))}
-            onAdd={(key) => addGroup(key as CollectionFilterField)}
-          />
-            </>
-          )}
-        </div>
+        {filtersBlock}
 
-        {/* Pins */}
-        <div className="flex flex-col gap-2.5">
-          <div className={theme.sectionLabel}>
-            Pins <span className={`normal-case tracking-normal font-normal ${theme.muted}`}>(manual overrides)</span>
-          </div>
-          {!pinsExpanded ? (
-            <button type="button" onClick={() => setPinsExpanded(true)} className={`${theme.dashedButton} py-3`}>
-              <span className="material-symbols-outlined" style={{ fontSize: 16 }}>
-                push_pin
-              </span>
-              Pin specific titles to always include or exclude
-            </button>
-          ) : (
-            <>
-              <BlockCard
-                icon="add_circle"
-                title="Always include"
-                subtitle="Force these titles in, even if no source or filter matched them"
-                accentHex={accentHex}
-                overflowVisible
-              >
-                <PinPicker
-                  items={includePins}
-                  accentHex={accentHex}
-                  catalog={pinCatalog}
-                  catalogLoading={props.libraryLoading}
-                  placeholder={`Search your ${sectionType === "movie" ? "movie" : "series"} catalog…`}
-                  onAdd={(item) => addPin("include", item)}
-                  onRemove={(index) => removePin("include", index)}
-                />
-              </BlockCard>
-              <BlockCard
-                icon="block"
-                title="Always exclude"
-                subtitle="Keep these titles out, no matter what the sources and filters say"
-                accentHex={accentHex}
-                overflowVisible
-              >
-                <PinPicker
-                  items={excludePins}
-                  accentHex={accentHex}
-                  catalog={pinCatalog}
-                  catalogLoading={props.libraryLoading}
-                  placeholder={`Search your ${sectionType === "movie" ? "movie" : "series"} catalog…`}
-                  onAdd={(item) => addPin("exclude", item)}
-                  onRemove={(index) => removePin("exclude", index)}
-                />
-              </BlockCard>
-            </>
-          )}
-        </div>
+        {pinsBlock}
 
         {/* Display: arrange + Plex Visible On */}
         <BlockCard
@@ -2958,129 +3993,12 @@ export function CollectionEditor(props: {
           accentHex={accentHex}
         >
           <div className="flex flex-col gap-5">
-            <div>
-              <div className={`mb-2 ${theme.blockTitle}`}>
-                Arrange
-              </div>
-              <div className="flex flex-wrap items-center gap-4">
-                <label className={`flex items-center gap-2 ${theme.label}`}>
-                  Sort by
-                  <BrandSelect
-                    triggerClassName="min-w-[8rem] shrink-0"
-                    value={definition.sort ?? "popularity"}
-                    options={[
-                      { value: "popularity", label: "Popularity / list rank" },
-                      { value: "release_date", label: "Release date (newest)" },
-                      {
-                        value: "latest_aired",
-                        label: `Newest content first${sectionType === "show" ? " (latest aired episode)" : ""}`,
-                      },
-                      { value: "rating", label: "Rating (highest first)" },
-                      { value: "title", label: "Title (A–Z, ignoring a/an/the)" },
-                    ]}
-                    onChange={(value) => {
-                      const next = value as CollectionDefinition["sort"];
-                      setDefinition((prev) => ({
-                        ...prev,
-                        sort: next,
-                        sort_provider:
-                          next === "rating"
-                            ? sectionType === "movie"
-                              ? (prev.sort_provider ?? "imdb")
-                              : null
-                            : null,
-                      }));
-                    }}
-                    ariaLabel="Sort by"
-                  />
-                </label>
-                {definition.sort === "rating" ? (
-                  sectionType === "movie" ? (
-                    <label className={`flex items-center gap-2 ${theme.label}`}>
-                      Source
-                      <BrandSelect
-                        triggerClassName="min-w-[8rem] shrink-0"
-                        value={definition.sort_provider ?? "imdb"}
-                        options={MOVIE_RATING_PROVIDERS.map((p) => ({
-                          value: p.value,
-                          label: p.label,
-                        }))}
-                        onChange={(value) =>
-                          setDefinition((prev) => ({
-                            ...prev,
-                            sort_provider: value as CollectionRatingProvider,
-                          }))
-                        }
-                        ariaLabel="Rating source"
-                      />
-                    </label>
-                  ) : (
-                    <span
-                      className="text-[13px] text-slate-500"
-                      title="Sonarr exposes a single score from Skyhook (usually IMDb when mapped)"
-                    >
-                      Sonarr rating
-                    </span>
-                  )
-                ) : null}
-                <label className={`flex items-center gap-2 ${theme.label}`}>
-                  Max items
-                  <NumberInput
-                    value={definition.limit ?? null}
-                    min={1}
-                    max={500}
-                    placeholder="50"
-                    onChange={(v) => setDefinition((prev) => ({ ...prev, limit: v }))}
-                  />
-                </label>
-              </div>
-            </div>
-
-            <div className={`border-t pt-4 ${theme.divider}`}>
-              <VisibleOnAtCreationHelp
-                titleClassName={theme.blockTitle}
-                mutedClassName={theme.muted}
-                plexPassClassName={isLight ? "text-amber-800" : "text-amber-200"}
-              />
-              <div className="flex flex-col gap-2">
-                {(
-                  [
-                    { key: "library" as const, label: "Library Recommended" },
-                    { key: "home" as const, label: "Home" },
-                    { key: "shared" as const, label: "Shared users' Home" },
-                  ] as const
-                ).map((opt) => {
-                  const checked = Boolean(definition.visible_on?.[opt.key]);
-                  return (
-                    <label
-                      key={opt.key}
-                      className={`flex items-center gap-2 text-[13px] cursor-pointer ${theme.label}`}
-                    >
-                      <BrandCheckbox
-                        checked={checked}
-                        size="sm"
-                        accentHex={accentHex}
-                        ariaLabel={opt.label}
-                        onChange={(next) =>
-                          setDefinition((prev) => ({
-                            ...prev,
-                            visible_on: {
-                              library: Boolean(prev.visible_on?.library),
-                              home: Boolean(prev.visible_on?.home),
-                              shared: Boolean(prev.visible_on?.shared),
-                              [opt.key]: next,
-                            },
-                          }))
-                        }
-                      />
-                      <span>{opt.label}</span>
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
+            {arrangeBlock}
+            <div className={`border-t pt-4 ${theme.divider}`}>{visibleOnBlock}</div>
           </div>
         </BlockCard>
+
+        <div className="mt-4">{autoAddCard}</div>
 
         {/* Actions */}
         {props.saveError ? (
@@ -3092,42 +4010,7 @@ export function CollectionEditor(props: {
           <button
             type="button"
             disabled={!canSave || props.saving}
-            onClick={() => {
-              if (!sectionId) return;
-              props.onSave({
-                name: name.trim(),
-                enabled,
-                plex_section_id: sectionId,
-                plex_section_ids: sectionIds,
-                plex_section_type: sectionType,
-                collection_title: collectionTitle.trim(),
-                definition,
-                run_interval_hours: followGlobalSchedule
-                  ? null
-                  : runSchedule.mode === "interval"
-                    ? runSchedule.interval_hours
-                    : null,
-                run_schedule: followGlobalSchedule ? null : runSchedule,
-                active_window: activeWindow
-                  ? {
-                      start: joinMonthDay(
-                        splitMonthDay(activeWindow.start).month,
-                        splitMonthDay(activeWindow.start).day,
-                      ),
-                      end: joinMonthDay(
-                        splitMonthDay(activeWindow.end).month,
-                        splitMonthDay(activeWindow.end).day,
-                      ),
-                      when_inactive:
-                        activeWindow.when_inactive === "delete"
-                          ? "delete"
-                          : activeWindow.when_inactive === "clear"
-                            ? "clear"
-                            : "keep",
-                    }
-                  : null,
-              });
-            }}
+            onClick={handleSaveClick}
             className={`rounded-lg px-5 py-2 text-[14px] font-headline uppercase tracking-wider ${FG_ON_ACCENT_TEXT_CLASS} transition-opacity disabled:opacity-40`}
             style={accentFilledStyle(accentHex)}
           >
@@ -3140,430 +4023,201 @@ export function CollectionEditor(props: {
       </div>
 
       {/* Preview rail — grows with available width */}
-      <aside className="w-full min-w-0 lg:flex-1 lg:min-w-[20rem]">
-        <div className={theme.previewRail}>
-          <div className={theme.previewHeader}>
-            <span className="material-symbols-outlined" style={{ fontSize: 18, color: accentHex }}>
-              preview
-            </span>
-            <span className={theme.heading}>Live preview</span>
-            {previewLoading ? (
-              <span className="ml-auto h-2 w-2 animate-pulse rounded-full" style={{ backgroundColor: accentHex }} />
-            ) : null}
-          </div>
-
-          <div className="px-4 py-3">
-            {!sectionId ? (
-              <p className={theme.muted}>Pick a target Plex library to see live counts.</p>
-            ) : previewError ? (
-              <p className="text-[13px] text-red-300">{previewError}</p>
-            ) : (
-              <>
-                <div className="flex flex-col">
-                  {previewStages.map((stage, idx) => (
-                    <div key={stage.label} className="flex items-center gap-3 py-1.5">
-                      <div className="flex flex-col items-center self-stretch">
-                        <span
-                          className={`h-2 w-2 rounded-full ${stage.value == null ? theme.stageLineInactive : ""}`}
-                          style={stage.value != null ? { backgroundColor: accentHex } : undefined}
-                        />
-                        {idx < previewStages.length - 1 ? <span className={`w-px flex-1 ${theme.stageLine}`} /> : null}
-                      </div>
-                      <span className={theme.previewStage}>{stage.label}</span>
-                      <span className={theme.previewValue}>{stage.value == null ? "—" : stage.value}</span>
-                    </div>
-                  ))}
-                </div>
-                {preview?.plex_error ? (
-                  <p className="mt-2 text-[12px] text-yellow-400/90">{preview.plex_error}</p>
-                ) : null}
-                {preview && preview.unresolved != null && preview.unresolved > 0 ? (
-                  <p className="mt-2 text-[12px] text-slate-500">
-                    {preview.unresolved} matched title{preview.unresolved === 1 ? "" : "s"} not present in
-                    {sectionIds.length > 1 ? " a selected library" : " the target library"} and will be skipped there.
-                  </p>
-                ) : null}
-                {preview?.libraries && preview.libraries.length > 1 ? (
-                  <div className="mt-2 flex flex-col gap-0.5">
-                    {preview.libraries.map((lib) => {
-                      const title = props.sections.find((s) => s.id === lib.plex_section_id)?.title ?? `Section ${lib.plex_section_id}`;
-                      return (
-                        <p key={lib.plex_section_id} className={`text-[12px] ${theme.muted}`}>
-                          {title}: {lib.in_target_library ?? "—"} in library
-                          {lib.unresolved ? ` · ${lib.unresolved} missing` : ""}
-                          {lib.plex_error ? ` · ${lib.plex_error}` : ""}
-                        </p>
-                      );
-                    })}
-                  </div>
-                ) : null}
-
-                <div className={`mt-3 border-t pt-3 ${theme.divider}`}>
-                  <div className={`${theme.sectionLabel} mb-2`}>Check a title</div>
-              <div className="relative" ref={explainBoxRef}>
-                <input
-                  className={`${theme.field} w-full`}
-                  value={explainQuery}
-                  placeholder="Search your catalog…"
-                  disabled={!sectionId}
-                  onChange={(e) => {
-                    setExplainQuery(e.target.value);
-                    setExplainOpen(true);
-                  }}
-                  onFocus={() => setExplainOpen(true)}
-                />
-                {explainOpen && explainResults.length ? (
-                  <div className={`${theme.dropdown} max-h-48 overflow-y-auto`}>
-                    {explainResults.map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => {
-                          setExplainItem({
-                            tmdb_id: item.tmdb_id ?? null,
-                            tvdb_id: item.tvdb_id ?? null,
-                            imdb_id: item.imdb_id ?? null,
-                            title: item.title,
-                            year: item.year ?? null,
-                            poster: item.poster_url ?? null,
-                          });
-                          setExplainQuery("");
-                          setExplainOpen(false);
-                        }}
-                        className={`${theme.dropdownItem} items-center gap-2 px-3 py-1.5`}
-                      >
-                        <span className={`flex-1 min-w-0 truncate text-[13px] ${theme.pinTitle}`}>{item.title}</span>
-                        <span className={`text-[12px] ${theme.pinYear}`}>{item.year ?? ""}</span>
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
-              </div>
-              {explainItem ? (
-                <div className="mt-3">
-                  <div className="flex items-center gap-2">
-                    {explainItem.poster ? (
-                      <img src={explainItem.poster} alt="" className="h-9 w-6 rounded-sm object-cover" />
-                    ) : null}
-                    <span className={`flex-1 min-w-0 truncate text-[13px] ${theme.pinTitle}`}>
-                      {explainItem.title}
-                      {explainItem.year ? <span className={theme.pinYear}> ({explainItem.year})</span> : null}
-                    </span>
-                    {explainLoading ? (
-                      <span className="h-2 w-2 animate-pulse rounded-full" style={{ backgroundColor: accentHex }} />
-                    ) : explainResult ? (
-                      <span
-                        className={`rounded-full border px-2 py-0.5 text-[11px] font-headline uppercase tracking-wider ${
-                          explainResult.in_collection
-                            ? "border-emerald-500/40 text-emerald-400"
-                            : "border-red-500/40 text-red-400"
-                        }`}
-                      >
-                        {explainResult.in_collection ? "In collection" : "Not included"}
-                      </span>
-                    ) : null}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setExplainItem(null);
-                        setExplainResult(null);
-                        setExplainError(null);
-                      }}
-                      className={`material-symbols-outlined transition-colors ${theme.iconAction}`}
-                      style={{ fontSize: 16 }}
-                      title="Clear"
-                    >
-                      close
-                    </button>
-                  </div>
-                  {explainError ? <p className="mt-1.5 text-[12px] text-red-300">{explainError}</p> : null}
-                  {explainResult ? (
-                    <div className="mt-2 flex flex-col gap-1">
-                      {explainResult.stages.map((stage) => (
-                        <div key={stage.key}>
-                          <div className="flex items-center gap-2 py-0.5">
-                            <ExplainStatusIcon status={stage.status} />
-                            <span
-                              className={`flex-1 text-[13px] ${
-                                stage.status === "skip" ? theme.explainSkip : theme.explainStage
-                              }`}
-                            >
-                              {EXPLAIN_STAGE_LABELS[stage.key] ?? stage.key}
-                              {stage.status === "skip" ? " (not reached)" : ""}
-                            </span>
-                          </div>
-                          {stage.detail ? <p className="ml-6 text-[12px] text-slate-500">{stage.detail}</p> : null}
-                          {stage.key === "filters" && stage.tree ? (
-                            <div className="ml-6 flex flex-col gap-0.5">
-                              <ExplainTreeNodeView node={collapseTrivialExplainNode(stage.tree)} />
-                            </div>
-                          ) : null}
-                          {stage.checks.length ? (
-                            <div className="ml-6 flex flex-col gap-0.5">
-                              {stage.checks.map((check, i) => (
-                                <div key={i} className="flex items-center gap-1.5">
-                                  <ExplainStatusIcon status={check.status} />
-                                  <span className={`flex-1 min-w-0 truncate text-[12px] ${theme.explainCheck}`}>
-                                    {stage.key === "sources"
-                                      ? explainSourceCheckLabel(check)
-                                      : explainRuleCheckLabel(check)}
-                                  </span>
-                                </div>
-                              ))}
-                              {stage.checks.some((c) => c.detail) ? (
-                                <p className="text-[11px] text-slate-600">
-                                  {stage.checks.find((c) => c.detail)?.detail}
-                                </p>
-                              ) : null}
-                            </div>
-                          ) : null}
-                        </div>
-                      ))}
-                    </div>
-                  ) : null}
-                </div>
-              ) : (
-                <p className={`mt-2 ${theme.muted}`}>
-                  Trace a catalog title through sources, filters, pins, and the final cut.
-                </p>
-              )}
-                </div>
-
-                {preview?.sample?.length || showMissingPane ? (
-                  <div className={`mt-3 border-t pt-3 ${theme.divider}`}>
-                    {showMissingPane ? (
-                      <div className="mb-2 flex flex-wrap gap-1">
-                        <button
-                          type="button"
-                          onClick={() => setPreviewPane("catalog")}
-                          className={`rounded-md border px-2 py-1 text-[11px] font-headline uppercase tracking-wider ${
-                            previewPane === "catalog" ? FG_ON_ACCENT_TEXT_CLASS : theme.chipInactive
-                          }`}
-                          style={previewPane === "catalog" ? { ...accentFilledStyle(accentHex), borderColor: accentHex } : undefined}
-                        >
-                          In catalog
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setPreviewPane("missing")}
-                          className={`rounded-md border px-2 py-1 text-[11px] font-headline uppercase tracking-wider ${
-                            previewPane === "missing" ? FG_ON_ACCENT_TEXT_CLASS : theme.chipInactive
-                          }`}
-                          style={previewPane === "missing" ? { ...accentFilledStyle(accentHex), borderColor: accentHex } : undefined}
-                        >
-                          Missing from catalog ({missingCount})
-                        </button>
-                      </div>
-                    ) : (
-                      <div className={`${theme.sectionLabel} mb-2`}>Sample</div>
-                    )}
-                    {previewPane === "missing" && showMissingPane ? (
-                      <>
-                        {missingItems.length ? (
-                        <div className="mb-3 flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            className={`rounded-md border px-2.5 py-1 text-[11px] font-headline uppercase tracking-wider ${theme.chipInactive}`}
-                            onClick={() =>
-                              setSelectedMissing(
-                                new Set(missingItems.slice(0, ARR_ADD_BATCH_CAP).map(missingKey)),
-                              )
-                            }
-                          >
-                            Select all
-                          </button>
-                          {selectFirstCount > 0 ? (
-                            <button
-                              type="button"
-                              className={`rounded-md border px-2.5 py-1 text-[11px] font-headline uppercase tracking-wider ${theme.chipInactive}`}
-                              onClick={() =>
-                                setSelectedMissing(
-                                  new Set(missingItems.slice(0, selectFirstCount).map(missingKey)),
-                                )
-                              }
-                            >
-                              Select first {selectFirstCount}
-                            </button>
-                          ) : null}
-                          <button
-                            type="button"
-                            className={`rounded-md border px-2.5 py-1 text-[11px] font-headline uppercase tracking-wider ${theme.chipInactive}`}
-                            onClick={() => setSelectedMissing(new Set())}
-                          >
-                            Select none
-                          </button>
-                          <span className={`text-[12px] ${theme.muted}`}>
-                            {selectedMissing.size} selected
-                            {missingItems.length > ARR_ADD_BATCH_CAP
-                              ? ` (max ${ARR_ADD_BATCH_CAP} per add)`
-                              : ""}
-                          </span>
-                          <button
-                            type="button"
-                            disabled={selectedMissing.size < 1 || selectedMissing.size > ARR_ADD_BATCH_CAP}
-                            onClick={() => setArrModalOpen(true)}
-                            className={`ml-auto rounded-lg px-4 py-1.5 text-[13px] font-headline uppercase tracking-wider ${FG_ON_ACCENT_TEXT_CLASS} disabled:opacity-40`}
-                            style={accentFilledStyle(accentHex)}
-                          >
-                            Add to {sectionType === "movie" ? "Radarr" : "Sonarr"}
-                          </button>
-                        </div>
-                        ) : null}
-                        {missingItems.length && missingGaps.length ? (
-                          <div className="mb-2 text-[12px] text-yellow-400/90">
-                            <p>The following filters cannot be applied because the source list did not include this data:</p>
-                            <ul className="mt-1 list-disc pl-4">
-                              {missingGaps.map((gap) => (
-                                <li key={gap}>{gap}</li>
-                              ))}
-                            </ul>
-                            <p className="mt-1">
-                              This list may include extra {sectionType === "movie" ? "titles" : "series"} that would
-                              not pass those filters. Add the {sectionType === "movie" ? "titles" : "series"} you want
-                              to {sectionType === "movie" ? "Radarr" : "Sonarr"}. After the next Placeholdarr sync, the
-                              collection recipe filters them in or out as usual.
-                            </p>
-                          </div>
-                        ) : null}
-                        {missingItems.length ? (
-                        <div className="grid grid-cols-4 gap-2 sm:grid-cols-5 xl:grid-cols-6">
-                          {missingItems.map((item) => {
-                            const key = missingKey(item);
-                            const selected = selectedMissing.has(key);
-                            return (
-                              <button
-                                type="button"
-                                key={key}
-                                title={`${item.title}${item.year ? ` (${item.year})` : ""}`}
-                                onClick={() => {
-                                  setSelectedMissing((prev) => {
-                                    const next = new Set(prev);
-                                    if (next.has(key)) next.delete(key);
-                                    else if (next.size < ARR_ADD_BATCH_CAP) next.add(key);
-                                    return next;
-                                  });
-                                }}
-                                className={`relative aspect-[2/3] w-full overflow-hidden rounded-md ${theme.posterFallback}`}
-                                style={selected ? { boxShadow: `0 0 0 2px ${accentHex}` } : undefined}
-                              >
-                                {item.poster ? (
-                                  <img
-                                    src={item.poster}
-                                    alt={item.title}
-                                    className="h-full w-full object-cover"
-                                    loading="lazy"
-                                  />
-                                ) : (
-                                  <PosterTitleFallback title={item.title} />
-                                )}
-                                <span className="absolute left-1 top-1 rounded bg-black/60 px-1 text-[10px] text-white">
-                                  {selected ? "✓" : ""}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                        ) : arrIncludeLabels.length ? (
-                          <div className={`mb-2 ${theme.muted}`}>
-                            <p>
-                              The following filters only apply to {sectionType === "movie" ? "titles" : "series"} already
-                              in {sectionType === "movie" ? "Radarr" : "Sonarr"}:
-                            </p>
-                            <ul className="mt-1 list-disc pl-4">
-                              {arrIncludeLabels.map((label) => (
-                                <li key={label}>{label}</li>
-                              ))}
-                            </ul>
-                            <p className="mt-1">
-                              {sectionType === "movie" ? "Titles" : "Series"} that are not in{" "}
-                              {sectionType === "movie" ? "Radarr" : "Sonarr"} cannot satisfy them, so none are listed.
-                            </p>
-                          </div>
-                        ) : (
-                          <p className={`mb-2 ${theme.muted}`}>
-                            No {sectionType === "movie" ? "titles" : "series"} left after the filters we could apply from
-                            the list.
-                          </p>
-                        )}
-                      </>
-                    ) : preview?.sample?.length ? (
-                      <>
-                        <div className={`mb-2 flex flex-wrap items-center gap-2 ${theme.muted}`}>
-                          <span className="inline-flex items-center gap-1">
-                            <span className="inline-block h-2.5 w-2.5 rounded-sm outline outline-2 outline-emerald-400" />
-                            File
-                          </span>
-                          <span className="inline-flex items-center gap-1">
-                            <span className="inline-block h-2.5 w-2.5 rounded-sm outline outline-2 outline-dashed outline-cyan-400" />
-                            Placeholder
-                          </span>
-                          <span className="inline-flex items-center gap-1">
-                            <span className="inline-block h-2.5 w-2.5 rounded-sm outline outline-2 outline-dashed outline-violet-400" />
-                            Both
-                          </span>
-                        </div>
-                        {showLibraryTicks ? (
-                          <div className="mb-2 flex flex-wrap gap-1">
-                            <button
-                              type="button"
-                              onClick={() => setSampleLibraryFilter(null)}
-                              className={`rounded-md border px-2 py-1 text-[11px] font-headline uppercase tracking-wider ${
-                                sampleLibraryFilter == null ? FG_ON_ACCENT_TEXT_CLASS : theme.chipInactive
-                              }`}
-                              style={
-                                sampleLibraryFilter == null
-                                  ? { ...accentFilledStyle(accentHex), borderColor: accentHex }
-                                  : undefined
-                              }
-                            >
-                              All libraries
-                            </button>
-                            {targetLibraries.map((lib) => (
-                              <button
-                                key={lib.id}
-                                type="button"
-                                onClick={() => setSampleLibraryFilter(lib.id)}
-                                className={`rounded-md border px-2 py-1 text-[11px] font-headline uppercase tracking-wider ${
-                                  sampleLibraryFilter === lib.id ? FG_ON_ACCENT_TEXT_CLASS : theme.chipInactive
-                                }`}
-                                style={
-                                  sampleLibraryFilter === lib.id
-                                    ? { ...accentFilledStyle(accentHex), borderColor: accentHex }
-                                    : undefined
-                                }
-                              >
-                                {lib.title}
-                              </button>
-                            ))}
-                          </div>
-                        ) : null}
-                        <div className="grid grid-cols-4 gap-2 sm:grid-cols-5 xl:grid-cols-6">
-                          {preview.sample.map((item) => (
-                            <CatalogSamplePoster
-                              key={item.id}
-                              item={item}
-                              libraries={targetLibraries}
-                              showLibraryTicks={showLibraryTicks}
-                              dimmed={
-                                sampleLibraryFilter != null &&
-                                !(item.in_libraries ?? []).includes(sampleLibraryFilter)
-                              }
-                            />
-                          ))}
-                        </div>
-                      </>
-                    ) : (
-                      <p className={theme.muted}>No catalog sample for this recipe.</p>
-                    )}
-                  </div>
-                ) : null}
-              </>
-            )}
-
-          </div>
-        </div>
-      </aside>
+      {previewColumn}
     </div>
+  );
+
+  const selectedLibraryNames = sectionIds
+    .map((id) => props.sections.find((s) => s.id === id)?.title)
+    .filter(Boolean)
+    .join(", ");
+  const filterCount = filterGroups.reduce((sum, group) => sum + group.length, 0);
+  const pinCount = includePins.length + excludePins.length;
+  const sortLabel = [
+    NEXT_SORT_LABELS[definition.sort ?? "popularity"] ?? "",
+    definition.limit ? `max ${definition.limit}` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const issues = [
+    !sectionIds.length ? "Pick a Plex library" : null,
+    !collectionTitle.trim() ? "Add a collection title" : null,
+    !name.trim() ? "Add a recipe name" : null,
+    !definition.sources.length ? "Add a source" : null,
+    !autoAddReady
+      ? (autoAddBlocker(definition, sectionType) ?? "Finish the Arr targets for Auto Add")
+      : null,
+  ].filter((v): v is string => Boolean(v));
+  const fmtCount = (value: number | null | undefined) => (value == null ? "…" : String(value));
+  const metricWhat = !sectionId || !preview ? null : `${fmtCount(preview.tmdb_candidates)} from sources`;
+  const metricRefine =
+    !sectionId || !preview ? null : (
+      <span className="inline-flex max-w-full items-center gap-1.5 truncate">
+        <span style={{ color: accentHex }}>{fmtCount(preview.matched_in_catalog)} in catalog</span>
+        <span className={theme.muted}>
+          → {fmtCount(preview.after_filters)}
+          {preview.pinned_in ? ` +${preview.pinned_in} pinned` : ""}
+          {preview.pinned_out ? ` −${preview.pinned_out} pinned` : ""}
+        </span>
+      </span>
+    );
+  const dockLibraryId = focusLibraryId ?? targetLibraries[0]?.id ?? null;
+
+  const nextConfig = (
+    <>
+      {props.saveError ? (
+        <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-2.5 text-[14px] text-red-300">
+          {props.saveError}
+        </div>
+      ) : null}
+      <BuilderSection
+        number={1}
+        title="Where"
+        themeMode={props.themeMode}
+        summary={[
+          selectedLibraryNames || "No library",
+          collectionTitle.trim() ? `"${collectionTitle.trim()}"` : null,
+        ]
+          .filter(Boolean)
+          .join(" · ")}
+      >
+        <div className="flex flex-col gap-4">
+          {librariesBlock}
+          {titleBlock}
+          {recipeNameBlock}
+          <p className={`text-[12px] ${theme.muted}`}>
+            New collections appear in the library&apos;s Collections tab. To show one on Recommended, Home, or Shared
+            Home, use the Ordering page after you create it.
+          </p>
+        </div>
+      </BuilderSection>
+      <BuilderSection
+        number={2}
+        title="What"
+        themeMode={props.themeMode}
+        metric={metricWhat}
+        summary={
+          definition.sources.length
+            ? [
+                definition.sources.map((s) => SOURCE_META[s.type]?.label ?? s.type).join(" + "),
+                definition.ignore_lookahead ? "Match list" : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : "No sources yet"
+        }
+      >
+        {sourcesBlock}
+      </BuilderSection>
+      <BuilderSection
+        number={3}
+        title="Refine"
+        themeMode={props.themeMode}
+        metric={metricRefine}
+        defaultOpen={filterCount > 0 || pinCount > 0}
+        summary={`${filterCount} filter${filterCount === 1 ? "" : "s"} · ${pinCount} pin${pinCount === 1 ? "" : "s"}`}
+      >
+        <div className="flex flex-col gap-5">
+          {filtersBlock}
+          {pinsBlock}
+        </div>
+      </BuilderSection>
+      <BuilderSection number={4} title="Arrange" themeMode={props.themeMode} summary={sortLabel}>
+        {arrangeBlock}
+      </BuilderSection>
+      <BuilderSection
+        number={5}
+        title="Auto Add to Arr"
+        themeMode={props.themeMode}
+        defaultOpen={Boolean(definition.auto_add?.enabled)}
+        summary={
+          definition.auto_add?.enabled
+            ? `On · top ${definition.limit ?? "?"} · ${definition.auto_add.targets?.length || 1} Arr target${
+                (definition.auto_add.targets?.length || 1) === 1 ? "" : "s"
+              } · ${definition.auto_add.prune_mode === "never" ? "Never policy" : "remove from Arr"}`
+            : "Off"
+        }
+      >
+        {autoAddCard}
+      </BuilderSection>
+      <BuilderSection
+        number={6}
+        title="When"
+        themeMode={props.themeMode}
+        defaultOpen={false}
+        summary={[
+          enabled ? "Enabled" : "Disabled",
+          followGlobalSchedule ? "Collections sync schedule" : "Custom schedule",
+          activeWindow ? `Seasonal ${activeWindow.start} to ${activeWindow.end}` : null,
+        ]
+          .filter(Boolean)
+          .join(" · ")}
+      >
+        <div className="flex flex-col gap-4">
+          {enabledBlock}
+          {scheduleBlock}
+          {seasonalBlock}
+        </div>
+      </BuilderSection>
+    </>
+  );
+
+  const nextLayout = (
+    <BuilderShell
+      config={nextConfig}
+      dock={
+        <PreviewDock
+          themeMode={props.themeMode}
+          accentHex={accentHex}
+          preview={preview}
+          loading={previewLoading}
+          error={previewError}
+          notice={preview?.placeholders_notice ?? null}
+          emptyMessage={
+            !sectionId
+              ? "Pick a Plex library to see the row."
+              : !definition.sources.length
+                ? "Add a source to see the row."
+                : null
+          }
+          libraries={targetLibraries}
+          focusLibraryId={dockLibraryId}
+          onFocusLibraryChange={setFocusLibraryId}
+          ignoreLookahead={ignoreLookahead}
+          onEnableIgnoreLookahead={() => {
+            lookaheadTouchedRef.current = true;
+            setDefinition((prev) => ({ ...prev, ignore_lookahead: true }));
+          }}
+          onExpand={() => setSheetOpen(true)}
+          actions={
+            <StickyActionBar
+              accentHex={accentHex}
+              issues={issues}
+              primaryLabel={props.recipe ? "Save changes" : "Create collection"}
+              primaryDisabled={!canSave}
+              primaryLoading={props.saving}
+              onCancel={props.onCancel}
+              onPrimary={handleSaveClick}
+            />
+          }
+        />
+      }
+      sheet={
+        <PreviewSheet
+          open={sheetOpen}
+          onClose={() => setSheetOpen(false)}
+          themeMode={props.themeMode}
+          title={`Full preview: ${collectionTitle.trim() || "Untitled collection"}`}
+        >
+          {previewColumn}
+        </PreviewSheet>
+      }
+    />
+  );
+
+  return (
+    <CollectionThemeProvider value={theme}>
+      {props.uiVariant === "next" ? nextLayout : classicLayout}
       {arrModalOpen ? (
         <ArrAddModal
           mediaType={sectionType}

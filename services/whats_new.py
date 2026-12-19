@@ -611,6 +611,39 @@ NOTICES: tuple[WhatsNewNotice, ...] = (
         cta_path="/settings/paths",
         requires_ack=True,
     ),
+    WhatsNewNotice(
+        id="collections-auto-add-ordering-0-14-0",
+        since_version="0.14.0",
+        title="Collections: Auto Add, TMDB Sets, and Plex Hub Ordering",
+        body=(
+            "Turn your Plex placeholder libraries into a live streaming-style discovery feed that "
+            "keeps itself fresh. New TMDB Collection Sets let you quickly create collections that "
+            "follow live TMDB charts, genres, and studios or networks. Pair them (or any external "
+            "list) with the new Auto Add feature to automatically add missing titles to Radarr and "
+            "Sonarr and keep those lists updated in Plex. Choose whether each collection follows "
+            "your Coming Soon lookahead settings or matches the list to pull in beyond-lookahead "
+            "titles too, then add and reorder your rows in Plex right from Placeholdarr's new "
+            "Ordering page.\n\n"
+            "- TMDB Collection Sets: create live TMDB Charts, Genres, or Studios and Networks "
+            "collections together on one schedule with shared Auto Add settings.\n"
+            "- Auto Add and cleanup: any external-source recipe (TMDB, Trakt, MDBList, and more) "
+            "can add missing titles to Radarr or Sonarr on a schedule, cap adds, and prune titles "
+            "that cycle off the list (remove from Arr or set to Never, with automatic restore if "
+            "they return).\n"
+            "- Per-collection lookahead: follow your global Coming Soon lookahead or switch a "
+            "collection to match its list so beyond-lookahead titles still get placeholders in "
+            "Plex, with clear preview badges for each title's status.\n"
+            "- Plex Hub Ordering: reorder Recommended rows and control Home and Shared Home "
+            "visibility per library from the Ordering page. Changes stay pending until applied "
+            "and are never overwritten by collection sync. (Requires a Plex Pass; without one, "
+            "collections still appear in each library's Collections tab.)\n"
+            "- Refreshed Collections workspace: roomier full-width layout with clearer scheduling "
+            "and run summaries."
+        ),
+        cta_label="Open Collections",
+        cta_path="/collections",
+        requires_ack=True,
+    ),
 )
 
 

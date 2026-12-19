@@ -1,4 +1,4 @@
-import { fetchJson, postJson, postNdjson } from "./client";
+import { fetchJson, postJson, postNdjson, putJson } from "./client";
 import type {
   CollectionActiveWindow,
   CollectionArrAddItem,
@@ -78,6 +78,8 @@ export function previewCollectionDefinition(payload: {
   plex_section_ids?: number[];
   plex_section_type: "movie" | "show";
   definition: CollectionDefinition;
+  /** Lets the placeholder lineup mark titles the recipe's list already holds. */
+  recipe_id?: number | null;
 }): Promise<CollectionPreviewResponse> {
   return postJson("/api/collections/preview", payload);
 }
@@ -116,6 +118,14 @@ export function getCollectionTmdbMeta(mediaType: "movie" | "tv", region: string)
   return fetchJson(`/api/collections/tmdb-meta?${params.toString()}`);
 }
 
+export function searchTmdbCompanies(
+  query: string,
+  limit = 15,
+): Promise<{ configured: boolean; companies: { id: number; name: string }[] }> {
+  const params = new URLSearchParams({ query, limit: String(limit) });
+  return fetchJson(`/api/collections/tmdb-companies?${params.toString()}`);
+}
+
 export function getCollectionBuilderMeta(mediaType: "movie" | "show"): Promise<CollectionBuilderMeta> {
   const params = new URLSearchParams({ media_type: mediaType });
   return fetchJson(`/api/collections/builder-meta?${params.toString()}`);
@@ -133,6 +143,98 @@ export function explainCollectionItem(payload: {
 export function getCollectionArrAddOptions(mediaType: "movie" | "show"): Promise<CollectionArrAddOptionsResponse> {
   const params = new URLSearchParams({ media_type: mediaType });
   return fetchJson(`/api/collections/arr-add-options?${params.toString()}`);
+}
+
+export function applyCollectionHubOrder(payload: {
+  plex_section_id: number;
+  recipe_ids?: number[];
+}): Promise<{ ok: boolean; moved?: number; error?: string }> {
+  return postJson("/api/collections/hub-order/apply", payload);
+}
+
+export type CollectionHubRow = {
+  identifier: string;
+  title: string;
+  rating_key?: string | null;
+  promoted_to_recommended: boolean;
+  promoted_to_home: boolean;
+  promoted_to_shared: boolean;
+  deletable: boolean;
+  placeholdarr_owned?: boolean;
+  recipe_id?: number | null;
+  recipe_name?: string | null;
+};
+
+export type CollectionHubPromoteCandidate = {
+  rating_key: string;
+  title: string;
+  item_count?: number;
+  on_hubs?: boolean;
+  placeholdarr_owned?: boolean;
+  recipe_id?: number | null;
+  recipe_name?: string | null;
+};
+
+export type CollectionHubsSnapshot = {
+  plex_section_id: number;
+  hubs: CollectionHubRow[];
+  collections?: CollectionHubPromoteCandidate[];
+  promote_candidates: CollectionHubPromoteCandidate[];
+};
+
+export function getCollectionHubs(plexSectionId: number): Promise<CollectionHubsSnapshot> {
+  const params = new URLSearchParams({ plex_section_id: String(plexSectionId) });
+  return fetchJson(`/api/collections/hubs?${params.toString()}`);
+}
+
+export type CollectionHubItem = {
+  title: string;
+  year?: number | null;
+  poster?: string | null;
+  tmdb_id?: number | null;
+  tvdb_id?: number | null;
+};
+
+export function getCollectionHubItems(
+  plexSectionId: number,
+  opts: { ratingKey?: string | null; identifier?: string | null; limit?: number },
+): Promise<{
+  plex_section_id: number;
+  rating_key?: string | null;
+  identifier?: string | null;
+  total: number;
+  items: CollectionHubItem[];
+  notice?: string;
+}> {
+  const params = new URLSearchParams({
+    plex_section_id: String(plexSectionId),
+    limit: String(opts.limit ?? 20),
+  });
+  if (opts.ratingKey) params.set("rating_key", String(opts.ratingKey));
+  if (opts.identifier) params.set("identifier", String(opts.identifier));
+  return fetchJson(`/api/collections/hubs/items?${params.toString()}`);
+}
+
+export function applyCollectionHubs(payload: {
+  plex_section_id: number;
+  ordered_identifiers?: string[] | null;
+  visibility?: {
+    identifier?: string;
+    rating_key?: string;
+    library?: boolean | null;
+    home?: boolean | null;
+    shared?: boolean | null;
+  }[];
+  promote_rating_keys?: string[];
+  demote_identifiers?: string[];
+}): Promise<{
+  ok: boolean;
+  hubs?: CollectionHubRow[];
+  promote_candidates?: CollectionHubPromoteCandidate[];
+  errors?: string[];
+  reorder?: { ok?: boolean; moved?: number; error?: string };
+}> {
+  return putJson("/api/collections/hubs", payload);
 }
 
 export function arrAddItemKey(

@@ -13,6 +13,38 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## Released
 
+## [0.14.0] - 2026-12-18
+
+### Summary
+
+Collections gains live TMDB Collection Sets, scheduled Auto Add to Radarr and Sonarr with cross-recipe prune protection, per-collection Coming Soon lookahead control with honest preview states, and a dedicated Plex Hub Ordering screen. This release also prevents Plex status projection from locking titles on real-library items and keeps newly materialized placeholders synced into Plex collections automatically.
+
+### Added
+
+- **Collections Auto Add to Arr**: Send missing titles from external-source recipes (TMDB, Trakt, MDBList, and more) and TMDB Collection Sets to one or more Radarr/Sonarr instances unmonitored with no search, with grace-period pruning (remove from Arr or set placeholder policy to Never).
+- **Cross-recipe Auto Add prune protection**: Prune countdowns start only after a title leaves every enabled Auto Add recipe and set of the same media type, pause on truncated TMDB fetches, and reset if the title returns.
+- **Reversible Auto Add Never prune**: Titles pruned with Never policy use a dedicated `auto_add` policy source so Arr tag sync does not unwind them and re-entering an Auto Add list restores their placeholder automatically without overriding manual or Arr Never tags.
+- **TMDB Collection Sets**: Added live TMDB Charts, TMDB Genres, and TMDB Studios / Networks (with live movie studio search) categories to Collection Sets, with optional release region and original language filters and round-robin deduplicated Auto Add across set children.
+- **TMDB Upcoming lookahead alignment**: TMDB Upcoming / On Air in both Recipe Builder and Collection Sets routes through TMDB Discover, aligns movie release types to global `PREFERRED_MOVIE_DATE_TYPE`, defaults movie region to `US`, and pauses Upcoming recipes when global lookahead is off unless the recipe ignores global lookahead.
+- **Collection lookahead exemption**: Added `collection_membership` tracking and a per-recipe Placeholder lookahead toggle (`Follow global` vs `Match list (ignore global)`) so exempt recipes bypass only the global lookahead window while preserving `Never`, monitored suppression, sibling file checks, and single-next-episode TV caps.
+- **Immediate exempt materialization**: Running a lookahead-exempt collection immediately runs scoped determination and materialization for catalog titles in the cut that do not yet have placeholders.
+- **Determination explain attribution**: `determination_explain` reports `lookahead_bypassed_by_collection` naming the collection(s) responsible when a title's placeholder passes via collection exemption.
+- **Honest preview states**: Dry-run previews classify items into `in_library`, `in_plex`, `queued`, `outside_lookahead` (`FUTURE` badge), `suppressed`, `never`, and `pending`, with deduplicated Collection Set counts in the Preview Dock.
+- **Verified Plex post-materialization follow-up sync**: When a collection run creates new placeholders that are not yet indexed in Plex, a deduplicated background waiter checks Plex's time-filtered `addedAt>=` library endpoint and runs one follow-up collection sync as soon as Plex indexes them.
+- **Plex Hub Ordering**: Dedicated Ordering screen under Collections to manage Library Recommended, Home, and Shared Home visibility and row order per Plex library with pending changes and explicit Apply (managing Recommended and Home rows requires a Plex Pass).
+
+### Changed
+
+- **Collections builder UI**: Replaced the single-page form with a step-based Recipe Builder, grouped recipe list, sticky live Preview Dock and full Preview Sheet, and a post-create prompt to jump to Ordering (removing the per-recipe Display / Visible On card).
+- **Collection Set preview**: Upgraded Collection Set Editor with the live Preview Dock, child collection switcher, and full Preview Sheet showing per-child Plex counts and deduplicated Auto Add totals.
+- **Exempt calendar display fallback**: Lookahead-exempt movies missing their preferred release date fall back for display only to physical or theatrical release dates, or generic Coming Soon/TBD.
+
+### Fixed
+
+- **Plex status projection real-library guard**: Status projection no longer falls back from `plex_dummy_id` to `plex_id`, and `update_plex_item_text` refuses to lock titles or summaries on Plex items outside configured placeholder library sections (#241).
+- **Stale Plex collection index cache**: Invalidated both the 90s Plex section listing cache and the 5-minute `plex_collections` provider-ID index cache after Plex refresh jobs complete and at the start of every collection run.
+- **Frontend Vite security update**: Upgraded `vite` in `frontend/` to `8.4.4` to resolve the critical dev-server remote code execution advisory (`CVE-2026-140097` / `GHSA-p4f5-76q4-ffq7`, #242).
+
 ## [0.13.10] - 2026-12-12
 
 ### Summary

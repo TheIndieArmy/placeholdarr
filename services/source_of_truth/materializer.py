@@ -402,9 +402,9 @@ def _compute_initial_dummy_variant_for_episode(episode: Episode, session=None) -
     return compute_dummy_variant_for_episode(episode, session=session)
 
 
-def _compute_initial_dummy_variant_for_movie(movie: Movie) -> str:
+def _compute_initial_dummy_variant_for_movie(movie: Movie, session=None) -> str:
     """Return 'coming_soon' or 'request' for dummy file selection at movie creation time."""
-    return compute_dummy_variant_for_movie(movie)
+    return compute_dummy_variant_for_movie(movie, session=session)
 
 
 def _dummy_file_path_for_variant(variant: str) -> str:
@@ -903,7 +903,7 @@ def apply_movie_materialization(
         determination = getattr(movie, "determination", None)
         if determination == DETERMINATION_NEEDS:
             target_path = getattr(movie, "placeholder_filepath", None) or movie_placeholder_path(movie)
-            _initial_variant = _compute_initial_dummy_variant_for_movie(movie)
+            _initial_variant = _compute_initial_dummy_variant_for_movie(movie, session=session)
             movie.has_placeholder = True
             movie.placeholder_filepath = target_path
             movie.updated_at = func.now()

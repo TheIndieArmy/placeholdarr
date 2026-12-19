@@ -25,6 +25,7 @@ from services.media_servers.plex_lookup import (
     _cached_section_all,
     _extract_guid_numeric,
     _extract_path_numeric,
+    clear_plex_section_list_cache,
     get_plex_server,
 )
 
@@ -144,6 +145,62 @@ def _get_section_index(plex, section_id: int, section_type: str) -> dict[str, di
 def clear_section_index_cache() -> None:
     with _index_lock:
         _section_index_cache.clear()
+
+
+def invalidate_plex_collection_caches() -> None:
+    """Clear both Plex section listing and provider-ID index caches."""
+    clear_plex_section_list_cache()
+    clear_section_index_cache()
+
+
+_GUID_URI_RE = re.compile(r"^(tmdb|tvdb)://(\d+)$", re.IGNORECASE)
+_PATH_TAG_RE = re.compile(r"\{(tmdb|tvdb)-(\d+)\}", re.IGNORECASE)
+
+
+def find_provider_keys_added_since(
+    section_id: int,
+    section_type: str,
+    since_epoch: int,
+) -> set[str]:
+    """Return provider keys ('tmdb:123', 'tvdb:456') added to a Plex section since ``since_epoch``.
+
+    Uses Plex's time-filtered ``/library/sections/{id}/all?addedAt>={epoch}&includeGuids=1``
+    query (~5-10ms, no 50/100 item cap like ``recentlyAdded``) so post-materialization
+    follow-up syncs can verify when Plex has indexed newly created placeholders.
+    """
+    plex = get_plex_server()
+    if not plex:
+        return set()
+    type_code = 1 if section_type == "movie" else 2
+    tag_name = "Video" if section_type == "movie" else "Directory"
+    allowed_providers = {"tmdb"} if section_type == "movie" else {"tvdb", "tmdb"}
+    path = (
+        f"/library/sections/{int(section_id)}/all"
+        f"?type={type_code}&addedAt>={max(0, int(since_epoch))}&includeGuids=1"
+    )
+    root = plex.query(path)
+    if root is None:
+        return set()
+
+    found: set[str] = set()
+    for elem in root.findall(tag_name):
+        for guid_elem in elem.findall("Guid"):
+            raw_gid = str(guid_elem.attrib.get("id") or "").strip()
+            m = _GUID_URI_RE.match(raw_gid)
+            if m:
+                provider = m.group(1).lower()
+                if provider in allowed_providers:
+                    found.add(f"{provider}:{m.group(2)}")
+        # Fallback: parse {tmdb-123}/{tvdb-456} from Media/Part file paths if present.
+        for part in elem.findall(".//Part"):
+            fpath = str(part.attrib.get("file") or "")
+            if not fpath:
+                continue
+            for m in _PATH_TAG_RE.finditer(fpath):
+                provider = m.group(1).lower()
+                if provider in allowed_providers:
+                    found.add(f"{provider}:{m.group(2)}")
+    return found
 
 
 def resolve_items_in_section(

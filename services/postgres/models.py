@@ -325,6 +325,38 @@ class CollectionRecipe(Base):
         return f"<CollectionRecipe(id={self.id}, name={self.name!r}, section={self.plex_section_id})>"
 
 
+class CollectionMembership(Base):
+    """Active cut + grace membership for collections that bypass calendar lookahead."""
+
+    __tablename__ = "collection_membership"
+    __table_args__ = (
+        Index("ix_collection_membership_recipe_media", "recipe_id", "media_type"),
+        Index("ix_collection_membership_media_tmdb", "media_type", "tmdb_id"),
+        Index("ix_collection_membership_media_tvdb", "media_type", "tvdb_id"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    recipe_id = Column(
+        Integer,
+        ForeignKey("collection_recipe.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # "movie" or "show"
+    media_type = Column(String(16), nullable=False)
+    tmdb_id = Column(Integer, nullable=True, index=True)
+    tvdb_id = Column(Integer, nullable=True, index=True)
+    in_active_cut = Column(Boolean, nullable=False, default=True)
+    last_seen_in_cut = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+    grace_until = Column(DateTime(timezone=True), nullable=True)
+
+    def __repr__(self):
+        return (
+            f"<CollectionMembership(recipe_id={self.recipe_id}, media_type={self.media_type!r}, "
+            f"tmdb_id={self.tmdb_id}, tvdb_id={self.tvdb_id}, in_active_cut={self.in_active_cut})>"
+        )
+
+
 class DashboardStatsSnapshot(Base):
     """Singleton materialized counters for `/api/stats` (id=1)."""
 

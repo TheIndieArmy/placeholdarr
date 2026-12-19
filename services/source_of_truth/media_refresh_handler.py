@@ -573,6 +573,15 @@ def process_media_refresh_job(session, job: Job) -> dict[str, Any]:
         return {"ok": False, "kind": kind, "reason": str(exc)}
     finally:
         stop_v.set()
+        if include_plex:
+            try:
+                from services.media_servers.plex_collections import (
+                    invalidate_plex_collection_caches,
+                )
+
+                invalidate_plex_collection_caches()
+            except Exception:
+                pass
 
 
 __all__ = [

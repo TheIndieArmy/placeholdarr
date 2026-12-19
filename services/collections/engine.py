@@ -11,6 +11,8 @@ collection so the builder UI can show live staged counts.
 from __future__ import annotations
 
 import re
+import threading
+import time
 from services.app_timezone import local_today
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -20,6 +22,7 @@ from sqlalchemy import func, or_
 from core.logger import logger
 from services import list_sources, tmdb_client
 from services.collections import collection_sets as sets_mod
+from services.collections import auto_add as auto_add_mod
 from services.media_servers import plex_collections
 from services.postgres.db import session_scope
 from services.postgres.models import CollectionRecipe, Episode, Movie, Season, Series
@@ -30,6 +33,7 @@ SOURCE_TYPES = (
     "tmdb",
     "tmdb_trending",
     "tmdb_popular",
+    "tmdb_top_rated",
     "tmdb_upcoming",
     "tmdb_discover",
     "tmdb_url",
@@ -53,7 +57,8 @@ TRAKT_CHART_SUBTYPES = ("trending", "popular", "watched", "played", "collected")
 TRAKT_CHART_PERIODS = ("daily", "weekly", "monthly", "yearly", "all")
 TAUTULLI_SOURCE_SUBTYPES = ("most_popular", "most_watched")
 FILTER_FIELDS = (
-    "genre",
+    "genre",  # Catalog names in values; TMDB ids in tmdb_values (one Genre UI)
+    "tmdb_genre",  # Legacy; normalized to genre.tmdb_values
     "year",
     "certification",
     "studio_network",
@@ -130,6 +135,17 @@ def _validate_filter_rule(rule: Any) -> dict[str, Any]:
                     raise RecipeValidationError("rating min_votes must be >= 0")
             except (TypeError, ValueError) as exc:
                 raise RecipeValidationError("rating min_votes must be an integer") from exc
+    # Legacy standalone tmdb_genre -> one Genre rule with tmdb_values.
+    if rule.get("field") == "tmdb_genre":
+        out = dict(rule)
+        out["field"] = "genre"
+        out["tmdb_values"] = [str(v) for v in (rule.get("values") or []) if v is not None and str(v).strip()]
+        out["values"] = []
+        return out
+    if rule.get("field") == "genre" and rule.get("tmdb_values") is not None:
+        out = dict(rule)
+        out["tmdb_values"] = [str(v) for v in (rule.get("tmdb_values") or []) if v is not None and str(v).strip()]
+        return out
     return rule
 
 
@@ -191,17 +207,49 @@ def _normalize_visible_on(raw: Any) -> dict[str, bool]:
     }
 
 
-def validate_definition(definition: dict[str, Any]) -> dict[str, Any]:
-    """Validate and normalize a recipe definition. Raises RecipeValidationError."""
+def _source_is_tmdb_upcoming(source: Any) -> bool:
+    if not isinstance(source, dict):
+        return False
+    stype = str(source.get("type") or "").strip().lower()
+    if stype == "tmdb_upcoming":
+        return True
+    if stype == "tmdb":
+        return str(source.get("subtype") or "").strip().lower() == "upcoming"
+    return False
+
+
+def _definition_is_upcoming_only(definition: Any) -> bool:
+    if not isinstance(definition, dict):
+        return False
+    sources = definition.get("sources") or []
+    return bool(sources) and all(_source_is_tmdb_upcoming(s) for s in sources)
+
+
+def validate_definition(
+    definition: dict[str, Any],
+    *,
+    section_type: str | None = None,
+) -> dict[str, Any]:
+    """Validate and normalize a recipe definition. Raises RecipeValidationError.
+
+    Pass section_type (movie|show) when known so Collection Set release_timing
+    bases are checked against the right library type.
+    """
     if not isinstance(definition, dict):
         raise RecipeValidationError("definition must be an object")
 
+    ignore_lookahead = bool(definition.get("ignore_lookahead"))
+
     if sets_mod.is_collection_set_definition(definition):
         try:
-            set_cfg = sets_mod.validate_collection_set_block(definition.get("collection_set") or {})
+            set_cfg = sets_mod.validate_collection_set_block(
+                definition.get("collection_set") or {},
+                section_type=section_type,
+                ignore_lookahead=ignore_lookahead,
+            )
         except sets_mod.CollectionSetValidationError as exc:
             raise RecipeValidationError(str(exc)) from exc
-        sort = set_cfg.get("sort") or "title"
+        sort = set_cfg.get("sort") or ("popularity" if sets_mod.is_tmdb_category(set_cfg["category"]) else "title")
         if sort not in SORT_OPTIONS:
             raise RecipeValidationError(f"unknown sort option: {sort!r}")
         limit = set_cfg.get("limit")
@@ -209,7 +257,7 @@ def validate_definition(definition: dict[str, Any]) -> dict[str, Any]:
             limit = min(int(limit), MAX_COLLECTION_ITEMS)
             set_cfg["limit"] = limit
         sources = [{"type": "catalog"}]
-        return {
+        out_set: dict[str, Any] = {
             "mode": "collection_set",
             "collection_set": set_cfg,
             "sources": sources,
@@ -219,8 +267,27 @@ def validate_definition(definition: dict[str, Any]) -> dict[str, Any]:
             "sort_provider": None,
             "pins": {"include": [], "exclude": []},
             "adopt_existing": bool(definition.get("adopt_existing")),
+            "ignore_lookahead": ignore_lookahead,
             "visible_on": _normalize_visible_on(definition.get("visible_on")),
         }
+        auto_add = auto_add_mod.normalize_block(definition.get("auto_add"))
+        if auto_add is not None:
+            if not sets_mod.is_tmdb_category(set_cfg["category"]):
+                auto_add = {**auto_add, "enabled": False}
+            elif auto_add["enabled"]:
+                targets = [t for t in (auto_add.get("targets") or []) if isinstance(t, dict)]
+                complete = [
+                    t for t in targets
+                    if t.get("arr_instance_key")
+                    and int(t.get("quality_profile_id") or 0) > 0
+                    and t.get("root_folder_path")
+                ]
+                if not complete:
+                    raise RecipeValidationError(
+                        "Auto Add to Arr needs at least one Arr instance, quality profile, and root folder."
+                    )
+            out_set["auto_add"] = auto_add
+        return out_set
 
     sources = definition.get("sources") or []
     if not isinstance(sources, list) or not sources:
@@ -282,6 +349,32 @@ def validate_definition(definition: dict[str, Any]) -> dict[str, Any]:
                     raise RecipeValidationError("arr_tag source requires a tag_id")
             except (TypeError, ValueError) as exc:
                 raise RecipeValidationError("arr_tag source requires a numeric tag_id") from exc
+        if _source_is_tmdb_upcoming(source):
+            source = dict(source)
+            raw_days = source.get("days")
+            if raw_days is None or str(raw_days).strip() == "":
+                source.pop("days", None)
+            else:
+                try:
+                    days_val = int(raw_days)
+                except (TypeError, ValueError) as exc:
+                    raise RecipeValidationError("upcoming days must be an integer") from exc
+                if days_val < 1 or days_val > 3650:
+                    raise RecipeValidationError("upcoming days must be between 1 and 3650")
+                global_lookahead = tmdb_client.global_upcoming_lookahead_days()
+                if not ignore_lookahead and global_lookahead > 0 and days_val >= global_lookahead:
+                    source.pop("days", None)
+                else:
+                    source["days"] = days_val
+            if section_type == "show":
+                raw_rtype = str(source.get("release_type") or "").strip().lower()
+                if raw_rtype in ("air_date", "premiered"):
+                    source["release_type"] = raw_rtype
+                else:
+                    source.pop("release_type", None)
+            elif section_type == "movie":
+                # Movies derive TMDB with_release_type strictly from global PREFERRED_MOVIE_DATE_TYPE.
+                source.pop("release_type", None)
         normalized_sources.append(source)
 
     filters = _normalize_filters(definition.get("filters"))
@@ -321,7 +414,7 @@ def validate_definition(definition: dict[str, Any]) -> dict[str, Any]:
                 raise RecipeValidationError(f"each pins.{bucket} item needs a tmdb/tvdb/imdb id")
             normalized_pins[bucket].append(entry)
 
-    return {
+    result: dict[str, Any] = {
         "sources": normalized_sources,
         "filters": filters,
         "limit": limit,
@@ -329,8 +422,28 @@ def validate_definition(definition: dict[str, Any]) -> dict[str, Any]:
         "sort_provider": sort_provider,
         "pins": normalized_pins,
         "adopt_existing": bool(definition.get("adopt_existing")),
+        "ignore_lookahead": ignore_lookahead,
         "visible_on": _normalize_visible_on(definition.get("visible_on")),
     }
+
+    # Phase AA: Auto Add to Arr.
+    auto_add = auto_add_mod.normalize_block(definition.get("auto_add"))
+    if auto_add is not None:
+        if auto_add["enabled"]:
+            targets = [t for t in (auto_add.get("targets") or []) if isinstance(t, dict)]
+            complete = [
+                t
+                for t in targets
+                if t.get("arr_instance_key")
+                and int(t.get("quality_profile_id") or 0) > 0
+                and t.get("root_folder_path")
+            ]
+            if not complete:
+                raise RecipeValidationError(
+                    "Auto Add to Arr needs at least one Arr instance, quality profile, and root folder."
+                )
+        result["auto_add"] = auto_add
+    return result
 
 
 def titles_for_conflict_check(
@@ -341,7 +454,7 @@ def titles_for_conflict_check(
 ) -> list[str]:
     """Titles that would be created/synced for conflict detection."""
     if sets_mod.is_collection_set_definition(definition):
-        normalized = validate_definition(definition)
+        normalized = validate_definition(definition, section_type=section_type)
         set_cfg = normalized["collection_set"]
         children = sets_mod.expand_collection_set(set_cfg, section_type)
         return [str(child.get("title") or "").strip() for child in children if child.get("title")]
@@ -352,7 +465,12 @@ def _media_type_for_section(section_type: str) -> str:
     return "movie" if section_type == "movie" else "tv"
 
 
-def _fetch_source_items(source: dict[str, Any], media_type: str) -> list[dict[str, Any]]:
+def _fetch_source_items(
+    source: dict[str, Any],
+    media_type: str,
+    *,
+    ignore_lookahead: bool = False,
+) -> list[dict[str, Any]]:
     """Fetch candidates for one external source block (cached by the underlying clients)."""
     source_type = source.get("type")
     limit = int(source.get("limit") or DEFAULT_SOURCE_LIMIT)
@@ -364,7 +482,15 @@ def _fetch_source_items(source: dict[str, Any], media_type: str) -> list[dict[st
         if subtype == "popular":
             return tmdb_client.fetch_popular(media_type, limit)
         if subtype == "upcoming":
-            return tmdb_client.fetch_upcoming(media_type, limit)
+            return tmdb_client.fetch_upcoming(
+                media_type,
+                limit,
+                region=source.get("region"),
+                original_language=source.get("original_language"),
+                days=source.get("days"),
+                release_type=source.get("release_type"),
+                ignore_lookahead=ignore_lookahead,
+            )
         if subtype == "discover":
             return tmdb_client.fetch_discover(
                 media_type,
@@ -398,17 +524,41 @@ def _fetch_source_items(source: dict[str, Any], media_type: str) -> list[dict[st
         return tmdb_client.fetch_trending(media_type, str(source.get("window") or "week"), limit)
     if source_type == "tmdb_popular":
         return tmdb_client.fetch_popular(media_type, limit)
+    if source_type == "tmdb_top_rated":
+        return tmdb_client.fetch_top_rated(media_type, limit)
     if source_type == "tmdb_upcoming":
-        return tmdb_client.fetch_upcoming(media_type, limit)
+        return tmdb_client.fetch_upcoming(
+            media_type,
+            limit,
+            region=source.get("region"),
+            original_language=source.get("original_language"),
+            days=source.get("days"),
+            release_type=source.get("release_type"),
+            ignore_lookahead=ignore_lookahead,
+        )
     if source_type == "tmdb_discover":
         return tmdb_client.fetch_discover(
             media_type,
             genre_ids=[int(g) for g in (source.get("genre_ids") or [])],
+            company_ids=[int(c) for c in (source.get("company_ids") or [])],
+            network_ids=[int(n) for n in (source.get("network_ids") or [])],
             year_from=source.get("year_from"),
             year_to=source.get("year_to"),
+            primary_release_date_gte=source.get("primary_release_date_gte"),
+            primary_release_date_lte=source.get("primary_release_date_lte"),
+            release_date_gte=source.get("release_date_gte"),
+            release_date_lte=source.get("release_date_lte"),
+            with_release_type=source.get("with_release_type"),
+            first_air_date_gte=source.get("first_air_date_gte"),
+            first_air_date_lte=source.get("first_air_date_lte"),
+            air_date_gte=source.get("air_date_gte"),
+            air_date_lte=source.get("air_date_lte"),
             provider_ids=[int(p) for p in (source.get("provider_ids") or [])],
             watch_region=source.get("watch_region"),
+            region=source.get("region"),
+            original_language=source.get("original_language"),
             min_vote_average=source.get("min_vote_average"),
+            min_vote_count=source.get("min_vote_count"),
             sort_by=source_sort,
             limit=limit,
         )
@@ -479,24 +629,46 @@ def _fetch_source_items(source: dict[str, Any], media_type: str) -> list[dict[st
     return []
 
 
-def _gather_source_candidates(sources: list[dict[str, Any]], media_type: str) -> Optional[list[dict[str, Any]]]:
+def _gather_source_candidates(
+    sources: list[dict[str, Any]],
+    media_type: str,
+    *,
+    tmdb_genre_ids: Optional[list[int]] = None,
+    ignore_lookahead: bool = False,
+) -> Optional[list[dict[str, Any]]]:
     """Union all external source blocks (TMDB / MDBList / Trakt) into one candidate list.
 
     Returns None when the catalog itself is the candidate pool (a catalog block
     present, or no external sources at all). Candidates carry tmdb/imdb/tvdb ids
     so catalog matching can fall back when a TMDB id is missing.
+
+    ``tmdb_genre_ids`` from Refine are merged into Discover ``genre_ids`` so filtering
+    happens server-side when possible.
     """
     candidates: list[dict[str, Any]] = []
     seen: set[str] = set()
     has_external_source = False
     has_catalog_source = False
+    extra_genres = [int(g) for g in (tmdb_genre_ids or []) if g]
 
     for source in sources:
         if source.get("type") == "catalog":
             has_catalog_source = True
             continue
         has_external_source = True
-        items = _fetch_source_items(source, media_type)
+        fetch_source = dict(source)
+        source_type = str(fetch_source.get("type") or "")
+        subtype = str(fetch_source.get("subtype") or "")
+        is_discover = source_type == "tmdb_discover" or (
+            source_type == "tmdb" and subtype == "discover"
+        )
+        if is_discover and extra_genres:
+            merged = [int(g) for g in (fetch_source.get("genre_ids") or []) if g]
+            for gid in extra_genres:
+                if gid not in merged:
+                    merged.append(gid)
+            fetch_source["genre_ids"] = merged
+        items = _fetch_source_items(fetch_source, media_type, ignore_lookahead=ignore_lookahead)
         for item in items:
             key = (
                 f"tmdb:{item.get('tmdb_id')}"
@@ -666,6 +838,65 @@ def _missing_from_arr_items(
         for candidate in kept[:cap]
     ]
     return items, len(kept), prefilter, gaps
+
+
+def _candidate_cut(
+    candidates: Optional[list[dict[str, Any]]],
+    section_type: str,
+    *,
+    filters: Any = None,
+    pins: Any = None,
+    genre_map: Optional[dict[int, str]] = None,
+    cap: int = MISSING_FROM_ARR_CAP,
+    sort: Optional[str] = None,
+    sort_provider: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """Ordered recipe cut (in-catalog or not), capped at ``cap``."""
+    if candidates is None:
+        return []
+    tree = _filters_tree(filters)
+    raw: list[dict[str, Any]] = []
+    for candidate in candidates:
+        if _candidate_excluded_by_pins(candidate, pins):
+            continue
+        raw.append(candidate)
+    kept = [c for c in raw if tree is None or _candidate_node_passes(c, tree, section_type, genre_map or {})]
+    kept = _sort_candidates(kept, sort, sort_provider)
+    return kept[:cap]
+
+
+def _candidate_cut_keys(
+    candidates: Optional[list[dict[str, Any]]],
+    section_type: str,
+    *,
+    filters: Any = None,
+    pins: Any = None,
+    genre_map: Optional[dict[int, str]] = None,
+    cap: int = MISSING_FROM_ARR_CAP,
+    sort: Optional[str] = None,
+    sort_provider: Optional[str] = None,
+) -> list[str]:
+    """Identity keys for the recipe's ordered candidate cut (in-catalog or not)."""
+    cut = _candidate_cut(
+        candidates,
+        section_type,
+        filters=filters,
+        pins=pins,
+        genre_map=genre_map,
+        cap=cap,
+        sort=sort,
+        sort_provider=sort_provider,
+    )
+    return _missing_identity_keys(
+        [
+            {
+                "tmdb_id": c.get("tmdb_id"),
+                "tvdb_id": c.get("tvdb_id"),
+                "imdb_id": c.get("imdb_id"),
+            }
+            for c in cut
+        ]
+    )
 
 
 _ISO639_ENGLISH = {
@@ -895,7 +1126,12 @@ def _missing_filter_gap_labels(tree: Optional[dict[str, Any]], section_type: str
             elif field == "studio_network" and str(node.get("value") or "").strip():
                 label = "Studio / network"
             elif field == "genre" and (node.get("values") or []):
-                label = "Genre"
+                label = "Genre (catalog)"
+            elif field == "genre" and (node.get("tmdb_values") or []):
+                # TMDB ids are available on candidates; not a gap for missing-from-arr.
+                label = None
+            elif field == "tmdb_genre" and (node.get("values") or []):
+                label = None
             elif field == "original_language" and (node.get("values") or []):
                 label = "Original language"
             elif field == "rating":
@@ -949,17 +1185,48 @@ def _candidate_passes_filter(
         return _year_span_matches(start, start, rule)
 
     if field == "genre":
-        values = {str(v).strip().lower() for v in (rule.get("values") or []) if v}
-        if not values:
+        catalog_values = {str(v).strip().lower() for v in (rule.get("values") or []) if v}
+        tmdb_raw = [str(v).strip() for v in (rule.get("tmdb_values") or []) if v is not None and str(v).strip()]
+        want_ids: set[int] = set()
+        want_tmdb_names: set[str] = set()
+        for raw in tmdb_raw:
+            try:
+                want_ids.add(int(raw))
+            except ValueError:
+                want_tmdb_names.add(raw.lower())
+        for gid in want_ids:
+            name = genre_map.get(gid)
+            if name:
+                want_tmdb_names.add(str(name).strip().lower())
+        if not catalog_values and not want_ids and not want_tmdb_names:
             return True
-        genres = _candidate_genre_names(candidate, genre_map)
+        have_ids: set[int] = set()
+        for gid in candidate.get("genre_ids") or []:
+            try:
+                have_ids.add(int(gid))
+            except (TypeError, ValueError):
+                pass
+        have_names = _candidate_genre_names(candidate, genre_map)
+        if not have_ids and not have_names:
+            return True
+        hit = False
+        if catalog_values and (have_names & catalog_values):
+            hit = True
+        if want_ids and (have_ids & want_ids):
+            hit = True
+        if want_tmdb_names and (have_names & want_tmdb_names):
+            hit = True
         if op == "excludes":
-            if not genres:
-                return True
-            return not (genres & values)
-        if not genres:
-            return True
-        return bool(genres & values)
+            return not hit
+        return hit
+
+    if field == "tmdb_genre":
+        return _candidate_passes_filter(
+            candidate,
+            {"field": "genre", "op": op, "values": [], "tmdb_values": rule.get("values") or []},
+            section_type,
+            genre_map,
+        )
 
     if field == "original_language":
         values = {str(v).strip().lower() for v in (rule.get("values") or []) if v}
@@ -1066,6 +1333,66 @@ def _tmdb_genre_map(media_type: str) -> dict[int, str]:
         return {int(g["id"]): str(g.get("name") or "").strip().lower() for g in tmdb_client.fetch_genres(media_type) if g.get("id")}
     except Exception:
         return {}
+
+
+def tmdb_genre_ids_from_filters(filters: Any) -> list[int]:
+    """TMDB genre ids on Genre refine rules (``tmdb_values``) for Discover ``with_genres``."""
+    tree = _filters_tree(filters)
+    if tree is None:
+        return []
+    ids: list[int] = []
+    seen: set[int] = set()
+
+    def add_raw(raw: Any) -> None:
+        try:
+            gid = int(raw)
+        except (TypeError, ValueError):
+            return
+        if gid not in seen:
+            seen.add(gid)
+            ids.append(gid)
+
+    def walk(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        field = node.get("field")
+        if field == "genre":
+            for raw in node.get("tmdb_values") or []:
+                add_raw(raw)
+            return
+        if field == "tmdb_genre":
+            for raw in node.get("values") or []:
+                add_raw(raw)
+            return
+        for child in node.get("children") or []:
+            walk(child)
+
+    walk(tree)
+    return ids
+
+
+def filters_are_library_shaped(filters: Any) -> bool:
+    """True when Refine has rules that need Arr/catalog fields (not TMDB-feed vocabulary)."""
+    tree = _filters_tree(filters)
+    if tree is None:
+        return False
+
+    def walk(node: Any) -> bool:
+        if not isinstance(node, dict):
+            return False
+        if "field" in node:
+            field = str(node.get("field") or "")
+            if field == "tmdb_genre":
+                return False
+            if field == "genre":
+                # Catalog name chips are library-shaped; TMDB-only genre picks are not.
+                catalog_values = [v for v in (node.get("values") or []) if v is not None and str(v).strip()]
+                return bool(catalog_values)
+            return True
+        return any(walk(child) for child in (node.get("children") or []))
+
+    return walk(tree)
+
 
 
 def _missing_identity_key(item: dict[str, Any]) -> Optional[str]:
@@ -1391,13 +1718,34 @@ def _passes_filter(
     op = str(rule.get("op") or "")
 
     if field == "genre":
-        values = {str(v).strip().lower() for v in (rule.get("values") or []) if v}
-        if not values:
+        catalog_values = {str(v).strip().lower() for v in (rule.get("values") or []) if v}
+        tmdb_raw = [str(v).strip() for v in (rule.get("tmdb_values") or []) if v is not None and str(v).strip()]
+        genre_map = _tmdb_genre_map(_media_type_for_section(section_type))
+        want_names = set()
+        for raw in tmdb_raw:
+            try:
+                gid = int(raw)
+            except ValueError:
+                want_names.add(raw.lower())
+                continue
+            name = genre_map.get(gid)
+            if name:
+                want_names.add(str(name).strip().lower())
+        if not catalog_values and not want_names:
             return True
         genres = set(_row_genres(row, section_type))
+        hit = bool(catalog_values and (genres & catalog_values)) or bool(want_names and (genres & want_names))
         if op == "excludes":
-            return not (genres & values)
-        return bool(genres & values)
+            return not hit
+        return hit
+
+    if field == "tmdb_genre":
+        return _passes_filter(
+            row,
+            {"field": "genre", "op": op, "values": [], "tmdb_values": rule.get("values") or []},
+            section_type,
+            air_dates,
+        )
 
     if field == "year":
         start, end = _row_year_span(row, section_type, rule, air_dates)
@@ -1826,16 +2174,33 @@ def _evaluate(
     section_type: str,
     *,
     resolve: bool,
+    candidates_override: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    normalized = validate_definition(definition)
+    normalized = validate_definition(definition, section_type=section_type)
     media_type = _media_type_for_section(section_type)
 
-    candidates = _gather_source_candidates(normalized["sources"], media_type)
+    # Placeholder recipes build the shelf from the membership their Catalog job produced
+    # instead of fetching the source a second time.
+    if candidates_override is not None:
+        candidates = candidates_override
+    else:
+        candidates = _gather_source_candidates(
+            normalized["sources"],
+            media_type,
+            tmdb_genre_ids=tmdb_genre_ids_from_filters(normalized["filters"]),
+            ignore_lookahead=bool(normalized.get("ignore_lookahead")),
+        )
     id_sets = _candidate_id_sets(candidates) if candidates is not None else None
 
     rows = _load_catalog_rows(section_type, id_sets)
     matched_count = len(_dedupe_rows(rows, section_type))
     file_state = _catalog_file_state(rows, section_type)
+    missing_cap = MISSING_FROM_ARR_CAP
+    if normalized.get("limit"):
+        try:
+            missing_cap = max(1, min(int(normalized["limit"]), MISSING_FROM_ARR_CAP))
+        except (TypeError, ValueError):
+            missing_cap = MISSING_FROM_ARR_CAP
     missing_items, missing_count, missing_prefilter, missing_gaps = _missing_from_arr_items(
         candidates,
         rows,
@@ -1843,6 +2208,7 @@ def _evaluate(
         filters=normalized["filters"],
         pins=normalized["pins"],
         genre_map=_tmdb_genre_map(media_type),
+        cap=missing_cap,
         sort=normalized["sort"],
         sort_provider=normalized.get("sort_provider"),
     )
@@ -1948,6 +2314,27 @@ def normalize_section_ids(section_id: int, extra_ids: Any = None) -> list[int]:
     return ids
 
 
+def _row_preview_state(row: Any, section_type: str, state_map: dict[str, str]) -> Optional[str]:
+    tid = getattr(row, "tmdbid", None) or getattr(row, "sonarr_tmdbid", None)
+    vid = getattr(row, "tvdbid", None)
+    imdb = str(getattr(row, "imdbid", None) or "").strip()
+    if tid and f"tmdb:{int(tid)}" in state_map:
+        return state_map[f"tmdb:{int(tid)}"]
+    if section_type == "show" and vid and f"tvdb:{int(vid)}" in state_map:
+        return state_map[f"tvdb:{int(vid)}"]
+    if imdb and f"imdb:{imdb}" in state_map:
+        return state_map[f"imdb:{imdb}"]
+    return None
+
+
+def _row_membership_identity(row: Any, section_type: str) -> Optional[dict[str, Any]]:
+    tid = getattr(row, "tmdbid", None) or getattr(row, "sonarr_tmdbid", None)
+    vid = getattr(row, "tvdbid", None) if section_type == "show" else None
+    if not tid and not vid:
+        return None
+    return {"tmdb_id": tid, "tvdb_id": vid}
+
+
 def preview_definition(
     definition: dict[str, Any],
     section_id: int,
@@ -1955,9 +2342,13 @@ def preview_definition(
     *,
     sample_size: int = PREVIEW_SAMPLE_SIZE,
     extra_section_ids: Any = None,
+    auto_add_active: bool = False,
+    recipe_id: Optional[int] = None,
 ) -> dict[str, Any]:
     """Evaluate a definition without writing to Plex. Returns staged counts + sample items."""
-    normalized = validate_definition(definition)
+    from services.collections.membership import classify_catalog_rows_for_preview
+
+    normalized = validate_definition(definition, section_type=section_type)
     if sets_mod.is_collection_set_definition(normalized):
         return preview_collection_set_definition(
             normalized,
@@ -1965,12 +2356,37 @@ def preview_definition(
             section_type,
             sample_size=sample_size,
             extra_section_ids=extra_section_ids,
+            auto_add_active=auto_add_active,
+            recipe_id=recipe_id,
         )
     section_ids = normalize_section_ids(section_id, extra_section_ids)
     primary = _evaluate(normalized, section_ids[0], section_type, resolve=True)
-    sample_rows = primary["rows"][:sample_size]
+    all_rows = primary["rows"] or []
+    sample_rows = all_rows[:sample_size]
     file_state = primary.get("file_state") or {}
-    sample = [_row_summary(row, section_type, file_state) for row in sample_rows]
+
+    ignore_lookahead = bool(normalized.get("ignore_lookahead"))
+    state_map: dict[str, str] = {}
+    if all_rows:
+        with session_scope() as session:
+            state_map = classify_catalog_rows_for_preview(
+                session,
+                section_type,
+                all_rows,
+                ignore_lookahead=ignore_lookahead,
+                exclude_recipe_id=recipe_id,
+            )
+    outside_lookahead_count = sum(
+        1 for r in all_rows if _row_preview_state(r, section_type, state_map) == "outside_lookahead"
+    )
+
+    sample = []
+    for row in sample_rows:
+        item = _row_summary(row, section_type, file_state)
+        pstate = _row_preview_state(row, section_type, state_map)
+        if pstate:
+            item["preview_state"] = pstate
+        sample.append(item)
     libraries: list[dict[str, Any]] = []
     plex_errors: list[str] = []
     key_groups = _provider_key_groups(sample_rows, section_type)
@@ -2007,6 +2423,7 @@ def preview_definition(
         "plex_error": plex_errors[0] if plex_errors else None,
         "libraries": libraries,
         "sample": sample,
+        "outside_lookahead_count": outside_lookahead_count,
         "missing_from_arr": primary.get("missing_from_arr") or [],
         "missing_from_arr_count": int(primary.get("missing_from_arr_count") or 0),
         "missing_from_arr_prefilter_count": int(primary.get("missing_from_arr_prefilter_count") or 0),
@@ -2100,7 +2517,7 @@ def explain_definition_item(
 
     Stage statuses: "pass" | "fail" | "skip" (not reached after an earlier failure).
     """
-    normalized = validate_definition(definition)
+    normalized = validate_definition(definition, section_type=section_type)
     media_type = _media_type_for_section(section_type)
     target = _item_id_sets(item)
     if not (target["tmdb"] or target["imdb"] or target["tvdb"]):
@@ -2225,7 +2642,11 @@ def explain_definition_item(
         stages.append({"key": "limit", "status": "skip", "detail": None, "checks": []})
         in_selection = False
     else:
-        candidates = _gather_source_candidates(normalized["sources"], media_type)
+        candidates = _gather_source_candidates(
+            normalized["sources"],
+            media_type,
+            tmdb_genre_ids=tmdb_genre_ids_from_filters(normalized["filters"]),
+        )
         id_sets = _candidate_id_sets(candidates) if candidates is not None else None
         rows = _load_catalog_rows(section_type, id_sets)
         full_air_dates = (
@@ -2294,6 +2715,110 @@ def explain_definition_item(
 
 
 
+def _round_robin_unique_missing(
+    per_child_missing: list[list[dict[str, Any]]],
+    section_type: str,
+    *,
+    max_items: int | None = None,
+) -> list[dict[str, Any]]:
+    """Interleave missing titles across Set children (rank #1 from each, then #2, ...) deduplicated by id."""
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    max_len = max((len(items) for items in per_child_missing), default=0)
+    for idx in range(max_len):
+        for items in per_child_missing:
+            if idx >= len(items):
+                continue
+            item = items[idx]
+            key = auto_add_mod._item_key(item, section_type)
+            if not key:
+                key = f"title:{str(item.get('title') or '').strip().lower()}:{item.get('year') or ''}"
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(item)
+            if max_items is not None and len(out) >= max_items:
+                return out
+    return out
+
+
+def _identities_from_cut_keys(cut_keys: list[str]) -> list[dict[str, Any]]:
+    identities: list[dict[str, Any]] = []
+    for key in cut_keys or []:
+        text = str(key or "").strip()
+        if text.startswith("tmdb:"):
+            try:
+                identities.append({"tmdb_id": int(text.split(":", 1)[1])})
+            except ValueError:
+                pass
+        elif text.startswith("tvdb:"):
+            try:
+                identities.append({"tvdb_id": int(text.split(":", 1)[1])})
+            except ValueError:
+                pass
+    return identities
+
+
+def _child_tmdb_cut_and_missing(
+    child_def: dict[str, Any],
+    section_type: str,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Return (cut_keys, missing_in_cut) for one TMDB-backed child definition."""
+    media_type = _media_type_for_section(section_type)
+    normalized = validate_definition(child_def, section_type=section_type)
+    candidates = _gather_source_candidates(
+        normalized["sources"],
+        media_type,
+        tmdb_genre_ids=tmdb_genre_ids_from_filters(normalized["filters"]),
+        ignore_lookahead=bool(normalized.get("ignore_lookahead")),
+    )
+    if not candidates:
+        return [], []
+    limit = normalized.get("limit")
+    cap = min(int(limit), MAX_COLLECTION_ITEMS, MISSING_FROM_ARR_CAP) if limit else MISSING_FROM_ARR_CAP
+    genre_map = _tmdb_genre_map(media_type)
+    cut = _candidate_cut(
+        candidates,
+        section_type,
+        filters=normalized["filters"],
+        pins=normalized["pins"],
+        genre_map=genre_map,
+        cap=cap,
+        sort=normalized["sort"],
+        sort_provider=normalized.get("sort_provider"),
+    )
+    if not cut:
+        return [], []
+    id_sets = _candidate_id_sets(cut)
+    rows = _load_catalog_rows(section_type, id_sets)
+    catalog_ids = _catalog_id_sets(rows, section_type)
+    cut_keys = _missing_identity_keys(
+        [
+            {
+                "tmdb_id": c.get("tmdb_id"),
+                "tvdb_id": c.get("tvdb_id"),
+                "imdb_id": c.get("imdb_id"),
+            }
+            for c in cut
+        ]
+    )
+    missing: list[dict[str, Any]] = []
+    for c in cut:
+        if _candidate_in_catalog(c, catalog_ids):
+            continue
+        missing.append(
+            {
+                "title": c.get("title") or "Untitled",
+                "year": c.get("year"),
+                "tmdb_id": c.get("tmdb_id"),
+                "tvdb_id": c.get("tvdb_id"),
+                "imdb_id": c.get("imdb_id"),
+                "poster": _candidate_poster_url(c),
+            }
+        )
+    return cut_keys, missing
+
+
 def preview_collection_set_definition(
     definition: dict[str, Any],
     section_id: int,
@@ -2301,27 +2826,65 @@ def preview_collection_set_definition(
     *,
     sample_size: int = PREVIEW_SAMPLE_SIZE,
     extra_section_ids: Any = None,
+    auto_add_active: bool = False,
+    recipe_id: Optional[int] = None,
 ) -> dict[str, Any]:
     """Preview a Collection Set across all selected Plex libraries.
 
-    Per child collection we count catalog matches that resolve in each library,
-    plus a deduped unique count (present in ≥1 selected library).
+    Evaluates every expanded child before applying the ``min_items`` Plex gate so
+    TMDB sets still surface ``would_add`` and deduplicated missing totals even when
+    a collection has zero items in Plex yet.
     """
-    normalized = validate_definition(definition)
-    set_cfg = normalized["collection_set"]
-    set_cfg = sets_mod.validate_collection_set_block(set_cfg, section_type=section_type)
+    from services.collections.membership import classify_catalog_rows_for_preview
+
+    normalized = validate_definition(definition, section_type=section_type)
+    ignore_lookahead = bool(normalized.get("ignore_lookahead"))
+    set_cfg = sets_mod.validate_collection_set_block(
+        normalized["collection_set"],
+        section_type=section_type,
+        ignore_lookahead=ignore_lookahead,
+    )
     section_ids = normalize_section_ids(section_id, extra_section_ids)
-    children = sets_mod.expand_collection_set(set_cfg, section_type)
+    children = sets_mod.expand_collection_set(
+        set_cfg, section_type, ignore_lookahead=ignore_lookahead
+    )
     min_items = int(set_cfg.get("min_items") or 0)
+    is_tmdb_set = sets_mod.is_tmdb_category(set_cfg["category"])
+    use_auto_add = is_tmdb_set and (auto_add_active or auto_add_mod.auto_add_enabled(normalized))
 
     collections: list[dict[str, Any]] = []
     catalog_total = 0
     unique_total = 0
+    built_count = 0
+    outside_lookahead_unique: set[Any] = set()
     per_library_totals: dict[int, int] = {sid: 0 for sid in section_ids}
     plex_error: str | None = None
     sample: list[dict[str, Any]] = []
+    per_child_missing: list[list[dict[str, Any]]] = []
 
+    coming_soon_off = (not ignore_lookahead) and tmdb_client.global_upcoming_lookahead_days() == 0
     for child in children:
+        if coming_soon_off and _definition_is_upcoming_only(child["definition"]):
+            collections.append(
+                {
+                    "value": child["value_label"],
+                    "value_id": child.get("value_id"),
+                    "title": child["title"],
+                    "source": "tmdb",
+                    "selected": 0,
+                    "matched_in_catalog": 0,
+                    "after_filters": 0,
+                    "in_target_library": 0,
+                    "by_library": {str(sid): 0 for sid in section_ids},
+                    "missing_from_arr_count": 0,
+                    "outside_lookahead_count": 0,
+                    "would_add": 0,
+                    "skipped": "coming_soon_disabled",
+                    "min_items": min_items,
+                    "definition": child["definition"],
+                }
+            )
+            continue
         # Catalog selection is library-agnostic; membership is checked per section.
         outcome = _evaluate(child["definition"], section_ids[0], section_type, resolve=False)
         rows = outcome.get("rows") or []
@@ -2339,29 +2902,68 @@ def preview_collection_set_definition(
                 mask = [False] * len(key_groups)
             lib_count = sum(1 for hit in mask if hit)
             by_library[str(sid)] = lib_count
-            per_library_totals[sid] = per_library_totals.get(sid, 0) + lib_count
+            if lib_count > 0:
+                per_library_totals[sid] = per_library_totals.get(sid, 0) + lib_count
             for index, hit in enumerate(mask):
                 if hit:
                     present_any[index] = True
 
         unique_count = sum(1 for hit in present_any if hit)
-        if unique_count < min_items:
-            continue
+        below_min = unique_count < min_items
 
-        catalog_total += catalog_count
-        unique_total += unique_count
+        child_missing: list[dict[str, Any]] = []
+        child_cut_count = int(outcome["after_filters"] or 0)
+        child_cut_ids: list[dict[str, Any]] = []
+        if is_tmdb_set:
+            cut_keys, child_missing = _child_tmdb_cut_and_missing(
+                child["definition"], section_type
+            )
+            child_cut_ids = _identities_from_cut_keys(cut_keys)
+            child_cut_count = len(cut_keys)
+            per_child_missing.append(child_missing)
+
+        child_state_map: dict[str, str] = {}
+        if rows:
+            with session_scope() as session:
+                child_state_map = classify_catalog_rows_for_preview(
+                    session,
+                    section_type,
+                    rows,
+                    ignore_lookahead=ignore_lookahead,
+                    exclude_recipe_id=recipe_id,
+                    cut_identities=child_cut_ids or None,
+                )
+        child_outside = 0
+        for r in rows:
+            if _row_preview_state(r, section_type, child_state_map) == "outside_lookahead":
+                child_outside += 1
+                outside_lookahead_unique.add(_row_identity(r, section_type))
+
+        if not below_min:
+            built_count += 1
+            catalog_total += catalog_count
+            unique_total += unique_count
+
         collections.append(
             {
                 "value": child["value_label"],
+                "value_id": child.get("value_id"),
                 "title": child["title"],
+                "source": "tmdb" if is_tmdb_set else ("arr_tag" if set_cfg["category"] == "tag" else "library"),
                 "selected": unique_count,
                 "matched_in_catalog": outcome["matched_in_catalog"],
-                "after_filters": outcome["after_filters"],
+                "after_filters": child_cut_count,
                 "in_target_library": unique_count,
                 "by_library": by_library,
+                "missing_from_arr_count": len(child_missing),
+                "outside_lookahead_count": child_outside,
+                "would_add": len(child_missing) if use_auto_add else 0,
+                "skipped": "below_min" if below_min else None,
+                "min_items": min_items,
+                "definition": child["definition"],
             }
         )
-        if len(sample) < sample_size and rows:
+        if not below_min and len(sample) < sample_size and rows:
             file_state = outcome.get("file_state") or {}
             for row_index, row in enumerate(rows):
                 if len(sample) >= sample_size:
@@ -2369,9 +2971,15 @@ def preview_collection_set_definition(
                 if row_index < len(present_any) and not present_any[row_index]:
                     continue
                 summary = _row_summary(row, section_type, file_state)
+                pstate = _row_preview_state(row, section_type, child_state_map)
+                if pstate:
+                    summary["preview_state"] = pstate
                 summary["set_value"] = child["value_label"]
                 summary["set_title"] = child["title"]
                 sample.append(summary)
+
+    unique_missing = _round_robin_unique_missing(per_child_missing, section_type) if is_tmdb_set else []
+    would_add_total = min(len(unique_missing), auto_add_mod.MAX_BATCH) if use_auto_add else 0
 
     libraries_payload = [
         {
@@ -2388,6 +2996,9 @@ def preview_collection_set_definition(
         "set_dimension": set_cfg["category"],  # legacy alias
         "set_collections": collections,
         "set_collection_count": len(collections),
+        "set_built_count": built_count,
+        "would_add_total": would_add_total,
+        "outside_lookahead_count": len(outside_lookahead_unique),
         "tmdb_candidates": None,
         "matched_in_catalog": catalog_total,
         "after_filters": catalog_total,
@@ -2399,9 +3010,9 @@ def preview_collection_set_definition(
         "plex_error": plex_error,
         "libraries": libraries_payload,
         "sample": sample,
-        "missing_from_arr": [],
-        "missing_from_arr_count": 0,
-        "missing_from_arr_prefilter_count": 0,
+        "missing_from_arr": unique_missing[:MISSING_FROM_ARR_CAP],
+        "missing_from_arr_count": len(unique_missing),
+        "missing_from_arr_prefilter_count": len(unique_missing),
         "missing_from_arr_filter_gaps": [],
     }
 
@@ -2415,14 +3026,74 @@ def run_collection_set_recipe(
     recipe_name: str,
     previous_summary: Optional[dict[str, Any]],
     plex_collection_keys: Optional[dict[str, Any]] = None,
+    post_mat_followup: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Fan out one Collection Set into N Plex collections and sync each."""
-    normalized = validate_definition(definition)
-    set_cfg = sets_mod.validate_collection_set_block(
-        normalized["collection_set"], section_type=section_type
+    from services.collections.membership import (
+        materialize_exempt_cut_titles,
+        sync_recipe_memberships,
     )
-    children = sets_mod.expand_collection_set(set_cfg, section_type)
+
+    normalized = validate_definition(definition, section_type=section_type)
+    ignore_lookahead = bool(normalized.get("ignore_lookahead"))
+    set_cfg = sets_mod.validate_collection_set_block(
+        normalized["collection_set"],
+        section_type=section_type,
+        ignore_lookahead=ignore_lookahead,
+    )
+    children = sets_mod.expand_collection_set(
+        set_cfg, section_type, ignore_lookahead=ignore_lookahead
+    )
     min_items = int(set_cfg.get("min_items") or 0)
+    is_tmdb_set = sets_mod.is_tmdb_category(set_cfg["category"])
+    use_auto_add = is_tmdb_set and auto_add_mod.auto_add_enabled(normalized)
+
+    coming_soon_off = (not ignore_lookahead) and tmdb_client.global_upcoming_lookahead_days() == 0
+    paused_upcoming_children = (
+        [c for c in children if _definition_is_upcoming_only(c["definition"])]
+        if coming_soon_off
+        else []
+    )
+    active_children = (
+        [c for c in children if not _definition_is_upcoming_only(c["definition"])]
+        if paused_upcoming_children
+        else children
+    )
+    paused_upcoming_titles = {str(c.get("title") or "") for c in paused_upcoming_children if c.get("title")}
+
+    if paused_upcoming_children and not active_children:
+        paused_auto_add = (
+            auto_add_mod.run_job(
+                recipe_id=recipe_id,
+                definition=normalized,
+                section_type=section_type,
+                missing_items=[],
+                cut_keys=[],
+                previous_summary=previous_summary,
+                paused=True,
+            )
+            if use_auto_add
+            else None
+        )
+        paused_summary: dict[str, Any] = {
+            "status": "paused",
+            "reason": "coming_soon_disabled",
+            "mode": "collection_set",
+            "collection_set": {
+                "category": set_cfg["category"],
+                "collection_count": 0,
+                "paused_upcoming_count": len(paused_upcoming_children),
+                "collections": [],
+                "removed_titles": [],
+            },
+        }
+        if paused_auto_add is not None:
+            paused_summary["auto_add"] = paused_auto_add
+        logger.info(
+            f"Collections set #{recipe_id} ({recipe_name}) paused: Coming Soon lookahead is off",
+            extra={"emoji_type": "info"},
+        )
+        return paused_summary
 
     active_titles_by_section: dict[str, list[str]] = {str(sid): [] for sid in section_ids}
     keys_map: dict[str, Any] = dict(plex_collection_keys or {})
@@ -2436,8 +3107,78 @@ def run_collection_set_recipe(
     unresolved_total = 0
     removed_titles: list[str] = []
 
+    # Step 1: Collect TMDB cuts & deduplicated missing items BEFORE min_items Plex gate.
+    auto_add_summary: Optional[dict[str, Any]] = None
+    unique_missing: list[dict[str, Any]] = []
+    union_identities: list[dict[str, Any]] = []
+    if is_tmdb_set:
+        union_cut_keys: list[str] = []
+        seen_cut: set[str] = set()
+        per_child_missing: list[list[dict[str, Any]]] = []
+        for child in active_children:
+            c_keys, c_missing = _child_tmdb_cut_and_missing(child["definition"], section_type)
+            for k in c_keys:
+                if k not in seen_cut:
+                    seen_cut.add(k)
+                    union_cut_keys.append(k)
+            union_identities.extend(_identities_from_cut_keys(c_keys))
+            per_child_missing.append(c_missing)
+        unique_missing = _round_robin_unique_missing(per_child_missing, section_type)
+        if use_auto_add:
+            missing_for_add = unique_missing[: auto_add_mod.MAX_BATCH]
+            try:
+                auto_add_mod.validate_enabled_block(
+                    auto_add_mod.block_from_definition(normalized) or {},
+                    section_type=section_type,
+                )
+                auto_add_summary = auto_add_mod.run_job(
+                    recipe_id=recipe_id,
+                    definition=normalized,
+                    section_type=section_type,
+                    missing_items=missing_for_add,
+                    cut_keys=union_cut_keys,
+                    previous_summary=previous_summary,
+                    paused=False,
+                    skip_prune=bool(paused_upcoming_children),
+                )
+            except auto_add_mod.AutoAddConfigError as exc:
+                raise RecipeValidationError(str(exc)) from exc
+    else:
+        for child in active_children:
+            base = _evaluate(child["definition"], section_ids[0], section_type, resolve=False)
+            for row in base.get("rows") or []:
+                ident = _row_membership_identity(row, section_type)
+                if ident:
+                    union_identities.append(ident)
+
+    # Step 1b: Sync lookahead-exemption memberships and immediately materialize exempt Arr titles.
+    aa_block = auto_add_mod.block_from_definition(normalized)
+    prune_days = int(aa_block.get("prune_days") or 0) if (aa_block and aa_block.get("enabled")) else 0
+    hold_grace = bool(paused_upcoming_children) or bool(
+        isinstance(auto_add_summary, dict) and auto_add_summary.get("fetch_untrusted")
+    )
+    with session_scope() as session:
+        sync_recipe_memberships(
+            session,
+            recipe_id=recipe_id,
+            media_type=section_type,
+            active_identities=union_identities,
+            prune_days=prune_days,
+            ignore_lookahead=ignore_lookahead,
+            hold_grace=hold_grace,
+        )
+        session.commit()
+    mat_result: Optional[dict[str, Any]] = None
+    if ignore_lookahead and union_identities:
+        mat_result = materialize_exempt_cut_titles(
+            section_type,
+            active_identities=union_identities,
+            recipe_name=recipe_name,
+        )
+
+    # Step 2: Apply min_items Plex gate for building collections.
     evaluated: list[dict[str, Any]] = []
-    for child in children:
+    for child in active_children:
         base = _evaluate(child["definition"], section_ids[0], section_type, resolve=False)
         if int(base["selected"] or 0) < min_items:
             continue
@@ -2445,7 +3186,8 @@ def run_collection_set_recipe(
 
     for sid in section_ids:
         previous = set(sets_mod.previous_managed_titles(set_cfg, previous_summary, sid))
-        current_titles: set[str] = set()
+        # Keep existing paused Upcoming collections untouched when Coming Soon is off.
+        current_titles: set[str] = set(previous & paused_upcoming_titles)
         for child in evaluated:
             title = child["title"]
             value_label = str(child.get("value_label") or child.get("value") or "")
@@ -2520,17 +3262,23 @@ def run_collection_set_recipe(
                     "min_items": set_cfg.get("min_items"),
                     "instance_key": set_cfg.get("instance_key"),
                     "release_basis": set_cfg.get("release_basis"),
+                    "region": set_cfg.get("region"),
+                    "original_language": set_cfg.get("original_language"),
+                    "upcoming_days": set_cfg.get("upcoming_days"),
+                    "upcoming_release_type": set_cfg.get("upcoming_release_type"),
                     "managed_by_section": active_titles_by_section,
                 }
             )
             stored["mode"] = "collection_set"
             stored["collection_set"] = stored_set
+            stored["ignore_lookahead"] = ignore_lookahead
             stored["sources"] = [{"type": "catalog"}]
             recipe.definition = stored
             recipe.plex_collection_keys = keys_map
             session.commit()
 
-    summary = {
+    missing_keys = _missing_identity_keys(unique_missing) if unique_missing else []
+    summary: dict[str, Any] = {
         "status": "ok",
         "mode": "collection_set",
         "tmdb_candidates": None,
@@ -2541,9 +3289,9 @@ def run_collection_set_recipe(
         "selected": selected_total,
         "in_target_library": in_library_total,
         "unresolved": unresolved_total,
-        "missing_from_arr_count": 0,
-        "missing_from_arr_new": None,
-        "missing_from_arr_keys": [],
+        "missing_from_arr_count": len(unique_missing),
+        "missing_from_arr_new": _new_missing_count(missing_keys, previous_summary) if unique_missing else None,
+        "missing_from_arr_keys": missing_keys,
         "synced": {
             "added": synced_added,
             "removed": synced_removed,
@@ -2558,6 +3306,20 @@ def run_collection_set_recipe(
             "removed_titles": removed_titles,
         },
     }
+    if auto_add_summary is not None:
+        summary["auto_add"] = auto_add_summary
+    if (
+        post_mat_followup is not None
+        and isinstance(mat_result, dict)
+        and int(mat_result.get("created") or 0) > 0
+        and unresolved_total > 0
+        and mat_result.get("expected_provider_key_groups")
+        and mat_result.get("since_epoch") is not None
+    ):
+        post_mat_followup["expected_provider_key_groups"] = list(
+            mat_result["expected_provider_key_groups"]
+        )
+        post_mat_followup["since_epoch"] = int(mat_result["since_epoch"])
     logger.info(
         f"Collections: set {recipe_name!r} synced "
         f"(category={set_cfg['category']}, collections={len(evaluated)}, "
@@ -2568,8 +3330,167 @@ def run_collection_set_recipe(
     return summary
 
 
-def run_recipe(recipe_id: int) -> dict[str, Any]:
+_POST_MAT_INITIAL_DELAY_SECONDS = 3.0
+_POST_MAT_POLL_INTERVAL_SECONDS = 4.0
+_POST_MAT_MAX_WAIT_SECONDS = 75.0
+_post_mat_waiters_lock = threading.Lock()
+_post_mat_waiters: dict[int, threading.Event] = {}
+
+
+def _cancel_post_materialization_waiter(recipe_id: int) -> None:
+    """Cancel any pending post-materialization follow-up waiter for ``recipe_id``."""
+    with _post_mat_waiters_lock:
+        ev = _post_mat_waiters.pop(int(recipe_id), None)
+    if ev is not None:
+        ev.set()
+
+
+def _count_matched_provider_groups(groups: list[list[str]], found_keys: set[str]) -> int:
+    matched = 0
+    for group in groups:
+        if any(k in found_keys for k in group):
+            matched += 1
+    return matched
+
+
+def _run_post_materialization_followup_loop(
+    recipe_id: int,
+    *,
+    section_ids: list[int],
+    section_type: str,
+    expected_provider_key_groups: list[list[str]],
+    since_epoch: int,
+    recipe_name: str,
+    cancel_event: threading.Event,
+) -> str:
+    """Wait until Plex indexes newly created placeholders (via addedAt>=), then re-sync once."""
+    started = time.monotonic()
+    total_expected = len(expected_provider_key_groups)
+    if total_expected <= 0 or not section_ids:
+        return "noop"
+
+    if cancel_event.wait(_POST_MAT_INITIAL_DELAY_SECONDS):
+        return "cancelled"
+
+    deadline = started + _POST_MAT_MAX_WAIT_SECONDS
+    best_found = 0
+    try:
+        while not cancel_event.is_set():
+            all_sections_complete = True
+            for sid in section_ids:
+                try:
+                    found_keys = plex_collections.find_provider_keys_added_since(
+                        int(sid), section_type, int(since_epoch)
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        f"Collections: post-materialization Plex poll failed recipe={recipe_id} section={sid}: {exc}",
+                        extra={"emoji_type": "debug"},
+                    )
+                    all_sections_complete = False
+                    continue
+                matched = _count_matched_provider_groups(expected_provider_key_groups, found_keys)
+                if matched > best_found:
+                    best_found = matched
+                if matched < total_expected:
+                    all_sections_complete = False
+
+            if all_sections_complete:
+                break
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if cancel_event.wait(min(_POST_MAT_POLL_INTERVAL_SECONDS, remaining)):
+                return "cancelled"
+    finally:
+        with _post_mat_waiters_lock:
+            if _post_mat_waiters.get(int(recipe_id)) is cancel_event:
+                _post_mat_waiters.pop(int(recipe_id), None)
+
+    if cancel_event.is_set():
+        return "cancelled"
+
+    elapsed = time.monotonic() - started
+    if best_found > 0:
+        logger.info(
+            f"Collections: post-materialization follow-up sync for {recipe_name!r} "
+            f"(recipe={recipe_id}, visible={best_found}/{total_expected}, elapsed={elapsed:.1f}s)",
+            extra={"emoji_type": "info"},
+        )
+        try:
+            run_recipe(int(recipe_id), allow_post_materialization_followup=False)
+            return "synced"
+        except Exception as exc:
+            logger.warning(
+                f"Collections: post-materialization follow-up sync failed for {recipe_name!r} (recipe={recipe_id}): {exc}",
+                extra={"emoji_type": "warning"},
+            )
+            return "error"
+
+    logger.info(
+        f"Collections: post-materialization follow-up for {recipe_name!r} "
+        f"(recipe={recipe_id}) timed out after {elapsed:.1f}s with 0/{total_expected} "
+        f"new items visible in Plex; next sync will pick them up",
+        extra={"emoji_type": "info"},
+    )
+    return "timeout"
+
+
+def _schedule_post_materialization_followup(
+    recipe_id: int,
+    *,
+    section_ids: list[int],
+    section_type: str,
+    expected_provider_key_groups: list[list[str]],
+    since_epoch: int,
+    recipe_name: str,
+) -> None:
+    """Spawn a deduplicated background waiter that re-syncs once Plex scans new placeholders."""
+    cancel_event = threading.Event()
+    with _post_mat_waiters_lock:
+        prev = _post_mat_waiters.get(int(recipe_id))
+        if prev is not None:
+            prev.set()
+        _post_mat_waiters[int(recipe_id)] = cancel_event
+
+    logger.info(
+        f"Collections: waiting for Plex to index {len(expected_provider_key_groups)} new placeholder(s) "
+        f"before follow-up sync of {recipe_name!r} (recipe={recipe_id})",
+        extra={"emoji_type": "info"},
+    )
+    t = threading.Thread(
+        target=_run_post_materialization_followup_loop,
+        args=(int(recipe_id),),
+        kwargs={
+            "section_ids": [int(s) for s in section_ids],
+            "section_type": str(section_type),
+            "expected_provider_key_groups": list(expected_provider_key_groups),
+            "since_epoch": int(since_epoch),
+            "recipe_name": str(recipe_name),
+            "cancel_event": cancel_event,
+        },
+        name=f"collection-post-mat-{int(recipe_id)}",
+        daemon=True,
+    )
+    t.start()
+
+
+def run_recipe(
+    recipe_id: int,
+    *,
+    allow_post_materialization_followup: bool = True,
+) -> dict[str, Any]:
     """Execute one recipe end-to-end and persist its run summary."""
+    _cancel_post_materialization_waiter(int(recipe_id))
+    # Clear stale Plex section listing/index caches at the start of every recipe run so a new
+    # Run now or scheduled run always sees recently scanned items, while sub-collections inside
+    # a single Collection Set run still share one fresh section listing.
+    try:
+        plex_collections.invalidate_plex_collection_caches()
+    except Exception:
+        pass
+
     with session_scope() as session:
         recipe = session.query(CollectionRecipe).filter(CollectionRecipe.id == recipe_id).first()
         if recipe is None:
@@ -2591,6 +3512,7 @@ def run_recipe(recipe_id: int) -> dict[str, Any]:
         return _apply_inactive_window(recipe_id)
 
     summary: dict[str, Any]
+    post_mat_followup: dict[str, Any] = {}
     try:
         if not section_ids:
             raise RecipeValidationError("recipe has no Plex libraries")
@@ -2603,9 +3525,157 @@ def run_recipe(recipe_id: int) -> dict[str, Any]:
                 recipe_name=recipe_name,
                 previous_summary=previous_summary,
                 plex_collection_keys=keys_map,
+                post_mat_followup=post_mat_followup,
+            )
+        elif (
+            not bool(definition.get("ignore_lookahead"))
+            and tmdb_client.global_upcoming_lookahead_days() == 0
+            and _definition_is_upcoming_only(definition)
+        ):
+            use_auto_add = auto_add_mod.auto_add_enabled(definition)
+            paused_auto_add = (
+                auto_add_mod.run_job(
+                    recipe_id=recipe_id,
+                    definition=definition,
+                    section_type=section_type,
+                    missing_items=[],
+                    cut_keys=[],
+                    previous_summary=previous_summary,
+                    paused=True,
+                )
+                if use_auto_add
+                else None
+            )
+            summary = {
+                "status": "paused",
+                "reason": "coming_soon_disabled",
+            }
+            if paused_auto_add is not None:
+                summary["auto_add"] = paused_auto_add
+            logger.info(
+                f"Collections recipe #{recipe_id} ({recipe_name}) paused: Coming Soon lookahead is off",
+                extra={"emoji_type": "info"},
             )
         else:
-            primary = _evaluate(definition, section_ids[0], section_type, resolve=True)
+            from services.collections.membership import (
+                materialize_exempt_cut_titles,
+                sync_recipe_memberships,
+            )
+
+            placeholders_summary: Optional[dict[str, Any]] = None
+            auto_add_summary: Optional[dict[str, Any]] = None
+            candidates_override: Optional[list[dict[str, Any]]] = None
+            normalized = validate_definition(definition, section_type=section_type)
+            ignore_lookahead = bool(normalized.get("ignore_lookahead"))
+            use_auto_add = auto_add_mod.auto_add_enabled(normalized)
+            media_type = _media_type_for_section(section_type)
+            external_candidates = _gather_source_candidates(
+                normalized["sources"],
+                media_type,
+                tmdb_genre_ids=tmdb_genre_ids_from_filters(normalized["filters"]),
+                ignore_lookahead=ignore_lookahead,
+            )
+            if external_candidates is not None:
+                candidates_override = external_candidates
+
+            # Build active cut identities for lookahead-exemption membership before materializing.
+            active_identities: list[dict[str, Any]] = []
+            cut_keys: list[str] = []
+            if external_candidates is not None:
+                limit = normalized.get("limit")
+                cap = min(int(limit), MAX_COLLECTION_ITEMS) if limit else MISSING_FROM_ARR_CAP
+                genre_map = _tmdb_genre_map(media_type)
+                cut_items = _candidate_cut(
+                    external_candidates,
+                    section_type,
+                    filters=normalized["filters"],
+                    pins=normalized["pins"],
+                    genre_map=genre_map,
+                    cap=cap,
+                    sort=normalized["sort"],
+                    sort_provider=normalized.get("sort_provider"),
+                )
+                active_identities = [
+                    {
+                        "tmdb_id": c.get("tmdb_id"),
+                        "tvdb_id": c.get("tvdb_id"),
+                        "imdb_id": c.get("imdb_id"),
+                    }
+                    for c in cut_items
+                ]
+                cut_keys = _missing_identity_keys(active_identities)
+            else:
+                pre_eval = _evaluate(
+                    normalized,
+                    section_ids[0],
+                    section_type,
+                    resolve=False,
+                    candidates_override=candidates_override,
+                )
+                for row in pre_eval.get("rows") or []:
+                    ident = _row_membership_identity(row, section_type)
+                    if ident:
+                        active_identities.append(ident)
+
+            if use_auto_add:
+                pre_primary = _evaluate(
+                    normalized,
+                    section_ids[0],
+                    section_type,
+                    resolve=False,
+                    candidates_override=candidates_override,
+                )
+                limit = normalized.get("limit")
+                cap = min(int(limit), MAX_COLLECTION_ITEMS) if limit else MISSING_FROM_ARR_CAP
+                missing_for_add = list(pre_primary.get("missing_from_arr") or [])[: min(cap, auto_add_mod.MAX_BATCH)]
+                try:
+                    auto_add_mod.validate_enabled_block(
+                        auto_add_mod.block_from_definition(normalized) or {},
+                        section_type=section_type,
+                    )
+                    auto_add_summary = auto_add_mod.run_job(
+                        recipe_id=recipe_id,
+                        definition=normalized,
+                        section_type=section_type,
+                        missing_items=missing_for_add,
+                        cut_keys=cut_keys,
+                        previous_summary=previous_summary,
+                        paused=False,
+                    )
+                except auto_add_mod.AutoAddConfigError as exc:
+                    raise RecipeValidationError(str(exc)) from exc
+
+            aa_block = auto_add_mod.block_from_definition(normalized)
+            prune_days = int(aa_block.get("prune_days") or 0) if (aa_block and aa_block.get("enabled")) else 0
+            hold_grace = bool(
+                isinstance(auto_add_summary, dict) and auto_add_summary.get("fetch_untrusted")
+            )
+            with session_scope() as session:
+                sync_recipe_memberships(
+                    session,
+                    recipe_id=recipe_id,
+                    media_type=section_type,
+                    active_identities=active_identities,
+                    prune_days=prune_days,
+                    ignore_lookahead=ignore_lookahead,
+                    hold_grace=hold_grace,
+                )
+                session.commit()
+            mat_result: Optional[dict[str, Any]] = None
+            if ignore_lookahead and active_identities:
+                mat_result = materialize_exempt_cut_titles(
+                    section_type,
+                    active_identities=active_identities,
+                    recipe_name=recipe_name,
+                )
+
+            primary = _evaluate(
+                normalized,
+                section_ids[0],
+                section_type,
+                resolve=True,
+                candidates_override=candidates_override,
+            )
             libraries: list[dict[str, Any]] = []
             synced_added = 0
             synced_removed = 0
@@ -2614,7 +3684,17 @@ def run_recipe(recipe_id: int) -> dict[str, Any]:
             in_library_total = 0
             unresolved_total = 0
             for sid in section_ids:
-                outcome = primary if sid == section_ids[0] else _evaluate(definition, sid, section_type, resolve=True)
+                outcome = (
+                    primary
+                    if sid == section_ids[0]
+                    else _evaluate(
+                        definition,
+                        sid,
+                        section_type,
+                        resolve=True,
+                        candidates_override=candidates_override,
+                    )
+                )
                 if outcome["plex_error"]:
                     raise plex_collections.PlexCollectionsError(outcome["plex_error"])
                 known_key = plex_collections.lookup_stored_key(keys_map, sid, collection_title)
@@ -2670,6 +3750,28 @@ def run_recipe(recipe_id: int) -> dict[str, Any]:
                 },
                 "libraries": libraries,
             }
+            if auto_add_summary is not None:
+                summary["auto_add"] = auto_add_summary
+            if placeholders_summary is not None:
+                summary["placeholders"] = placeholders_summary
+                logger.info(
+                    f"Collections: recipe {recipe_name!r} placeholders "
+                    f"(created={placeholders_summary.get('created', 0)}, "
+                    f"removed={placeholders_summary.get('removed', 0)}, "
+                    f"members={placeholders_summary.get('members', 0)})",
+                    extra={"emoji_type": "info"},
+                )
+            if (
+                isinstance(mat_result, dict)
+                and int(mat_result.get("created") or 0) > 0
+                and unresolved_total > 0
+                and mat_result.get("expected_provider_key_groups")
+                and mat_result.get("since_epoch") is not None
+            ):
+                post_mat_followup["expected_provider_key_groups"] = list(
+                    mat_result["expected_provider_key_groups"]
+                )
+                post_mat_followup["since_epoch"] = int(mat_result["since_epoch"])
             logger.info(
                 f"Collections: recipe {recipe_name!r} synced "
                 f"(selected={primary['selected']}, libraries={len(section_ids)}, "
@@ -2696,6 +3798,21 @@ def run_recipe(recipe_id: int) -> dict[str, Any]:
             if summary.get("status") == "ok" and not sets_mod.is_collection_set_definition(definition):
                 recipe.plex_collection_keys = keys_map
             session.commit()
+
+    if (
+        allow_post_materialization_followup
+        and summary.get("status") == "ok"
+        and post_mat_followup.get("expected_provider_key_groups")
+        and post_mat_followup.get("since_epoch") is not None
+    ):
+        _schedule_post_materialization_followup(
+            recipe_id,
+            section_ids=section_ids,
+            section_type=section_type,
+            expected_provider_key_groups=list(post_mat_followup["expected_provider_key_groups"]),
+            since_epoch=int(post_mat_followup["since_epoch"]),
+            recipe_name=recipe_name,
+        )
 
     return summary
 

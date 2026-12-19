@@ -118,6 +118,7 @@ import {
 import { useLibraryShelves } from "./library/useLibraryShelves";
 import { ConfirmModal } from "./ConfirmModal";
 import { CollectionsPanel } from "./collections/CollectionsPanel";
+import { OrderingNext } from "./collections/next/OrderingNext";
 import DummyMediaSettings from "./DummyMediaSettings";
 import PosterLayoutDesigner from "./settings/PosterLayoutDesigner";
 import { useActivityTasks } from "./activity/useActivityTasks";
@@ -1089,6 +1090,7 @@ export function App() {
   }, [titleSearch]);
 
   const currentTab = getTabFromPath(location.pathname);
+  const collectionsSubPage = getCollectionsSubPage(location.pathname);
   const libraryListShelf = getLibraryListShelf(location.pathname);
   const libraryShelfKey = getLibraryShelfKey(location.pathname);
   const currentTabRef = useRef(currentTab);
@@ -1365,6 +1367,7 @@ export function App() {
   );
   const combinedSettingsDirty = hasUnsavedChanges || statusMessagesMeta.dirty;
   const [collectionsDraftDirty, setCollectionsDraftDirty] = useState(false);
+  const [collectionsExitToken, setCollectionsExitToken] = useState(0);
   const [leaveConfirm, setLeaveConfirm] = useState<null | {
     path: string;
     kind: "settings" | "recipe";
@@ -1966,10 +1969,15 @@ export function App() {
       setLeaveConfirm({ path, kind: "settings" });
       return false;
     }
-    const stayingOnCollections = currentTab === "collections" && path.startsWith("/collections");
-    if (collectionsDraftDirty && currentTab === "collections" && !stayingOnCollections) {
-      setLeaveConfirm({ path, kind: "recipe" });
-      return false;
+    // Recipe/set editor is a draft on the Collections page. Switching tabs, going to Ordering,
+    // or clicking Collections in the sidebar to return to the list should confirm first.
+    if (collectionsDraftDirty) {
+      const current = (location.pathname.replace(/\/$/, "") || "/");
+      const next = (path.replace(/\/$/, "") || "/");
+      if (next !== current || next === COLLECTIONS_RECIPES_PATH) {
+        setLeaveConfirm({ path, kind: "recipe" });
+        return false;
+      }
     }
     setMobileNavOpen(false);
     navigate(path);
@@ -2290,8 +2298,22 @@ export function App() {
     }
 
     if (currentTab === "collections") {
+      // Option A nav: Collections sidebar is the next Recipes list; Ordering is a drill-in.
+      if (collectionsSubPage === "ordering") {
+        return (
+          <OrderingNext
+            key="ordering"
+            accent={{ hex: brandAccent.hex, icon: brandAccent.icon }}
+            themeMode={themeMode}
+            onOpenPlexSettings={() => tryNavigate("/settings/media-integrations")}
+            onBack={() => tryNavigate(COLLECTIONS_RECIPES_PATH)}
+            onOpenRecipes={() => tryNavigate(COLLECTIONS_RECIPES_PATH)}
+          />
+        );
+      }
       return (
         <CollectionsPanel
+          key="recipes"
           accent={{ hex: brandAccent.hex, icon: brandAccent.icon }}
           themeMode={themeMode}
           libraryItems={allLibraryItems}
@@ -2299,7 +2321,10 @@ export function App() {
           onEnsureLibrary={ensureLibraryLoaded}
           onOpenPlexSettings={() => tryNavigate("/settings/media-integrations")}
           onOpenOptionalApis={() => tryNavigate("/settings/optional-apis")}
+          onOpenOrdering={() => tryNavigate(COLLECTIONS_ORDERING_PATH)}
+          useNextUi
           onDraftDirty={setCollectionsDraftDirty}
+          exitEditorToken={collectionsExitToken}
           clockFormat={fieldValues.UI_CLOCK_FORMAT ?? settingsPayload?.sections
             ?.flatMap((s) => s.fields)
             .find((f) => f.key === "UI_CLOCK_FORMAT")?.value}
@@ -3120,11 +3145,17 @@ export function App() {
                         path === "/settings" &&
                         (Boolean(integrationsStatus?.settings_has_failure) ||
                           arrInstancesHaveMissingApiKey(fieldValues));
-                      return isActive(path) ? (
+                      const navTarget =
+                        path === "/settings"
+                          ? firstSettingsPath
+                          : path === "/collections"
+                            ? COLLECTIONS_RECIPES_PATH
+                            : path;
+                      const navButton = isActive(path) ? (
                         <button
                           key={path}
                           type="button"
-                          onClick={() => tryNavigate(path === "/settings" ? firstSettingsPath : path)}
+                          onClick={() => tryNavigate(navTarget)}
                           className={navActiveClass + (!sidebarExpanded ? " relative" : "")}
                           title={label}
                         >
@@ -3165,7 +3196,7 @@ export function App() {
                         <button
                           key={path}
                           type="button"
-                          onClick={() => tryNavigate(path === "/settings" ? firstSettingsPath : path)}
+                          onClick={() => tryNavigate(navTarget)}
                           className={navInactiveClass + (!sidebarExpanded ? " relative" : "")}
                           title={label}
                         >
@@ -3203,6 +3234,7 @@ export function App() {
                           ) : null}
                         </button>
                       );
+                      return <Fragment key={path}>{navButton}</Fragment>;
                     })}
                   </>
                 );
@@ -3651,6 +3683,9 @@ export function App() {
               setLeaveConfirm(null);
               if (kind === "recipe") {
                 setCollectionsDraftDirty(false);
+                if ((path.replace(/\/$/, "") || "/") === COLLECTIONS_RECIPES_PATH) {
+                  setCollectionsExitToken((n) => n + 1);
+                }
               } else {
                 // Discard draft field values back to the last saved baseline so
                 // returning to Settings does not keep removals/edits that were never saved.
@@ -15929,6 +15964,24 @@ function getActivitySubPage(pathname: string): ActivitySubPage {
   if (rest === "/watchlist" || rest.startsWith("/watchlist/")) return "watchlist";
   if (rest === "/operations" || rest.startsWith("/operations/")) return "operations";
   return "placeholders";
+}
+
+const COLLECTIONS_RECIPES_PATH = "/collections";
+const COLLECTIONS_ORDERING_PATH = "/collections/ordering";
+
+function getCollectionsSubPage(pathname: string): "recipes" | "ordering" {
+  const p = pathname.replace(/\/$/, "") || "/";
+  const rest = p.slice("/collections".length) || "/";
+  // Next Recipes/Ordering are the Collections UI. Legacy /collections/next/* still maps here.
+  if (
+    rest === "/ordering" ||
+    rest.startsWith("/ordering/") ||
+    rest === "/next/ordering" ||
+    rest.startsWith("/next/ordering/")
+  ) {
+    return "ordering";
+  }
+  return "recipes";
 }
 
 function getTabFromPath(pathname: string): DashboardTab {

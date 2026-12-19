@@ -360,7 +360,7 @@ export interface MovieDetailResponse {
   force_placeholder?: boolean;
   block_placeholder?: boolean;
   force_placeholder_despite_sibling?: boolean;
-  placeholder_policy_source?: "manual" | "tag" | null;
+  placeholder_policy_source?: "manual" | "tag" | "auto_add" | null;
   policy_tag_control?: PolicyTagControl | null;
   has_file: boolean;
   has_placeholder: boolean;
@@ -493,7 +493,7 @@ export interface SeriesDetailResponse {
   block_placeholder?: boolean;
   /** Current TV placeholder density setting (episode | season | series). */
   tv_placeholder_density?: "episode" | "season" | "series" | string | null;
-  placeholder_policy_source?: "manual" | "tag" | null;
+  placeholder_policy_source?: "manual" | "tag" | "auto_add" | null;
   policy_tag_control?: PolicyTagControl | null;
   first_aired?: string | null;
   last_aired_date?: string | null;
@@ -783,9 +783,15 @@ export interface CollectionSourceBlock {
   subtype?: string;
   /** trakt chart period for watched/played/collected */
   period?: string;
-  /** tautulli */
-  days?: number;
+  /** tautulli / tmdb upcoming lookahead window in days */
+  days?: number | null;
   minimum_plays?: number;
+  /** tmdb upcoming: release type (theater|digital|physical|all for movies; air_date|premiered for TV) */
+  release_type?: string | null;
+  /** tmdb upcoming/discover: optional ISO 3166-1 release region */
+  region?: string | null;
+  /** tmdb upcoming/discover: optional ISO 639-1 original language */
+  original_language?: string | null;
   /** arr_tag */
   instance_key?: string;
   tag_id?: number | null;
@@ -795,6 +801,8 @@ export interface CollectionSourceBlock {
 
 export type CollectionFilterField =
   | "genre"
+  /** @deprecated Legacy; normalized to genre.tmdb_values on save/load. */
+  | "tmdb_genre"
   | "year"
   | "certification"
   | "studio_network"
@@ -829,7 +837,10 @@ export interface CollectionFilterBlock {
   op?: string;
   value?: string | number | boolean | null;
   value_to?: number | null;
+  /** Genre: catalog/Arr genre names. Other multi-value fields: their chip keys. */
   values?: string[];
+  /** Genre only: TMDB genre ids as strings (TV dual-list / movie unified list). */
+  tmdb_values?: string[];
   /** release_window: TV air-date mode or movie release type. year: premiere vs was-airing-during. */
   basis?: CollectionReleaseWindowBasis | CollectionYearBasis | null;
   /** rating only (movies): which Radarr ratings.* key to use. */
@@ -865,10 +876,20 @@ export interface CollectionPins {
   exclude?: CollectionPinnedItem[];
 }
 
+export type CollectionSetCategory =
+  | "genre"
+  | "decade"
+  | "content_rating"
+  | "tag"
+  | "release_timing"
+  | "tmdb_charts"
+  | "tmdb_genre"
+  | "tmdb_studio";
+
 export interface CollectionSetConfig {
-  category: "genre" | "decade" | "content_rating" | "tag" | "release_timing";
+  category: CollectionSetCategory;
   /** @deprecated Legacy alias; prefer category. Still accepted when loading older recipes. */
-  dimension?: "genre" | "decade" | "content_rating" | "tag" | "release_timing";
+  dimension?: CollectionSetCategory;
   selection_mode: "all" | "include" | "exclude";
   values: string[];
   title_pattern: string;
@@ -879,6 +900,14 @@ export interface CollectionSetConfig {
   instance_key?: string | null;
   /** release_timing: which release date to use (theater/digital/physical or TV premiere modes). */
   release_basis?: string | null;
+  /** TMDB categories: optional ISO 3166-1 release region (e.g. "US"). Null/empty = all regions. */
+  region?: string | null;
+  /** TMDB categories: optional ISO 639-1 original language (e.g. "en"). Null/empty = all languages. */
+  original_language?: string | null;
+  /** tmdb_charts Upcoming: lookahead window in days override (null = follow global Coming Soon lookahead). */
+  upcoming_days?: number | null;
+  /** tmdb_charts Upcoming (TV only): air_date | premiered. Movies follow global PREFERRED_MOVIE_DATE_TYPE. */
+  upcoming_release_type?: string | null;
   /** Titles previously synced per Plex section id (server-managed). */
   managed_by_section?: Record<string, string[]>;
 }
@@ -909,12 +938,91 @@ export interface CollectionDefinition {
    * title (per library) instead of refusing. Membership then follows the recipe.
    */
   adopt_existing?: boolean;
+  /**
+   * When true, titles on this collection bypass the global Coming Soon lookahead window
+   * during placeholder determination (still respecting Never and monitored suppression),
+   * and Upcoming window days are no longer capped to the global lookahead.
+   */
+  ignore_lookahead?: boolean;
   /** Promote the collection as a Plex hub row (Plex Pass). Defaults all off. */
   visible_on?: CollectionVisibleOn | null;
+  /**
+   * @deprecated Phase U1 sourced stubs. Prefer ``auto_add``. Kept for legacy recipes on this branch.
+   */
+  placeholders?: CollectionPlaceholders | null;
+  /** Auto Add missing titles from the recipe cut to Arr, with prune. */
+  auto_add?: CollectionAutoAdd | null;
+}
+
+/** One Arr destination for Auto Add. */
+export interface CollectionAutoAddTarget {
+  arr_instance_key: string;
+  quality_profile_id: number;
+  root_folder_path: string;
+}
+
+/** Recipe Auto Add to Arr (Phase AA). */
+export interface CollectionAutoAdd {
+  enabled: boolean;
+  /** One or more Arr instances to add missing titles to. */
+  targets: CollectionAutoAddTarget[];
+  /**
+   * @deprecated Prefer ``targets``. Still accepted on load for single-target recipes.
+   */
+  arr_instance_key?: string;
+  /** @deprecated Prefer ``targets``. */
+  quality_profile_id?: number;
+  /** @deprecated Prefer ``targets``. */
+  root_folder_path?: string;
+  /** Days a title must be off the cut before prune (1 to 90). */
+  prune_days: number;
+  /** remove = delete Arr row; never = set placeholder policy to Never (auto-restores on re-entry) and keep the Arr row. */
+  prune_mode?: "remove" | "never";
+  /** Optional Arr tag override; default placeholdarr-auto-{recipeId}. */
+  arr_tag?: string;
+}
+
+/** @deprecated Sourced placeholder settings (demoted; use CollectionAutoAdd). */
+export interface CollectionPlaceholders {
+  enabled: boolean;
+  /** Where a played or kept placeholder is added (play-to-add target). */
+  arr_instance_key: string;
+  quality_profile_id: number;
+  root_folder_path: string;
+  /** Days a title must be off the list before its placeholder is removed (1 to 90). */
+  prune_days: number;
+  /** Create placeholders for future titles even outside the Coming Soon lookahead window. */
+  ignore_lookahead?: boolean;
+}
+
+/** Counts from the last placeholder sync for a recipe. */
+export interface CollectionPlaceholderRunSummary {
+  skipped?: "disabled";
+  created?: number;
+  revived?: number;
+  removed?: number;
+  pruned_members?: number;
+  members?: number;
+  covered_by_arr?: number;
+  not_stubbed?: number;
+}
+
+export interface CollectionAutoAddRunSummary {
+  skipped?: "disabled" | "paused";
+  added?: number;
+  add_errors?: number;
+  restored?: number;
+  pruned?: number;
+  soft_never?: number;
+  prune_skipped?: number;
+  members?: Record<string, unknown>;
+  tag?: string;
+  prune_mode?: string;
+  cut_count?: number;
 }
 
 export interface CollectionRunSummary {
-  status: "ok" | "error" | "cleared" | "removed" | "skipped" | "dormant";
+  status: "ok" | "error" | "cleared" | "removed" | "skipped" | "dormant" | "paused";
   mode?: "collection_set" | string;
   error?: string;
   reason?: string;
@@ -934,6 +1042,8 @@ export interface CollectionRunSummary {
   missing_from_arr_new?: number | null;
   missing_from_arr_keys?: string[];
   synced?: { added: number; removed: number; total: number; created: boolean };
+  placeholders?: CollectionPlaceholderRunSummary;
+  auto_add?: CollectionAutoAddRunSummary;
   libraries?: CollectionLibrarySyncSummary[];
   collection_set?: {
     category?: string;
@@ -1010,6 +1120,11 @@ export interface CollectionTmdbMeta {
   genres: { id: number; name: string }[];
   providers: { id: number; name: string; priority?: number | null }[];
   regions: { code: string; name: string }[];
+  studios?: { id: number; name: string }[];
+  calendar_lookahead_days?: number;
+  default_upcoming_days?: number;
+  preferred_movie_date_type?: "inCinemas" | "digitalRelease" | "physicalRelease" | string;
+  preferred_movie_release_label?: string;
 }
 
 export interface CollectionBuilderMeta {
@@ -1118,6 +1233,8 @@ export interface CollectionPreviewSampleItem {
   has_file?: boolean;
   has_placeholder?: boolean;
   file_state?: "file" | "placeholder" | "mixed" | "none";
+  /** Dry-run determination state for honest preview badges. */
+  preview_state?: CollectionLineupState;
   in_libraries?: number[];
 }
 
@@ -1130,19 +1247,34 @@ export interface CollectionMissingFromArrItem {
   poster: string | null;
 }
 
+export interface CollectionPreviewSetRow {
+  value: string;
+  value_id?: string | null;
+  title: string;
+  source?: string;
+  selected: number;
+  matched_in_catalog?: number;
+  after_filters?: number;
+  in_target_library?: number | null;
+  by_library?: Record<string, number>;
+  missing_from_arr_count?: number;
+  outside_lookahead_count?: number;
+  would_add?: number;
+  skipped?: "below_min" | string | null;
+  min_items?: number;
+  definition?: CollectionDefinition;
+}
+
 export interface CollectionPreviewResponse {
   mode?: "collection_set" | string;
   set_category?: string;
   /** @deprecated Prefer set_category. */
   set_dimension?: string;
-  set_collections?: {
-    value: string;
-    title: string;
-    selected: number;
-    in_target_library?: number | null;
-    by_library?: Record<string, number>;
-  }[];
+  set_collections?: CollectionPreviewSetRow[];
   set_collection_count?: number;
+  set_built_count?: number;
+  would_add_total?: number;
+  outside_lookahead_count?: number;
   tmdb_candidates: number | null;
   matched_in_catalog: number;
   after_filters: number;
@@ -1158,6 +1290,39 @@ export interface CollectionPreviewResponse {
   missing_from_arr_count?: number;
   missing_from_arr_prefilter_count?: number;
   missing_from_arr_filter_gaps?: string[];
+  /** Create placeholders / Auto Add on: the ranked top N and what the next sync does with each title. */
+  lineup?: CollectionLineupItem[];
+  lineup_summary?: Partial<Record<CollectionLineupState, number>>;
+  /** Which feature produced ``lineup`` (dock copy differs). */
+  lineup_mode?: "placeholders" | "auto_add";
+  /** Why the placeholder / Auto Add lineup could not be built (the shelf preview still renders). */
+  placeholders_notice?: string;
+}
+
+export type CollectionLineupState =
+  | "in_library"
+  | "in_plex"
+  | "queued"
+  | "outside_lookahead"
+  | "suppressed"
+  | "never"
+  | "arr"
+  | "sourced"
+  | "pending"
+  | "leaving"
+  | "skipped";
+
+export interface CollectionLineupItem {
+  rank: number | null;
+  tmdb_id: number | null;
+  title: string;
+  year?: number | null;
+  poster?: string | null;
+  state: CollectionLineupState;
+  /** dismissed, no_year, or outside_lookahead when state is skipped. */
+  reason?: string | null;
+  /** Plex sections that already hold this title. Null when Plex could not be read. */
+  in_libraries?: number[] | null;
 }
 
 export interface CollectionArrAddInstanceOptions {
