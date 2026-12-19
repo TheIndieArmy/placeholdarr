@@ -1521,6 +1521,126 @@ def test_post_materialization_followup_loop_verifies_plex_and_syncs_once(monkeyp
     assert synced == []
 
 
+def test_tv_preview_classifier_and_materializer_use_valid_orm_columns(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from services.collections import membership
+    from services.source_of_truth import determiner, materializer
+
+    # 1. TV classify_catalog_rows_for_preview: exercises Placeholder.has_placeholder (not is_active).
+    class _FakePreviewQuery:
+        def __init__(self, entities):
+            self.entities = entities
+
+        def filter(self, *args, **kwargs):
+            return self
+
+        def join(self, *args, **kwargs):
+            return self
+
+        def order_by(self, *args, **kwargs):
+            return self
+
+        def distinct(self):
+            return self
+
+        def all(self):
+            names = [getattr(e, "__name__", getattr(e, "key", str(e))) for e in self.entities]
+            if names == ["Season"]:
+                return [SimpleNamespace(id=10, series_id=1, season_number=1)]
+            if names == ["Episode"]:
+                return [
+                    SimpleNamespace(
+                        id=100,
+                        season_id=10,
+                        episode_number=1,
+                        has_file=False,
+                        has_placeholder=False,
+                        block_placeholder=False,
+                        is_deleted=False,
+                        air_date=None,
+                    )
+                ]
+            if names == ["series_id"]:
+                return [(1,)]
+            return []
+
+    class _FakePreviewSession:
+        def query(self, *entities):
+            return _FakePreviewQuery(entities)
+
+    monkeypatch.setattr(
+        membership,
+        "load_lookahead_exempt_sets",
+        lambda session, **kw: membership.LookaheadExemptSets(),
+    )
+    series_row = SimpleNamespace(
+        id=1, tvdbid=463433, sonarr_tmdbid=290856, imdbid=None, block_placeholder=False
+    )
+    states = membership.classify_catalog_rows_for_preview(
+        _FakePreviewSession(), "show", [series_row], ignore_lookahead=False
+    )
+    assert states["tvdb:463433"] == "in_plex"
+
+    # 2. TV materialize_exempt_cut_titles: exercises Placeholder.has_placeholder + Season.series_id join.
+    class _FakeMatQuery:
+        def __init__(self, entities):
+            self.entities = entities
+            self.joined = False
+
+        def join(self, *args, **kwargs):
+            self.joined = True
+            return self
+
+        def filter(self, *args, **kwargs):
+            return self
+
+        def distinct(self):
+            return self
+
+        def all(self):
+            keys = [getattr(e, "key", str(e)) for e in self.entities]
+            if keys == ["id", "tvdbid", "sonarr_tmdbid"]:
+                return [(1, 463433, 290856)]
+            if keys == ["series_id"]:
+                return []
+            if keys == ["id", "series_id"]:
+                assert self.joined is True
+                return [(100, 1)]
+            return []
+
+    class _FakeMatSession:
+        def query(self, *entities):
+            return _FakeMatQuery(entities)
+
+    @contextmanager
+    def _fake_scope():
+        yield _FakeMatSession()
+
+    class _FakeExemptSets(membership.LookaheadExemptSets):
+        def next_unaired_episode_ids_for_series(self, session, series_ids, *, now_date=None):
+            return {100}
+
+    monkeypatch.setattr("services.postgres.db.session_scope", _fake_scope)
+    monkeypatch.setattr(membership, "load_lookahead_exempt_sets", lambda s: _FakeExemptSets())
+    monkeypatch.setattr(determiner, "run_determination_for_entities", lambda **kw: {})
+    monkeypatch.setattr(materializer, "run_materialization_for_entities", lambda **kw: {"created": 1})
+    monkeypatch.setattr(
+        "services.media_servers.plex_collections.invalidate_plex_collection_caches",
+        lambda: None,
+    )
+
+    out = membership.materialize_exempt_cut_titles(
+        section_type="show",
+        active_identities=[{"tvdb_id": 463433, "tmdb_id": 290856}],
+        recipe_name="TV Test",
+    )
+    assert out["episodes"] == 1
+    assert out["created"] == 1
+    assert out["expected_provider_key_groups"] == [["tvdb:463433", "tmdb:290856"]]
+
+
+
 
 
 
