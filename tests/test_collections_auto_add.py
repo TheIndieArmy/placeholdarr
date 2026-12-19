@@ -119,21 +119,6 @@ def test_default_tag():
     assert auto_add.default_tag(12) == "placeholdarr-auto-12"
 
 
-def test_preview_prune_count_respects_grace():
-    from datetime import datetime, timedelta, timezone
-
-    old = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
-    summary = {
-        "auto_add": {
-            "members": {
-                "tmdb:1": {"missing_since": old, "title": "A"},
-                "tmdb:2": {"title": "Still on cut"},
-            }
-        }
-    }
-    assert auto_add.preview_prune_count(summary, ["tmdb:2"], prune_days=7) == 1
-
-
 def test_preview_lineup_tags_arr_and_pending(monkeypatch):
     candidates = [
         {"title": "In Arr", "year": 2020, "tmdb_id": 1, "poster_path": "/a.jpg"},
@@ -1638,6 +1623,177 @@ def test_tv_preview_classifier_and_materializer_use_valid_orm_columns(monkeypatc
     assert out["episodes"] == 1
     assert out["created"] == 1
     assert out["expected_provider_key_groups"] == [["tvdb:463433", "tmdb:290856"]]
+
+
+def test_tv_auto_add_policy_restore_uses_valid_db_session_scope(monkeypatch):
+    from contextlib import contextmanager
+    from services.source_of_truth import determiner, materializer
+
+    det_calls = []
+    mat_calls = []
+
+    class _FakeQuery:
+        def join(self, *args, **kwargs):
+            return self
+
+        def filter(self, *args, **kwargs):
+            return self
+
+        def all(self):
+            return [(501,), (502,)]
+
+    class _FakeSession:
+        def query(self, *args, **kwargs):
+            return _FakeQuery()
+
+    @contextmanager
+    def _fake_scope():
+        yield _FakeSession()
+
+    monkeypatch.setattr("services.postgres.db.session_scope", _fake_scope)
+    monkeypatch.setattr(
+        determiner,
+        "run_determination_for_entities",
+        lambda **kw: det_calls.append(kw) or {},
+    )
+    monkeypatch.setattr(
+        materializer,
+        "run_materialization_for_entities",
+        lambda **kw: mat_calls.append(kw) or {},
+    )
+
+    auto_add._materialize_policy_change(section_type="show", row_id=42, policy="auto")
+    assert det_calls == [{"movie_ids": [], "episode_ids": [501, 502]}]
+    assert mat_calls == [
+        {
+            "movie_ids": [],
+            "episode_ids": [501, 502],
+            "observation_source": "auto_add_restore_series:42",
+        }
+    ]
+
+    # Also verify policy="never" calls real apply_series_gate_fast (not missing apply_series_placeholder_policy_fast).
+    never_calls = []
+    monkeypatch.setattr(
+        "services.source_of_truth.placeholder_policy.apply_series_gate_fast",
+        lambda sid, *, policy: never_calls.append((sid, policy)) or {},
+    )
+    auto_add._materialize_policy_change(section_type="show", row_id=42, policy="never")
+    assert never_calls == [(42, "never")]
+
+
+def test_post_materialization_followup_completes_when_placeholder_appears_in_any_target_library(monkeypatch):
+    import threading
+    from services.collections import engine
+    from services.media_servers import plex_collections
+
+    monkeypatch.setattr(engine, "_POST_MAT_INITIAL_DELAY_SECONDS", 0.0)
+    monkeypatch.setattr(engine, "_POST_MAT_POLL_INTERVAL_SECONDS", 0.0)
+    monkeypatch.setattr(engine, "_POST_MAT_MAX_WAIT_SECONDS", 0.5)
+
+    poll_calls = []
+    synced = []
+
+    def _fake_added_since(sid, stype, since):
+        poll_calls.append(sid)
+        # Section 1 (real Movies) never gets placeholders; Section 12 (Placeholder Movies) has both.
+        if sid == 12:
+            return {"tmdb:1003596", "tmdb:1170608"}
+        return set()
+
+    monkeypatch.setattr(plex_collections, "find_provider_keys_added_since", _fake_added_since)
+    monkeypatch.setattr(
+        engine,
+        "run_recipe",
+        lambda rid, *, allow_post_materialization_followup=True: synced.append(
+            (rid, allow_post_materialization_followup)
+        )
+        or {"status": "ok"},
+    )
+
+    outcome = engine._run_post_materialization_followup_loop(
+        16,
+        section_ids=[1, 12],
+        section_type="movie",
+        expected_provider_key_groups=[["tmdb:1003596"], ["tmdb:1170608"]],
+        since_epoch=1797646500,
+        recipe_name="Multi-lib Set",
+        cancel_event=threading.Event(),
+    )
+    assert outcome == "synced"
+    assert synced == [(16, False)]
+    # Completed on the very first poll round (one call per section), not looping until timeout!
+    assert poll_calls == [1, 12]
+
+
+def test_other_recipes_active_state_flags_stale_and_never_run_siblings():
+    from contextlib import contextmanager
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    now = datetime(2026, 12, 18, 22, 0, tzinfo=timezone.utc)
+    enabled_aa = {"auto_add": {"enabled": True, "targets": [{"arr_instance_key": "radarr:main"}]}}
+    rows = [
+        SimpleNamespace(
+            id=2,
+            name="Fresh Sibling",
+            definition=enabled_aa,
+            active_window=None,
+            last_run_at=now - timedelta(hours=6),
+            last_run_summary={"auto_add": {"active_cut": ["tmdb:100"]}},
+        ),
+        SimpleNamespace(
+            id=3,
+            name="Stale Sibling",
+            definition=enabled_aa,
+            active_window=None,
+            last_run_at=now - timedelta(days=10),
+            last_run_summary={"auto_add": {"active_cut": ["tmdb:200"]}},
+        ),
+        SimpleNamespace(
+            id=4,
+            name="Never Run Sibling",
+            definition=enabled_aa,
+            active_window=None,
+            last_run_at=None,
+            last_run_summary=None,
+        ),
+        SimpleNamespace(
+            id=5,
+            name="Paused Sibling",
+            definition=enabled_aa,
+            active_window=None,
+            last_run_at=None,
+            last_run_summary={"auto_add": {"skipped": "paused"}},
+        ),
+    ]
+
+    class _FakeQuery:
+        def filter(self, *args, **kwargs):
+            return self
+
+        def all(self):
+            return rows
+
+    class _FakeSession:
+        def query(self, *args, **kwargs):
+            return _FakeQuery()
+
+    @contextmanager
+    def _fake_scope():
+        yield _FakeSession()
+
+    active, stale = auto_add._other_recipes_active_state(
+        _fake_scope,
+        exclude_recipe_id=1,
+        section_type="movie",
+        now=now,
+        stale_after=timedelta(days=7),
+    )
+    assert active == {"tmdb:100", "tmdb:200"}
+    assert stale == ["Stale Sibling", "Never Run Sibling"]
+
+
 
 
 

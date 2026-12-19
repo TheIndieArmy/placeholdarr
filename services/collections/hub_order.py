@@ -418,15 +418,18 @@ def apply_hub_row_order(
         return {"ok": False, "error": f"Could not list managed hubs: {exc}"}
 
     by_title = {}
+    by_title_ci = {}
     for hub in managed:
         name = str(getattr(hub, "title", "") or "").strip()
         if name:
             by_title[name] = hub
+            by_title_ci.setdefault(name.casefold(), hub)
 
     identifiers: list[str] = []
     missing: list[str] = []
     for title in titles:
-        hub = by_title.get(title)
+        clean = str(title or "").strip()
+        hub = by_title.get(clean) or by_title_ci.get(clean.casefold())
         if hub is None:
             missing.append(title)
             continue
