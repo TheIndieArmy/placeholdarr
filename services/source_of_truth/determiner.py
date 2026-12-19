@@ -295,6 +295,20 @@ def _apply_force_placeholder(
     return DETERMINATION_NEEDS
 
 
+def _exempt_episode_ids_for_series_ids(session, exempt_sets, series_ids, *, now_date: date) -> set[int]:
+    """Return next-unaired episode ids for series in ``series_ids`` exempt from lookahead."""
+    if exempt_sets is None or exempt_sets.is_empty() or not series_ids:
+        return set()
+    sids = sorted({int(s) for s in series_ids if s is not None})
+    if not sids:
+        return set()
+    series_rows = session.query(Series).filter(Series.id.in_(sids)).all()
+    exempt_sids = [int(s.id) for s in series_rows if exempt_sets.is_series_exempt(s)]
+    if not exempt_sids:
+        return set()
+    return exempt_sets.next_unaired_episode_ids_for_series(session, exempt_sids, now_date=now_date)
+
+
 def _resolve_movie_determination(
     session,
     movie: Movie,
@@ -302,6 +316,7 @@ def _resolve_movie_determination(
     placeholders_enabled: bool,
     lookahead_days: int,
     now_date: date,
+    lookahead_exempt: bool = False,
 ) -> tuple[str, bool]:
     """Return (determination_value, path_drift_detected)."""
     has_placeholder = bool(getattr(movie, 'has_placeholder', False))
@@ -316,6 +331,7 @@ def _resolve_movie_determination(
         lookahead_days=lookahead_days,
         placeholders_enabled=placeholders_enabled,
         now_date=now_date,
+        lookahead_exempt=lookahead_exempt,
     )
     if _movie_placeholder_path_drifts(movie):
         return DETERMINATION_OBSOLETE, True
@@ -407,6 +423,7 @@ def _resolve_episode_determination(
     for_density_rollup: bool = False,
     series_row: Series | None = None,
     stats: dict | None = None,
+    lookahead_exempt: bool = False,
 ) -> tuple[str, bool]:
     from services.source_of_truth.placeholder_policy import (
         policy_flag_view,
@@ -455,6 +472,7 @@ def _resolve_episode_determination(
         lookahead_days=lookahead_days,
         placeholders_enabled=placeholders_enabled,
         now_date=now_date,
+        lookahead_exempt=lookahead_exempt,
     )
     if not for_density_rollup and _episode_placeholder_path_drifts(session, episode):
         return DETERMINATION_OBSOLETE, True
@@ -543,6 +561,7 @@ def episode_contributes_to_density_stub(
     episode_order_meta: tuple[int, int, int] | None = None,
     series_max_known_order_within_horizon: dict[int, tuple[int, int]] | None = None,
     series_policy: str | None = None,
+    lookahead_exempt: bool = False,
 ) -> bool:
     """True when this episode would need a placeholder under episode density."""
     value, _ = _resolve_episode_determination(
@@ -555,6 +574,7 @@ def episode_contributes_to_density_stub(
         series_max_known_order_within_horizon=series_max_known_order_within_horizon,
         series_policy=series_policy,
         for_density_rollup=True,
+        lookahead_exempt=lookahead_exempt,
     )
     return value == DETERMINATION_NEEDS
 
@@ -974,6 +994,7 @@ def _compute_determination(
     lookahead_days: int | None = None,
     placeholders_enabled: bool | None = None,
     now_date: date | None = None,
+    lookahead_exempt: bool = False,
 ) -> str:
     """Return canonical determination from content flags.
 
@@ -990,7 +1011,7 @@ def _compute_determination(
     # Coming Soon disabled (placeholders_enabled False, normally CALENDAR_LOOKAHEAD_DAYS=0)
     # must still suppress futures. Do not skip this guard when disabled; that used to
     # create placeholders for every missing future title (#189).
-    if lookahead_days is not None and not has_file and not is_deleted:
+    if not lookahead_exempt and lookahead_days is not None and not has_file and not is_deleted:
         effective_now = now_date or local_today()
         lookahead = int(lookahead_days)
         if placeholders_enabled is False:
@@ -1120,7 +1141,10 @@ def run_determination_pass(*, on_progress=None) -> dict:
                 f"(skipped_tombstone={stats['movies_skipped_tombstone']})",
                 extra={'emoji_type': 'info'},
             )
+            from services.collections.membership import load_lookahead_exempt_sets
             from services.task_run_cancel import maybe_check_active_cancel
+
+            exempt_sets = load_lookahead_exempt_sets(session)
 
             for idx, movie in enumerate(movies, start=1):
                 maybe_check_active_cancel(idx)
@@ -1130,6 +1154,7 @@ def run_determination_pass(*, on_progress=None) -> dict:
                     placeholders_enabled=placeholders_enabled,
                     lookahead_days=lookahead_days,
                     now_date=now_date,
+                    lookahead_exempt=exempt_sets.is_movie_exempt(movie),
                 )
                 if path_drift:
                     stats['path_drift_movies'] += 1
@@ -1215,6 +1240,9 @@ def run_determination_pass(*, on_progress=None) -> dict:
                 prev = series_max_known_order_within_horizon.get(sid)
                 if prev is None or order > prev:
                     series_max_known_order_within_horizon[sid] = order
+            exempt_episode_ids = _exempt_episode_ids_for_series_ids(
+                session, exempt_sets, series_ids, now_date=now_date
+            )
             session.expunge_all()
 
             last_log_episodes[0] = time.monotonic()
@@ -1293,6 +1321,7 @@ def run_determination_pass(*, on_progress=None) -> dict:
                         series_max_known_order_within_horizon=series_max_known_order_within_horizon,
                         series_policy=series_pol,
                         stats=stats,
+                        lookahead_exempt=int(episode.id) in exempt_episode_ids,
                     )
                     if path_drift:
                         stats['path_drift_episodes'] += 1
@@ -1486,7 +1515,10 @@ def run_determination_for_entities_in_session(
             extra={'emoji_type': 'info'},
         )
 
+    from services.collections.membership import load_lookahead_exempt_sets
     from services.task_run_cancel import maybe_check_active_cancel
+
+    exempt_sets = load_lookahead_exempt_sets(session)
 
     for idx, movie in enumerate(movies, start=1):
         maybe_check_active_cancel(idx)
@@ -1496,6 +1528,7 @@ def run_determination_for_entities_in_session(
             placeholders_enabled=placeholders_enabled,
             lookahead_days=lookahead_days,
             now_date=now_date,
+            lookahead_exempt=exempt_sets.is_movie_exempt(movie),
         )
         if path_drift:
             stats['path_drift_movies'] += 1
@@ -1577,6 +1610,10 @@ def run_determination_for_entities_in_session(
         if prev is None or order > prev:
             series_max_known_order_within_horizon[sid] = order
 
+    exempt_episode_ids = _exempt_episode_ids_for_series_ids(
+        session, exempt_sets, series_ids, now_date=now_date
+    )
+
     series_policy_by_season = _series_policy_by_season_ids(
         session,
         {
@@ -1623,6 +1660,7 @@ def run_determination_for_entities_in_session(
             series_max_known_order_within_horizon=series_max_known_order_within_horizon,
             series_policy=series_pol,
             stats=stats,
+            lookahead_exempt=int(episode.id) in exempt_episode_ids,
         )
         if path_drift:
             stats['path_drift_episodes'] += 1

@@ -904,9 +904,9 @@ export interface CollectionSetConfig {
   region?: string | null;
   /** TMDB categories: optional ISO 639-1 original language (e.g. "en"). Null/empty = all languages. */
   original_language?: string | null;
-  /** tmdb_charts Upcoming: lookahead window in days (null = follow Coming Soon lookahead setting). */
+  /** tmdb_charts Upcoming: lookahead window in days override (null = follow global Coming Soon lookahead). */
   upcoming_days?: number | null;
-  /** tmdb_charts Upcoming: movie release type (theater|digital|physical|all) or TV mode (air_date|premiered). */
+  /** tmdb_charts Upcoming (TV only): air_date | premiered. Movies follow global PREFERRED_MOVIE_DATE_TYPE. */
   upcoming_release_type?: string | null;
   /** Titles previously synced per Plex section id (server-managed). */
   managed_by_section?: Record<string, string[]>;
@@ -938,6 +938,12 @@ export interface CollectionDefinition {
    * title (per library) instead of refusing. Membership then follows the recipe.
    */
   adopt_existing?: boolean;
+  /**
+   * When true, titles on this collection bypass the global Coming Soon lookahead window
+   * during placeholder determination (still respecting Never and monitored suppression),
+   * and Upcoming window days are no longer capped to the global lookahead.
+   */
+  ignore_lookahead?: boolean;
   /** Promote the collection as a Plex hub row (Plex Pass). Defaults all off. */
   visible_on?: CollectionVisibleOn | null;
   /**
@@ -1016,7 +1022,7 @@ export interface CollectionAutoAddRunSummary {
 }
 
 export interface CollectionRunSummary {
-  status: "ok" | "error" | "cleared" | "removed" | "skipped" | "dormant";
+  status: "ok" | "error" | "cleared" | "removed" | "skipped" | "dormant" | "paused";
   mode?: "collection_set" | string;
   error?: string;
   reason?: string;
@@ -1115,7 +1121,10 @@ export interface CollectionTmdbMeta {
   providers: { id: number; name: string; priority?: number | null }[];
   regions: { code: string; name: string }[];
   studios?: { id: number; name: string }[];
+  calendar_lookahead_days?: number;
   default_upcoming_days?: number;
+  preferred_movie_date_type?: "inCinemas" | "digitalRelease" | "physicalRelease" | string;
+  preferred_movie_release_label?: string;
 }
 
 export interface CollectionBuilderMeta {
@@ -1224,6 +1233,8 @@ export interface CollectionPreviewSampleItem {
   has_file?: boolean;
   has_placeholder?: boolean;
   file_state?: "file" | "placeholder" | "mixed" | "none";
+  /** Dry-run determination state for honest preview badges. */
+  preview_state?: CollectionLineupState;
   in_libraries?: number[];
 }
 
@@ -1247,6 +1258,7 @@ export interface CollectionPreviewSetRow {
   in_target_library?: number | null;
   by_library?: Record<string, number>;
   missing_from_arr_count?: number;
+  outside_lookahead_count?: number;
   would_add?: number;
   skipped?: "below_min" | string | null;
   min_items?: number;
@@ -1262,6 +1274,7 @@ export interface CollectionPreviewResponse {
   set_collection_count?: number;
   set_built_count?: number;
   would_add_total?: number;
+  outside_lookahead_count?: number;
   tmdb_candidates: number | null;
   matched_in_catalog: number;
   after_filters: number;
@@ -1286,7 +1299,18 @@ export interface CollectionPreviewResponse {
   placeholders_notice?: string;
 }
 
-export type CollectionLineupState = "arr" | "sourced" | "pending" | "leaving" | "skipped";
+export type CollectionLineupState =
+  | "in_library"
+  | "in_plex"
+  | "queued"
+  | "outside_lookahead"
+  | "suppressed"
+  | "never"
+  | "arr"
+  | "sourced"
+  | "pending"
+  | "leaving"
+  | "skipped";
 
 export interface CollectionLineupItem {
   rank: number | null;

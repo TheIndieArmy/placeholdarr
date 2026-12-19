@@ -56,6 +56,14 @@ export function buildFilmstrip(preview: CollectionPreviewResponse | null | undef
     year: item.year,
     poster: item.poster ?? null,
     fileState: item.file_state,
+    lineupState:
+      item.preview_state &&
+      (item.preview_state === "outside_lookahead" ||
+        item.preview_state === "queued" ||
+        item.preview_state === "never" ||
+        item.preview_state === "suppressed")
+        ? item.preview_state
+        : undefined,
     inLibraries: item.in_libraries ?? [],
   }));
 }
@@ -69,8 +77,14 @@ export function filmstripForLibrary(items: FilmstripItem[], sectionId: number | 
   if (sectionId == null) return items;
   return items.map((item) => {
     if (item.lineupState != null) {
-      // New and skipped slots have no Plex copy yet; every other slot is in the collection only if Plex holds it.
-      const needsPlexCopy = item.lineupState !== "pending" && item.lineupState !== "skipped";
+      // Slots without a Plex file/placeholder yet stay visible in the strip rather than being hidden as outsideLibrary.
+      const needsPlexCopy =
+        item.lineupState !== "pending" &&
+        item.lineupState !== "skipped" &&
+        item.lineupState !== "outside_lookahead" &&
+        item.lineupState !== "queued" &&
+        item.lineupState !== "never" &&
+        item.lineupState !== "suppressed";
       if (needsPlexCopy && item.libraryKnown && !(item.inLibraries ?? []).includes(sectionId)) {
         return { ...item, outsideLibrary: true };
       }

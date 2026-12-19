@@ -158,6 +158,15 @@ def season_stub_needed(
             if bool(getattr(ep, "has_file", False)):
                 return False
 
+    from services.collections.membership import load_lookahead_exempt_sets
+
+    exempt_sets = load_lookahead_exempt_sets(session)
+    exempt_ep_ids = (
+        exempt_sets.next_unaired_episode_ids_for_series(session, [int(series.id)], now_date=today)
+        if exempt_sets.is_series_exempt(series)
+        else set()
+    )
+
     for ep in episodes:
         meta = (
             int(series.id),
@@ -172,6 +181,7 @@ def season_stub_needed(
             now_date=today,
             episode_order_meta=meta,
             series_policy=series_pol,
+            lookahead_exempt=int(ep.id) in exempt_ep_ids,
         ):
             return True
     return False

@@ -224,6 +224,7 @@ export function RecipesGroupedList(props: {
     if (summary.status === "cleared") return <span className={`text-[12px] ${theme.muted}`}>Cleared (out of window)</span>;
     if (summary.status === "removed") return <span className={`text-[12px] ${theme.muted}`}>Removed (out of window)</span>;
     if (summary.status === "dormant") return <span className={`text-[12px] ${theme.muted}`}>Kept (out of window)</span>;
+    if (summary.status === "paused") return <span className={`text-[12px] ${theme.muted}`}>Paused (Coming Soon off)</span>;
     return (
       <span className="text-[12px] text-red-400" title={summary.error}>
         Failed

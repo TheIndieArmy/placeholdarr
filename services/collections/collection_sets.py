@@ -223,7 +223,12 @@ def allowed_release_bases(section_type: str | None) -> tuple[str, ...]:
     return (*MOVIE_RELEASE_BASES, *SHOW_RELEASE_BASES)
 
 
-def validate_collection_set_block(raw: Any, *, section_type: str | None = None) -> dict[str, Any]:
+def validate_collection_set_block(
+    raw: Any,
+    *,
+    section_type: str | None = None,
+    ignore_lookahead: bool = False,
+) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise CollectionSetValidationError("collection_set config must be an object")
 
@@ -345,6 +350,8 @@ def validate_collection_set_block(raw: Any, *, section_type: str | None = None) 
                 raise CollectionSetValidationError("original_language must be a two-letter ISO code or empty")
             original_language = raw_lang
     if category == "tmdb_charts":
+        from services import tmdb_client
+
         raw_days = raw.get("upcoming_days")
         if raw_days is not None and str(raw_days).strip() != "":
             try:
@@ -353,17 +360,20 @@ def validate_collection_set_block(raw: Any, *, section_type: str | None = None) 
                 raise CollectionSetValidationError("upcoming_days must be an integer") from exc
             if upcoming_days < 1 or upcoming_days > 3650:
                 raise CollectionSetValidationError("upcoming_days must be between 1 and 3650")
-        raw_rtype = str(raw.get("upcoming_release_type") or "").strip().lower()
-        if raw_rtype:
-            allowed_rtypes = (
-                ("theater", "digital", "physical", "all")
-                if section_type != "show"
-                else ("air_date", "premiered")
-            )
-            if section_type in ("movie", "show") and raw_rtype not in allowed_rtypes:
-                upcoming_release_type = allowed_rtypes[0]
-            elif raw_rtype in ("theater", "digital", "physical", "all", "air_date", "premiered"):
+            if not ignore_lookahead:
+                global_lookahead = tmdb_client.global_upcoming_lookahead_days()
+                if global_lookahead > 0 and upcoming_days >= global_lookahead:
+                    # Only persist a narrowing override; values >= global follow global.
+                    upcoming_days = None
+        if section_type == "show":
+            raw_rtype = str(raw.get("upcoming_release_type") or "").strip().lower()
+            if raw_rtype in ("air_date", "premiered"):
                 upcoming_release_type = raw_rtype
+            elif raw_rtype:
+                upcoming_release_type = "air_date"
+        else:
+            # Movies always derive TMDB with_release_type from global PREFERRED_MOVIE_DATE_TYPE.
+            upcoming_release_type = None
 
     managed = raw.get("managed_by_section")
     managed_by_section: dict[str, list[str]] = {}
@@ -648,7 +658,11 @@ def category_filter_or_source(
                 **({"region": reg_arg} if reg_arg else {}),
                 **({"original_language": lang_arg} if lang_arg else {}),
                 **({"days": int(upcoming_days)} if upcoming_days is not None else {}),
-                **({"release_type": upcoming_release_type} if upcoming_release_type else {}),
+                **(
+                    {"release_type": upcoming_release_type}
+                    if section_type == "show" and upcoming_release_type
+                    else {}
+                ),
             }
         else:
             raise CollectionSetValidationError(f"unknown TMDB chart preset: {value_id!r}")
@@ -740,6 +754,8 @@ dimension_filter_or_source = category_filter_or_source
 def expand_collection_set(
     config: dict[str, Any],
     section_type: str,
+    *,
+    ignore_lookahead: bool = False,
 ) -> list[dict[str, Any]]:
     """Return [{value_id, value_label, title, definition}, ...]."""
     category = str(config.get("category") or config.get("dimension") or "")
@@ -758,26 +774,29 @@ def expand_collection_set(
     out: list[dict[str, Any]] = []
     for item in active:
         title = format_collection_title(pattern, category=category, value=item["label"])
+        child_def = category_filter_or_source(
+            category,
+            item["id"],
+            item["label"],
+            section_type=section_type,
+            instance_key=config.get("instance_key"),
+            limit=config.get("limit"),
+            sort=config.get("sort") or ("popularity" if is_tmdb_category(category) else "title"),
+            release_basis=config.get("release_basis"),
+            region=config.get("region"),
+            original_language=config.get("original_language"),
+            upcoming_days=config.get("upcoming_days"),
+            upcoming_release_type=config.get("upcoming_release_type"),
+        )
+        if ignore_lookahead:
+            child_def = {**child_def, "ignore_lookahead": True}
         out.append(
             {
                 "value_id": item["id"],
                 "value_label": item["label"],
                 "value": item["label"],
                 "title": title,
-                "definition": category_filter_or_source(
-                    category,
-                    item["id"],
-                    item["label"],
-                    section_type=section_type,
-                    instance_key=config.get("instance_key"),
-                    limit=config.get("limit"),
-                    sort=config.get("sort") or ("popularity" if is_tmdb_category(category) else "title"),
-                    release_basis=config.get("release_basis"),
-                    region=config.get("region"),
-                    original_language=config.get("original_language"),
-                    upcoming_days=config.get("upcoming_days"),
-                    upcoming_release_type=config.get("upcoming_release_type"),
-                ),
+                "definition": child_def,
             }
         )
     return out
