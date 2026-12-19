@@ -166,20 +166,32 @@ def ownership_tag(block: dict[str, Any], recipe_id: int) -> str:
     return arr_api.normalize_arr_tag_label(raw) or default_tag(recipe_id)
 
 
-def _other_recipes_active_keys(
+def _other_recipes_active_state(
     session_scope: Any,
     *,
     exclude_recipe_id: int,
     section_type: str,
-) -> set[str]:
-    """Union of active cut keys across all other enabled Auto Add recipes of the same media type.
+    now: Optional[datetime] = None,
+    stale_after: Optional[timedelta] = None,
+) -> tuple[set[str], list[str]]:
+    """Return ``(active_keys, stale_sibling_names)`` for other enabled Auto Add recipes.
 
-    If a title is still on ANY enabled Auto Add recipe (or Collection Set), its prune
-    countdown must not start; if it re-enters any list, any existing countdown clears.
+    ``active_keys`` is the union of active cut keys across all other enabled Auto Add
+    recipes of the same media type. ``stale_sibling_names`` lists enabled Auto Add
+    siblings (whose seasonal window is active) that have never run or have not run
+    within ``stale_after``; callers hold destructive prune execution while a sibling's
+    cut is unknown or stale so a fast recipe cannot prune titles out from under a
+    slower sibling.
     """
     from services.postgres.models import CollectionRecipe
 
     active: set[str] = set()
+    stale_siblings: list[str] = []
+    check_now = now or _utcnow()
+    try:
+        from services.collections.engine import window_is_active
+    except Exception:
+        window_is_active = None
     try:
         with session_scope() as session:
             rows = (
@@ -195,9 +207,24 @@ def _other_recipes_active_keys(
                 defn = recipe.definition if isinstance(recipe.definition, dict) else {}
                 if not auto_add_enabled(defn):
                     continue
+                active_window = getattr(recipe, "active_window", None)
+                if callable(window_is_active) and isinstance(active_window, dict):
+                    if not window_is_active(active_window):
+                        continue
                 summary = recipe.last_run_summary if isinstance(recipe.last_run_summary, dict) else {}
                 aa = summary.get("auto_add") if isinstance(summary.get("auto_add"), dict) else {}
-                if not aa or aa.get("skipped") in ("disabled", "paused"):
+                if aa.get("skipped") in ("disabled", "paused"):
+                    continue
+                label = str(getattr(recipe, "name", "") or f"#{getattr(recipe, 'id', '?')}")
+                last_run = getattr(recipe, "last_run_at", None)
+                if isinstance(last_run, str):
+                    last_run = _parse_ts(last_run)
+                elif isinstance(last_run, datetime) and last_run.tzinfo is None:
+                    last_run = last_run.replace(tzinfo=timezone.utc)
+                if stale_after is not None:
+                    if last_run is None or (check_now - last_run) > stale_after:
+                        stale_siblings.append(label)
+                if not aa:
                     continue
                 raw_cut = aa.get("active_cut")
                 if isinstance(raw_cut, list):
@@ -217,6 +244,21 @@ def _other_recipes_active_keys(
             f"Collections auto-add: failed reading other recipes' active cuts: {exc}",
             extra={"emoji_type": "warning"},
         )
+    return active, stale_siblings
+
+
+def _other_recipes_active_keys(
+    session_scope: Any,
+    *,
+    exclude_recipe_id: int,
+    section_type: str,
+) -> set[str]:
+    """Union of active cut keys across all other enabled Auto Add recipes of the same media type."""
+    active, _ = _other_recipes_active_state(
+        session_scope,
+        exclude_recipe_id=exclude_recipe_id,
+        section_type=section_type,
+    )
     return active
 
 
@@ -298,17 +340,24 @@ def run_job(
     fetch_untrusted = prev_cut_count >= 4 and len(cut_set) < max(1, prev_cut_count // 2)
     hold_prune = fetch_untrusted or bool(skip_prune)
 
+    now = _utcnow()
+    prune_days = int(block["prune_days"])
+    prune_mode = block["prune_mode"]
+    grace = timedelta(days=prune_days)
+
+    stale_siblings: list[str] = []
     if other_active_keys is None:
-        other_active = _other_recipes_active_keys(
+        other_active, stale_siblings = _other_recipes_active_state(
             session_scope,
             exclude_recipe_id=recipe_id,
             section_type=section_type,
+            now=now,
+            stale_after=timedelta(days=max(1, prune_days)),
         )
     else:
         other_active = {str(k) for k in other_active_keys if k}
     protected_keys = cut_set | other_active
 
-    now = _utcnow()
     members: dict[str, dict[str, Any]] = {}
     protected_by_other = 0
     for key, meta in prev.items():
@@ -394,14 +443,18 @@ def run_job(
         session_scope=session_scope,
     )
 
-    prune_days = int(block["prune_days"])
-    prune_mode = block["prune_mode"]
-    grace = timedelta(days=prune_days)
     pruned = 0
     soft_never = 0
     prune_skipped = 0
 
-    if not hold_prune:
+    if stale_siblings and not hold_prune:
+        logger.info(
+            f"Collections auto-add: holding prune for recipe={recipe_id} because sibling Auto Add "
+            f"recipe(s) have not run recently: {', '.join(stale_siblings)}",
+            extra={"emoji_type": "info"},
+        )
+
+    if not hold_prune and not stale_siblings:
         for key, entry in list(members.items()):
             base = key.split("@", 1)[0]
             if base in protected_keys:
@@ -469,6 +522,8 @@ def run_job(
         "cut_count": prev_cut_count if fetch_untrusted else len(cut_set),
         "targets": len(resolved),
     }
+    if stale_siblings:
+        summary["prune_held_stale_siblings"] = stale_siblings
     logger.info(
         f"Collections: recipe {recipe_id} auto-add "
         f"(added={added}, restored={restored}, pruned={pruned}, never={soft_never}, "
@@ -659,16 +714,16 @@ def _materialize_policy_change(section_type: str, row_id: int, *, policy: str) -
     if not row_id:
         return
     try:
-        from services.source_of_truth.placeholder_policy import (
-            apply_movie_placeholder_policy_fast,
-            apply_series_placeholder_policy_fast,
-        )
-
         if policy == "never":
+            from services.source_of_truth.placeholder_policy import (
+                apply_movie_placeholder_policy_fast,
+                apply_series_gate_fast,
+            )
+
             if section_type == "movie":
                 apply_movie_placeholder_policy_fast(int(row_id))
             else:
-                apply_series_placeholder_policy_fast(int(row_id))
+                apply_series_gate_fast(int(row_id), policy="never")
             return
 
         # Restored to auto: run determination + materialization so placeholders return promptly.
@@ -683,11 +738,10 @@ def _materialize_policy_change(section_type: str, row_id: int, *, policy: str) -
                 observation_source=f"auto_add_restore_movie:{row_id}",
             )
         else:
-            from services.postgres.connection import get_session
+            from services.postgres.db import session_scope
             from services.postgres.models import Episode, Season
 
-            ep_session = get_session()
-            try:
+            with session_scope() as ep_session:
                 episode_ids = [
                     int(r[0])
                     for r in ep_session.query(Episode.id)
@@ -696,8 +750,6 @@ def _materialize_policy_change(section_type: str, row_id: int, *, policy: str) -
                     .all()
                     if r[0] is not None
                 ]
-            finally:
-                ep_session.close()
             if episode_ids:
                 run_determination_for_entities(movie_ids=[], episode_ids=episode_ids)
                 run_materialization_for_entities(
@@ -793,28 +845,6 @@ def _restore_pruned_members(
             _materialize_policy_change(section_type, row_id, policy="auto")
 
     return len(restored_followups)
-
-
-def preview_prune_count(previous_summary: Any, cut_keys: list[str], prune_days: int) -> int:
-    """How many ledger members would be prune-eligible after grace (rough preview)."""
-    if not isinstance(previous_summary, dict):
-        return 0
-    block = previous_summary.get("auto_add")
-    if not isinstance(block, dict):
-        return 0
-    members = block.get("members") or {}
-    cut_set = {str(k) for k in cut_keys if k}
-    now = _utcnow()
-    grace = timedelta(days=max(1, int(prune_days or DEFAULT_PRUNE_DAYS)))
-    count = 0
-    for key, meta in members.items():
-        if key in cut_set or not isinstance(meta, dict):
-            continue
-        missing_since = _parse_ts(meta.get("missing_since")) or now
-        # If still on cut until this preview, treat as newly off → not yet eligible.
-        if meta.get("missing_since") and now - missing_since >= grace:
-            count += 1
-    return count
 
 
 def preview_lineup(

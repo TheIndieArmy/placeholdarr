@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { ThemeMode } from "../../brandTypes";
-import { BrandCheckbox } from "../../BrandCheckbox";
 import type { CollectionPreviewResponse } from "../../types/api";
 import { fileStateOutline, PosterTitleFallback } from "../collectionPreviewPosters";
 import { getCollectionTheme } from "../collectionTheme";
@@ -221,8 +220,6 @@ export function PreviewDock(props: {
   const isLight = props.themeMode === "light";
   const theme = getCollectionTheme(isLight);
   const [prefs, setPrefs] = useDockPrefs();
-  const [optionsOpen, setOptionsOpen] = useState(false);
-  const optionsRef = useRef<HTMLDivElement>(null);
   const libraries = props.libraries ?? [];
   const focusLibraryId =
     props.focusLibraryId ?? (libraries.length === 1 ? libraries[0].id : libraries[0]?.id ?? null);
@@ -253,15 +250,6 @@ export function PreviewDock(props: {
     if (added || removed) setDelta((d) => ({ added, removed, tick: (d?.tick ?? 0) + 1 }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [signature]);
-
-  useEffect(() => {
-    if (!optionsOpen) return;
-    const onDown = (event: MouseEvent) => {
-      if (!optionsRef.current?.contains(event.target as Node)) setOptionsOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
-  }, [optionsOpen]);
 
   const p = props.preview;
   const libSummary =
@@ -349,7 +337,7 @@ export function PreviewDock(props: {
             <span className={props.switcher ? "min-w-0" : "min-w-0 truncate"}>
               {stats.length ? stats.join(" · ") : ""}
             </span>
-            {delta && prefs.animate ? (
+            {delta ? (
               <span key={delta.tick} className="dock-delta-fade shrink-0 font-mono">
                 {delta.added ? <span className="text-emerald-400">+{delta.added}</span> : null}
                 {delta.added && delta.removed ? " " : null}
@@ -361,17 +349,7 @@ export function PreviewDock(props: {
             {props.switcher ? previewUpdating : null}
             {props.actions}
           </div>
-          <div ref={optionsRef} className="relative flex items-center">
-            <button
-              type="button"
-              onClick={() => setOptionsOpen((v) => !v)}
-              className={`material-symbols-outlined rounded p-1 ${theme.iconAction}`}
-              style={{ fontSize: 18 }}
-              title="Dock options"
-              aria-label="Dock options"
-            >
-              tune
-            </button>
+          <div className="flex items-center">
             <button
               type="button"
               onClick={() => setPrefs({ minimized: !prefs.minimized })}
@@ -382,35 +360,6 @@ export function PreviewDock(props: {
             >
               {prefs.minimized ? "expand_less" : "expand_more"}
             </button>
-            {optionsOpen ? (
-              <button
-                type="button"
-                className="fixed inset-0 z-[45] bg-black/35 lg:hidden"
-                aria-label="Close dock options"
-                onClick={() => setOptionsOpen(false)}
-              />
-            ) : null}
-            {optionsOpen ? (
-              <div
-                className={`z-[46] rounded-lg border p-3 shadow-lg ${
-                  isLight ? "border-slate-200 bg-white" : "border-[#424753]/60 bg-[#171c22]"
-                } max-lg:fixed max-lg:inset-x-3 max-lg:bottom-[max(9.5rem,calc(env(safe-area-inset-bottom,0px)+8.5rem))] lg:absolute lg:bottom-full lg:right-0 lg:mb-2 lg:w-64 lg:max-w-[min(16rem,calc(100vw-2rem))]`}
-              >
-                <div className={`mb-2 text-[11px] font-headline uppercase tracking-widest ${theme.muted}`}>Dock options</div>
-                {([["animate", "Animate changes"]] as const).map(([key, label]) => (
-                  <label key={key} className={`flex cursor-pointer items-center gap-2 py-1 text-[13px] ${theme.label}`}>
-                    <BrandCheckbox
-                      checked={prefs[key]}
-                      size="sm"
-                      accentHex={props.accentHex}
-                      ariaLabel={label}
-                      onChange={(v) => setPrefs({ [key]: v })}
-                    />
-                    {label}
-                  </label>
-                ))}
-              </div>
-            ) : null}
           </div>
         </div>
 
@@ -476,7 +425,7 @@ export function PreviewDock(props: {
             ) : items.length || outsideCount > 0 ? (
               <>
                 {items.map((item) => (
-                  <FilmstripPoster key={item.key} item={item} animate={prefs.animate} width={64} isLight={isLight} />
+                  <FilmstripPoster key={item.key} item={item} animate width={64} isLight={isLight} />
                 ))}
                 {outsideCount > 0 ? (
                   <span

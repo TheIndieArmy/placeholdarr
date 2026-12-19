@@ -13,6 +13,24 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## Released
 
+## [0.14.1] - 2026-12-18
+
+### Summary
+
+Hardens Collections Auto Add policy restores and pruning safeguards, makes Plex Hub Ordering title matching case-insensitive, improves multi-library post-materialization collection sync, and tidies up the Preview Dock controls.
+
+### Changed
+
+- **Collections Preview Dock options**: Removed the Dock options popover and Animate changes toggle; poster entrance animations and count delta badges now stay enabled by default while continuing to respect `prefers-reduced-motion`.
+
+### Fixed
+
+- **Auto Add policy restore and Never prune**: Fixed broken database session and TV gate imports so Auto Add Never prunes and re-entry restores materialize placeholders cleanly.
+- **Collection Set stale Plex cleanup**: Prevented stale Plex collections from being deleted when TMDB fetch results are untrusted or empty.
+- **Cross-recipe Auto Add prune guard**: Held Auto Add pruning when an enabled, in-window sibling Auto Add recipe of the same media type has never run or has not run within the grace window.
+- **Multi-library post-materialization Plex waiter**: Unioned newly indexed Plex matches across all target libraries so multi-library collections trigger their follow-up sync as soon as every new placeholder appears in at least one target library.
+- **Case-insensitive Plex hub matching**: Added case-insensitive fallback when matching Plex hub titles in Hub Ordering.
+
 ## [0.14.0] - 2026-12-18
 
 ### Summary
