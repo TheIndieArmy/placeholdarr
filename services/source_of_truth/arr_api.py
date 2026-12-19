@@ -678,6 +678,58 @@ def set_radarr_movie_tags(
     return updated is not None
 
 
+def delete_radarr_movie(
+    movie_id: int,
+    *,
+    url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    delete_files: bool = False,
+) -> bool:
+    """Delete a movie from Radarr. Never deletes files unless ``delete_files`` is true."""
+    url = url or _default_radarr_endpoint()[0]
+    api_key = api_key or _default_radarr_endpoint()[1]
+    if not url or not api_key or not movie_id:
+        return False
+    endpoint = _build_endpoint(url, f"movie/{int(movie_id)}")
+    result = _request_json(
+        "DELETE",
+        endpoint,
+        params={
+            "apikey": api_key,
+            "deleteFiles": "true" if delete_files else "false",
+            "addImportExclusion": "false",
+        },
+        api_key=api_key,
+    )
+    return result is not None
+
+
+def delete_sonarr_series(
+    series_id: int,
+    *,
+    url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    delete_files: bool = False,
+) -> bool:
+    """Delete a series from Sonarr. Never deletes files unless ``delete_files`` is true."""
+    url = url or _default_sonarr_endpoint()[0]
+    api_key = api_key or _default_sonarr_endpoint()[1]
+    if not url or not api_key or not series_id:
+        return False
+    endpoint = _build_endpoint(url, f"series/{int(series_id)}")
+    result = _request_json(
+        "DELETE",
+        endpoint,
+        params={
+            "apikey": api_key,
+            "deleteFiles": "true" if delete_files else "false",
+            "addImportListExclusion": "false",
+        },
+        api_key=api_key,
+    )
+    return result is not None
+
+
 def set_sonarr_series_tags(
     series_id: int,
     tag_ids: list[int],

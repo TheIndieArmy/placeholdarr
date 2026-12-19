@@ -9,6 +9,20 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+### Added
+
+- **Collections Auto Add to Arr**: Send missing titles from TMDB-backed recipes and TMDB Collection Sets to one or more Radarr/Sonarr instances unmonitored with no search, with grace-period pruning (remove from Arr or set placeholder policy to Never).
+- **Cross-recipe Auto Add prune protection**: Prune countdowns start only after a title leaves every enabled Auto Add recipe and set of the same media type, pause on truncated TMDB fetches, and reset if the title returns.
+- **Reversible Auto Add Never prune**: Titles pruned with Never policy use a dedicated `auto_add` policy source so Arr tag sync does not unwind them and re-entering an Auto Add list restores their placeholder automatically without overriding manual or Arr Never tags.
+- **TMDB Collection Sets**: Added live TMDB Charts, TMDB Genres, and TMDB Studios / Networks (with live movie studio search) categories to Collection Sets, with optional release region and original language filters and round-robin deduplicated Auto Add across set children.
+- **TMDB Upcoming lookahead and release type**: TMDB Upcoming / On Air in both Recipe Builder and Collection Sets routes through TMDB Discover, defaults to the Coming Soon lookahead window (`CALENDAR_LOOKAHEAD_DAYS`), and supports movie release types (Theatrical, Digital, Physical, Any) and TV modes (Airing episodes, Series premiere).
+- **Plex Hub Ordering**: Dedicated Ordering screen under Collections to manage Library Recommended, Home, and Shared Home visibility and row order per Plex library with pending changes and explicit Apply.
+
+### Changed
+
+- **Collections builder UI**: Replaced the single-page form with a step-based Recipe Builder, grouped recipe list, sticky live Preview Dock and full Preview Sheet, and a post-create prompt to jump to Ordering (removing the per-recipe Display / Visible On card).
+- **Collection Set preview**: Upgraded Collection Set Editor with the live Preview Dock, child collection switcher, and full Preview Sheet showing per-child Plex counts and deduplicated Auto Add totals.
+
 ### Fixed
 
 - **Plex status projection real-library guard**: Status projection no longer falls back from `plex_dummy_id` to `plex_id`, and `update_plex_item_text` refuses to lock titles or summaries on Plex items outside configured placeholder library sections (#241).

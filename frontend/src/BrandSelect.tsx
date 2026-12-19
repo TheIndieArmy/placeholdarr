@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 export type BrandSelectOption = {
   value: string;
@@ -13,7 +14,7 @@ const SIZE_CLASS: Record<"sm" | "md", string> = {
 
 const MENU_MAX_HEIGHT_PX = 240; // matches max-h-60
 
-/** Branded single-select: button trigger + panel (not a native browser select). */
+/** Branded single-select: button trigger + portal menu (not a native browser select). */
 export function BrandSelect(props: {
   value: string;
   options: BrandSelectOption[];
@@ -29,17 +30,24 @@ export function BrandSelect(props: {
   const size = props.size ?? "md";
   const listId = useId();
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const menuRef = useRef<HTMLUListElement | null>(null);
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState(-1);
-  const [openUpward, setOpenUpward] = useState(false);
+  const [menuStyle, setMenuStyle] = useState<React.CSSProperties | null>(null);
 
   const selected = props.options.find((o) => o.value === props.value);
   const label = selected?.label ?? "";
+  const longestLabel = props.options.reduce(
+    (best, opt) => (opt.label.length > best.length ? opt.label : best),
+    "",
+  );
 
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+      const target = e.target as Node;
+      if (rootRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setOpen(false);
@@ -60,16 +68,42 @@ export function BrandSelect(props: {
 
   useLayoutEffect(() => {
     if (!open) {
-      setOpenUpward(false);
+      setMenuStyle(null);
       return;
     }
     const el = rootRef.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const spaceBelow = window.innerHeight - rect.bottom;
-    const spaceAbove = rect.top;
-    // Prefer opening upward when the menu would clip below (settings scroll panes / page bottom).
-    setOpenUpward(spaceBelow < MENU_MAX_HEIGHT_PX + 8 && spaceAbove > spaceBelow);
+
+    const place = () => {
+      const rect = el.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.bottom;
+      const spaceAbove = rect.top;
+      const openUpward = spaceBelow < MENU_MAX_HEIGHT_PX + 8 && spaceAbove > spaceBelow;
+      const maxHeight = Math.min(
+        MENU_MAX_HEIGHT_PX,
+        Math.max(120, openUpward ? spaceAbove - 8 : spaceBelow - 8),
+      );
+      // Match trigger width, plus room for the selected-row check icon.
+      const width = Math.max(rect.width + 28, 10);
+      setMenuStyle({
+        position: "fixed",
+        left: rect.left,
+        width,
+        maxHeight,
+        zIndex: 80,
+        ...(openUpward
+          ? { bottom: window.innerHeight - rect.top + 4, top: "auto" }
+          : { top: rect.bottom + 4, bottom: "auto" }),
+      });
+    };
+
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
   }, [open]);
 
   const commit = (opt: BrandSelectOption) => {
@@ -90,13 +124,90 @@ export function BrandSelect(props: {
     }
   };
 
+  const menu =
+    open && menuStyle ? (
+      <ul
+        ref={menuRef}
+        id={listId}
+        role="listbox"
+        aria-label={props.ariaLabel}
+        style={menuStyle}
+        className="overflow-y-auto rounded-xl border border-[#424753]/60 bg-[#11161d] py-1 shadow-2xl"
+      >
+        {props.options.map((opt, index) => {
+          const isSelected = opt.value === props.value;
+          const isHi = index === highlight;
+          return (
+            <li key={opt.value} role="presentation">
+              <button
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                disabled={opt.disabled}
+                onMouseEnter={() => setHighlight(index)}
+                onClick={() => commit(opt)}
+                className={[
+                  "flex w-full items-center px-3 py-2 text-left text-[14px] transition-colors",
+                  opt.disabled ? "cursor-not-allowed opacity-40" : "cursor-pointer",
+                  isHi || isSelected ? "bg-[#1e2430] text-slate-100" : "text-slate-200 hover:bg-[#1e2430]",
+                  isSelected ? "font-semibold" : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
+              >
+                <span className="min-w-0 flex-1 whitespace-nowrap">{opt.label}</span>
+                {isSelected ? (
+                  <span
+                    className="material-symbols-outlined ml-2 shrink-0 text-[var(--brand-accent)]"
+                    style={{ fontSize: 16 }}
+                  >
+                    check
+                  </span>
+                ) : null}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    ) : null;
+
+  const chevron = (
+    <span
+      className="material-symbols-outlined shrink-0 text-slate-400"
+      style={{ fontSize: size === "sm" ? 16 : 18 }}
+      aria-hidden
+    >
+      {open ? "expand_less" : "expand_more"}
+    </span>
+  );
+
   return (
     <div
       ref={rootRef}
-      className={["relative inline-block", props.fullWidth ? "w-full" : "", props.className ?? ""]
+      className={[
+        "relative",
+        props.fullWidth ? "block w-full" : "inline-grid",
+        props.className ?? "",
+      ]
         .filter(Boolean)
         .join(" ")}
     >
+      {/* Invisible longest label sets trigger/menu width when not fullWidth. */}
+      {!props.fullWidth && longestLabel ? (
+        <span
+          aria-hidden
+          className={[
+            "invisible col-start-1 row-start-1 inline-flex items-center justify-between gap-2 whitespace-nowrap",
+            SIZE_CLASS[size],
+            props.triggerClassName ?? "",
+          ]
+            .filter(Boolean)
+            .join(" ")}
+        >
+          <span>{longestLabel}</span>
+          {chevron}
+        </span>
+      ) : null}
       <button
         type="button"
         id={props.id}
@@ -127,66 +238,18 @@ export function BrandSelect(props: {
           "inline-flex items-center justify-between gap-2 rounded-md border border-[#424753]/60 bg-[#141a24] text-slate-200",
           "focus:outline-none focus-visible:ring-2 focus-visible:ring-[color:color-mix(in_srgb,var(--brand-accent-tertiary)_42%,transparent)]",
           SIZE_CLASS[size],
-          props.fullWidth ? "w-full" : "",
+          props.fullWidth ? "w-full" : "col-start-1 row-start-1 w-full",
           props.disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer",
           props.triggerClassName ?? "",
         ]
           .filter(Boolean)
           .join(" ")}
       >
-        <span className="min-w-0 truncate text-left">{label || "—"}</span>
-        <span
-          className="material-symbols-outlined shrink-0 text-slate-400"
-          style={{ fontSize: size === "sm" ? 16 : 18 }}
-          aria-hidden
-        >
-          {open ? "expand_less" : "expand_more"}
-        </span>
+        <span className="min-w-0 flex-1 truncate text-left">{label || "—"}</span>
+        {chevron}
       </button>
 
-      {open ? (
-        <ul
-          id={listId}
-          role="listbox"
-          aria-label={props.ariaLabel}
-          className={[
-            "absolute z-50 max-h-60 min-w-full overflow-y-auto rounded-xl border border-[#424753]/60 bg-[#11161d] py-1 shadow-2xl",
-            openUpward ? "bottom-full mb-1" : "mt-1",
-          ].join(" ")}
-        >
-          {props.options.map((opt, index) => {
-            const isSelected = opt.value === props.value;
-            const isHi = index === highlight;
-            return (
-              <li key={opt.value} role="presentation">
-                <button
-                  type="button"
-                  role="option"
-                  aria-selected={isSelected}
-                  disabled={opt.disabled}
-                  onMouseEnter={() => setHighlight(index)}
-                  onClick={() => commit(opt)}
-                  className={[
-                    "flex w-full items-center px-3 py-2 text-left text-[14px] transition-colors",
-                    opt.disabled ? "cursor-not-allowed opacity-40" : "cursor-pointer",
-                    isHi || isSelected ? "bg-[#1e2430] text-slate-100" : "text-slate-200 hover:bg-[#1e2430]",
-                    isSelected ? "font-semibold" : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" ")}
-                >
-                  <span className="min-w-0 flex-1 truncate">{opt.label}</span>
-                  {isSelected ? (
-                    <span className="material-symbols-outlined ml-2 shrink-0 text-[var(--brand-accent)]" style={{ fontSize: 16 }}>
-                      check
-                    </span>
-                  ) : null}
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      ) : null}
+      {menu ? createPortal(menu, document.body) : null}
     </div>
   );
 }

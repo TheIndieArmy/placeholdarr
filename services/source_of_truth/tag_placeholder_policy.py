@@ -380,16 +380,18 @@ def clear_arr_policy_tags_for_series(
 def _entity_needs_tag_policy_apply(entity, desired: PlaceholderPolicy) -> bool:
     """True when tag applicator would change flags/source.
 
-    Matching Never/Pinned tags always win (including over ``source=manual``).
-    When no policy tags match, leave manual chip settings alone; only unwind prior
-    ``source=tag`` control back toward Auto.
+    Matching Never/Pinned tags always win (including over ``source=manual`` and
+    ``source=auto_add``). When no policy tags match, leave manual chip settings and
+    Auto Add prune Never policies alone; only unwind prior ``source=tag`` control back
+    toward Auto.
     """
     current = policy_from_entity(entity)
     src = str(getattr(entity, "placeholder_policy_source", None) or "").strip().lower()
     if desired in ("never", "pinned"):
         return not (desired == current and src == "tag")
-    # desired == auto: do not clobber a library chip; only unwind prior tag Never/Pinned.
-    if _source_is_manual(entity):
+    # desired == auto: do not clobber a library chip or an Auto Add prune Never;
+    # only unwind prior tag Never/Pinned.
+    if _source_is_manual(entity) or src == "auto_add":
         return False
     if src == "tag":
         return current != "auto"
