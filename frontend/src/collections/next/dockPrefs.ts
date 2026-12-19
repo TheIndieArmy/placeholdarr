@@ -2,11 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 
 export type DockPrefs = {
   minimized: boolean;
-  animate: boolean;
 };
 
 const KEY = "placeholdarr.collectionsDock";
-const DEFAULTS: DockPrefs = { minimized: false, animate: true };
+const DEFAULTS: DockPrefs = { minimized: false };
 const listeners = new Set<(prefs: DockPrefs) => void>();
 
 function read(): DockPrefs {

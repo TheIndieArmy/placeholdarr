@@ -36,3 +36,29 @@ def test_serialize_hub_attaches_recipe_hint():
     assert row["promoted_to_shared"] is True
     assert row["placeholdarr_owned"] is True
     assert row["recipe_id"] == 9
+
+
+def test_reorder_hubs_by_titles_matches_case_insensitively(monkeypatch):
+    from types import SimpleNamespace
+    from services.collections import hub_order
+
+    managed = [
+        SimpleNamespace(title="Sci-Fi", identifier="custom.collection.1.101"),
+        SimpleNamespace(title="Popular Movies", identifier="custom.collection.1.102"),
+    ]
+    fake_section = SimpleNamespace(managedHubs=lambda: managed)
+    fake_plex = SimpleNamespace(library=SimpleNamespace(sectionByID=lambda sid: fake_section))
+    reordered = []
+
+    monkeypatch.setattr(hub_order, "get_plex_server", lambda: fake_plex)
+    monkeypatch.setattr(
+        hub_order,
+        "reorder_managed_hubs",
+        lambda sid, ids: reordered.append((sid, ids)) or {"moved": len(ids)},
+    )
+
+    out = hub_order.apply_hub_row_order(1, collection_titles=["popular movies", "sci-fi"])
+    assert out["ok"] is True
+    assert out["missing_titles"] == []
+    assert reordered == [(1, ["custom.collection.1.102", "custom.collection.1.101"])]
+

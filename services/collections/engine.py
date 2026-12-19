@@ -3154,9 +3154,10 @@ def run_collection_set_recipe(
     # Step 1b: Sync lookahead-exemption memberships and immediately materialize exempt Arr titles.
     aa_block = auto_add_mod.block_from_definition(normalized)
     prune_days = int(aa_block.get("prune_days") or 0) if (aa_block and aa_block.get("enabled")) else 0
-    hold_grace = bool(paused_upcoming_children) or bool(
+    fetch_untrusted = bool(
         isinstance(auto_add_summary, dict) and auto_add_summary.get("fetch_untrusted")
-    )
+    ) or bool(is_tmdb_set and active_children and not union_cut_keys)
+    hold_grace = bool(paused_upcoming_children) or fetch_untrusted
     with session_scope() as session:
         sync_recipe_memberships(
             session,
@@ -3231,18 +3232,26 @@ def run_collection_set_recipe(
                 }
             )
         stale = previous - current_titles
-        for stale_title in sorted(stale):
-            known_key = plex_collections.lookup_stored_key(keys_map, sid, stale_title)
-            plex_collections.delete_collection(
-                sid,
-                section_type,
-                stale_title,
-                recipe_id=recipe_id,
-                known_rating_key=known_key,
+        if fetch_untrusted and stale:
+            logger.warning(
+                f"Collections: set {recipe_name!r} skipped stale Plex collection cleanup "
+                f"(section={sid}, kept={len(stale)}) because TMDB fetch looked incomplete",
+                extra={"emoji_type": "warning"},
             )
-            keys_map = plex_collections.set_stored_key(keys_map, sid, stale_title, None)
-            removed_titles.append(stale_title)
-        active_titles_by_section[str(sid)] = sorted(current_titles)
+            active_titles_by_section[str(sid)] = sorted(current_titles | previous)
+        else:
+            for stale_title in sorted(stale):
+                known_key = plex_collections.lookup_stored_key(keys_map, sid, stale_title)
+                plex_collections.delete_collection(
+                    sid,
+                    section_type,
+                    stale_title,
+                    recipe_id=recipe_id,
+                    known_rating_key=known_key,
+                )
+                keys_map = plex_collections.set_stored_key(keys_map, sid, stale_title, None)
+                removed_titles.append(stale_title)
+            active_titles_by_section[str(sid)] = sorted(current_titles)
 
     with session_scope() as session:
         recipe = session.query(CollectionRecipe).filter(CollectionRecipe.id == recipe_id).first()
@@ -3376,7 +3385,10 @@ def _run_post_materialization_followup_loop(
     best_found = 0
     try:
         while not cancel_event.is_set():
-            all_sections_complete = True
+            # Union across all target sections so multi-library recipes (e.g. Movies +
+            # Placeholder Movies) complete as soon as every new placeholder appears in at
+            # least one library instead of waiting for the full timeout.
+            union_found_keys: set[str] = set()
             for sid in section_ids:
                 try:
                     found_keys = plex_collections.find_provider_keys_added_since(
@@ -3387,15 +3399,13 @@ def _run_post_materialization_followup_loop(
                         f"Collections: post-materialization Plex poll failed recipe={recipe_id} section={sid}: {exc}",
                         extra={"emoji_type": "debug"},
                     )
-                    all_sections_complete = False
                     continue
-                matched = _count_matched_provider_groups(expected_provider_key_groups, found_keys)
-                if matched > best_found:
-                    best_found = matched
-                if matched < total_expected:
-                    all_sections_complete = False
+                union_found_keys.update(found_keys)
 
-            if all_sections_complete:
+            matched = _count_matched_provider_groups(expected_provider_key_groups, union_found_keys)
+            if matched > best_found:
+                best_found = matched
+            if matched >= total_expected:
                 break
 
             remaining = deadline - time.monotonic()
