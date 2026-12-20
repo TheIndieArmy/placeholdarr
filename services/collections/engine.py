@@ -1434,6 +1434,11 @@ def _dedupe_rows(rows: list[Any], section_type: str) -> list[Any]:
     deduped = []
     for row in rows:
         key = row.tmdbid if section_type == "movie" else row.tvdbid
+        if not key:
+            # Rows without the primary id (IMDB-only, partially synced) must not collapse into
+            # one another; fall back to the next best identity, then the row itself.
+            imdb = str(getattr(row, "imdbid", None) or "").strip()
+            key = ("imdb", imdb) if imdb else ("row", getattr(row, "id", None) or id(row))
         if key in seen:
             continue
         seen.add(key)
@@ -2856,6 +2861,9 @@ def preview_collection_set_definition(
     catalog_total = 0
     unique_total = 0
     built_count = 0
+    # Titles in several children (e.g. Trending and Top Rated) must count once in set totals.
+    built_catalog_ids: set[Any] = set()
+    built_present_ids: set[Any] = set()
     outside_lookahead_unique: set[Any] = set()
     per_library_totals: dict[int, int] = {sid: 0 for sid in section_ids}
     plex_error: str | None = None
@@ -2941,8 +2949,13 @@ def preview_collection_set_definition(
 
         if not below_min:
             built_count += 1
-            catalog_total += catalog_count
-            unique_total += unique_count
+            for row_index, row in enumerate(rows):
+                row_id = _row_identity(row, section_type) or ("row", getattr(row, "id", None) or id(row))
+                built_catalog_ids.add(row_id)
+                if row_index < len(present_any) and present_any[row_index]:
+                    built_present_ids.add(row_id)
+            catalog_total = len(built_catalog_ids)
+            unique_total = len(built_present_ids)
 
         collections.append(
             {
@@ -3157,7 +3170,13 @@ def run_collection_set_recipe(
     fetch_untrusted = bool(
         isinstance(auto_add_summary, dict) and auto_add_summary.get("fetch_untrusted")
     ) or bool(is_tmdb_set and active_children and not union_cut_keys)
-    hold_grace = bool(paused_upcoming_children) or fetch_untrusted
+    # Membership grace is held for paused children and Auto Add's untrusted fetch. An empty TMDB
+    # union is covered by the time-bounded truncation guard inside sync_recipe_memberships, so a
+    # list that truly became empty is not held forever (Plex cleanup above still stays guarded).
+    auto_add_untrusted = bool(
+        isinstance(auto_add_summary, dict) and auto_add_summary.get("fetch_untrusted")
+    )
+    hold_grace = bool(paused_upcoming_children) or auto_add_untrusted
     with session_scope() as session:
         sync_recipe_memberships(
             session,
@@ -3486,12 +3505,50 @@ def _schedule_post_materialization_followup(
     t.start()
 
 
+_RECIPE_RUN_LOCKS: dict[int, threading.Lock] = {}
+_RECIPE_RUN_LOCKS_GUARD = threading.Lock()
+
+
+def _recipe_run_lock(recipe_id: int) -> threading.Lock:
+    with _RECIPE_RUN_LOCKS_GUARD:
+        lock = _RECIPE_RUN_LOCKS.get(int(recipe_id))
+        if lock is None:
+            lock = threading.Lock()
+            _RECIPE_RUN_LOCKS[int(recipe_id)] = lock
+        return lock
+
+
 def run_recipe(
     recipe_id: int,
     *,
     allow_post_materialization_followup: bool = True,
 ) -> dict[str, Any]:
-    """Execute one recipe end-to-end and persist its run summary."""
+    """Execute one recipe end-to-end and persist its run summary.
+
+    Only one run per recipe at a time: a manual Run now that overlaps a scheduled run (or a
+    second click) returns ``skipped`` instead of racing the same Plex collection and ledger.
+    """
+    lock = _recipe_run_lock(int(recipe_id))
+    if not lock.acquire(blocking=False):
+        logger.info(
+            f"Collections: recipe #{recipe_id} is already running; skipping overlapping run",
+            extra={"emoji_type": "info"},
+        )
+        return {"status": "skipped", "reason": "already_running"}
+    try:
+        return _run_recipe_locked(
+            int(recipe_id),
+            allow_post_materialization_followup=allow_post_materialization_followup,
+        )
+    finally:
+        lock.release()
+
+
+def _run_recipe_locked(
+    recipe_id: int,
+    *,
+    allow_post_materialization_followup: bool = True,
+) -> dict[str, Any]:
     _cancel_post_materialization_waiter(int(recipe_id))
     # Clear stale Plex section listing/index caches at the start of every recipe run so a new
     # Run now or scheduled run always sees recently scanned items, while sub-collections inside
@@ -3626,6 +3683,9 @@ def run_recipe(
                     ident = _row_membership_identity(row, section_type)
                     if ident:
                         active_identities.append(ident)
+                # Catalog-backed cut: Auto Add needs the real cut keys too, otherwise titles
+                # still on the list look "missing" and can be pruned after the grace period.
+                cut_keys = _missing_identity_keys(active_identities)
 
             if use_auto_add:
                 pre_primary = _evaluate(
@@ -3803,7 +3863,11 @@ def run_recipe(
     with session_scope() as session:
         recipe = session.query(CollectionRecipe).filter(CollectionRecipe.id == recipe_id).first()
         if recipe is not None:
-            recipe.last_run_at = datetime.now(timezone.utc)
+            if summary.get("status") != "paused":
+                # A paused run did no work; stamping last_run_at would push the next real
+                # run out by a full interval once Coming Soon is turned back on.
+                recipe.last_run_at = datetime.now(timezone.utc)
+            summary = _carry_auto_add_ledger(recipe.last_run_summary, summary)
             recipe.last_run_summary = summary
             if summary.get("status") == "ok" and not sets_mod.is_collection_set_definition(definition):
                 recipe.plex_collection_keys = keys_map
@@ -3926,6 +3990,20 @@ def _applied_inactive_action(summary: Optional[dict[str, Any]]) -> Optional[str]
     return None
 
 
+def _carry_auto_add_ledger(previous_summary: Any, summary: dict[str, Any]) -> dict[str, Any]:
+    """Keep the prior Auto Add ledger when a run/inactive pass writes a summary without one.
+
+    Failed runs, seasonal keep/clear/delete and Auto Add being switched off all replace
+    ``last_run_summary``. Dropping ``auto_add`` would erase the ledger (grace clocks,
+    owned titles) and the active cut that sibling recipes read for prune protection.
+    """
+    if not isinstance(summary, dict) or isinstance(summary.get("auto_add"), dict):
+        return summary
+    if isinstance(previous_summary, dict) and isinstance(previous_summary.get("auto_add"), dict):
+        summary["auto_add"] = dict(previous_summary["auto_add"])
+    return summary
+
+
 def _persist_inactive_summary(
     recipe_id: int,
     summary: dict[str, Any],
@@ -3936,6 +4014,7 @@ def _persist_inactive_summary(
         recipe = session.query(CollectionRecipe).filter(CollectionRecipe.id == recipe_id).first()
         if recipe is not None:
             recipe.last_run_at = datetime.now(timezone.utc)
+            summary = _carry_auto_add_ledger(recipe.last_run_summary, summary)
             recipe.last_run_summary = summary
             if keys_map is not None and summary.get("status") in ("cleared", "removed"):
                 recipe.plex_collection_keys = keys_map
@@ -4089,6 +4168,7 @@ def _clear_recipe_collection(recipe_id: int) -> dict[str, Any]:
         recipe = session.query(CollectionRecipe).filter(CollectionRecipe.id == recipe_id).first()
         if recipe is not None:
             recipe.last_run_at = datetime.now(timezone.utc)
+            summary = _carry_auto_add_ledger(recipe.last_run_summary, summary)
             recipe.last_run_summary = summary
             if summary.get("status") == "cleared":
                 recipe.plex_collection_keys = keys_map
@@ -4272,8 +4352,12 @@ def run_all_enabled_recipes(*, force: bool = False, default_interval_hours: int 
         except RecipeValidationError as exc:
             summary = {"status": "error", "error": str(exc)}
         results["recipes"][str(recipe_id)] = summary
-        if summary.get("status") == "ok":
+        status = summary.get("status")
+        if status == "ok":
             results["ok"] += 1
+        elif status in ("paused", "skipped"):
+            # Paused (Coming Soon off) or an overlapping run: intentional, not a failure.
+            results["skipped"] += 1
         else:
             results["failed"] += 1
     return results

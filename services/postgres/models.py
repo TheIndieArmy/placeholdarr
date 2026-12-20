@@ -333,6 +333,16 @@ class CollectionMembership(Base):
         Index("ix_collection_membership_recipe_media", "recipe_id", "media_type"),
         Index("ix_collection_membership_media_tmdb", "media_type", "tmdb_id"),
         Index("ix_collection_membership_media_tvdb", "media_type", "tvdb_id"),
+        # One row per title per recipe. NULL ids are folded to 0 so the index also covers
+        # rows that only carry a TMDB id (movies) or only a TVDB id.
+        Index(
+            "ux_collection_membership_identity",
+            "recipe_id",
+            "media_type",
+            text("COALESCE(tmdb_id, 0)"),
+            text("COALESCE(tvdb_id, 0)"),
+            unique=True,
+        ),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)

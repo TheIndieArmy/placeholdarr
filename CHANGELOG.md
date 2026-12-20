@@ -9,6 +9,27 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+### Fixed
+
+- **Auto Add prune ignored Arr monitoring**: Prune read a field that does not exist, so titles you monitored in Radarr or Sonarr could still be pruned. It now reads `radarr_monitored` / `sonarr_monitored`.
+- **Auto Add prune ignored downloaded TV episodes**: Prune read the wrong file-count fields, so a show with downloaded episodes could still be removed or set to Never. It now reads `has_files` / `episode_files`.
+- **Auto Add grace clock ran during a sibling hold**: While prune was held for a stale sibling recipe, titles still collected a "missing since" date, so prune could fire as soon as the hold lifted. The clock now waits for the hold.
+- **Auto Add truncated-fetch guard reset after one run**: A second short TMDB fetch in a row could prune. The last trusted list size is now kept, and a real shrink is accepted after three held runs.
+- **Auto Add on catalog-backed recipes**: The current list was not passed to Auto Add, so titles still on the list could be pruned after the grace period. It now receives the real list.
+- **Auto Add matching across ID types**: A title kept under a TVDB id no longer looks missing when the list uses its TMDB id (and the reverse).
+- **Failed and out-of-season runs kept the Auto Add ledger**: A failed run, or a seasonal keep, clear or delete, no longer erases the Auto Add ledger that sibling recipes use for prune protection.
+- **Auto Add ledger survives turning Auto Add off**: Running a recipe with Auto Add off no longer drops the ledger needed if you turn it back on.
+- **Paused and off-season sibling recipes**: Their last list still protects titles from being pruned by another recipe.
+- **Sibling recipe with no Auto Add data**: A sibling that ran recently but recorded no Auto Add list now holds prune instead of being ignored.
+- **Unreadable sibling recipes**: A database error while reading sibling recipes now holds prune instead of running with no protection.
+- **Catalog rows without a TMDB/TVDB id**: Rows missing the primary id are no longer collapsed into one entry.
+- **Paused recipes no longer count as failed**: A recipe paused because Coming Soon is off is reported as skipped, and it no longer resets its schedule timer.
+- **Overlapping recipe runs**: A manual Run now that overlaps a running recipe is skipped instead of racing it.
+- **Match list membership and short fetches**: A sharply smaller list than last time no longer starts the grace countdown for the missing titles, even with Auto Add off. A real shrink is accepted after 3 days.
+- **Empty TMDB Collection Set**: A set whose lists really became empty no longer holds Match list membership forever.
+- **Collection Set preview totals**: Titles that appear in several children are counted once in the set totals.
+- **Match list membership uniqueness**: `collection_membership` now has a unique index per recipe and title. Existing duplicate rows are collapsed on startup.
+
 ## Pre-release
 
 ## Released
