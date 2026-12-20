@@ -9,14 +9,20 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+## Pre-release
+
+## Released
+
+## [0.14.3] - 2026-12-20
+
+### Summary
+
+Fixes checkboxes that could not be unchecked in Firefox-based browsers, and makes TMDB options in the Collection Set editor available before a Plex library is picked.
+
 ### Fixed
 
 - **Checkboxes in Firefox-based browsers**: Clicking a checked box inside a label (for example the Plex library list when creating a collection) no longer toggles twice, so it deselects instead of snapping back.
 - **Collection Set TMDB options without a library**: Region and other TMDB choices now load before a Plex library is selected, instead of showing only US.
-
-## Pre-release
-
-## Released
 
 ## [0.14.2] - 2026-12-20
 
