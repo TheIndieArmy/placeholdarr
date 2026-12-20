@@ -276,7 +276,9 @@ export function TasksPanel(props: {
   for (const run of props.history) {
     const key = String(run.task_key || "").trim();
     if (!key || historyFilterByKey.has(key)) continue;
-    historyFilterByKey.set(key, String(run.task_label || HISTORY_TASK_LABELS[key] || key));
+    // Fixed label per task type. A run's own label can vary (an art-only placeholder_refresh run is
+    // labeled "Art refresh"), which made two chips read the same.
+    historyFilterByKey.set(key, String(HISTORY_TASK_LABELS[key] || run.task_label || key));
   }
   const historyFilterKeys = [
     ...HISTORY_TASK_FILTER_PREFERRED.filter((k) => historyFilterByKey.has(k)),
