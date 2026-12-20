@@ -625,6 +625,40 @@ def init_db(engine=None, convert_ts: bool | None = None):
             extra={'emoji_type': 'debug'},
         )
 
+    try:
+        _ensure_collection_membership_identity_index(engine)
+    except Exception as ex:
+        logger.warning(
+            f"Could not ensure collection_membership unique identity index: {ex}",
+            extra={'emoji_type': 'warning'},
+        )
+
+
+def _ensure_collection_membership_identity_index(engine):
+    """Unique (recipe, media type, tmdb, tvdb) identity for lookahead-exemption membership.
+
+    Existing installs created ``collection_membership`` via ``create_all`` without a
+    uniqueness guarantee, so collapse any duplicate rows first (keep the lowest id), then
+    add the index. Idempotent and safe to run on every startup.
+    """
+    if "collection_membership" not in inspect(engine).get_table_names():
+        return
+    dedupe_sql = text(
+        "DELETE FROM collection_membership a USING collection_membership b "
+        "WHERE a.id > b.id AND a.recipe_id = b.recipe_id AND a.media_type = b.media_type "
+        "AND COALESCE(a.tmdb_id, 0) = COALESCE(b.tmdb_id, 0) "
+        "AND COALESCE(a.tvdb_id, 0) = COALESCE(b.tvdb_id, 0)"
+    )
+    idx_sql = text(
+        "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS ux_collection_membership_identity "
+        "ON collection_membership (recipe_id, media_type, COALESCE(tmdb_id, 0), COALESCE(tvdb_id, 0))"
+    )
+    with engine.begin() as conn:
+        conn.execute(dedupe_sql)
+    with engine.connect() as conn:
+        conn = conn.execution_options(isolation_level='AUTOCOMMIT')
+        conn.execute(idx_sql)
+
 
 def _ensure_placeholder_queue_monitor_index(engine):
     """Partial index for playback-flagged placeholders tracked by the queue monitor."""

@@ -562,7 +562,7 @@ def test_never_prune_uses_auto_add_source_and_preserves_manual_never(monkeypatch
         id=42,
         radarrid=99,
         instance_key="radarr",
-        monitored=False,
+        radarr_monitored=False,
         has_file=False,
         block_placeholder=False,
         force_placeholder=False,
@@ -613,7 +613,7 @@ def test_never_prune_uses_auto_add_source_and_preserves_manual_never(monkeypatch
         id=43,
         radarrid=100,
         instance_key="radarr",
-        monitored=False,
+        radarr_monitored=False,
         has_file=False,
         block_placeholder=True,
         force_placeholder=False,
@@ -1800,4 +1800,468 @@ def test_other_recipes_active_state_flags_stale_and_never_run_siblings():
 
 
 
+
+
+
+# ---------------------------------------------------------------------------
+# 0.14.2: prune guards must read the REAL ORM column names (Movie/Series),
+# not mock attributes. These tests build real in-memory model instances.
+# ---------------------------------------------------------------------------
+
+
+def _prune_with_real_row(monkeypatch, section_type, row, *, prune_mode="never"):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from services.postgres.models import Movie, Series
+    from services.source_of_truth import placeholder_policy
+
+    monkeypatch.setattr(auto_add, "_materialize_policy_change", lambda *a, **k: None)
+    monkeypatch.setattr(auto_add, "_find_row", lambda *a, **k: row)
+    monkeypatch.setattr(auto_add, "_row_has_tag", lambda *a, **k: True)
+
+    class _Session:
+        def add(self, obj):
+            pass
+
+        def commit(self):
+            pass
+
+    @contextmanager
+    def _scope():
+        yield _Session()
+
+    return auto_add._prune_one(
+        section_type=section_type,
+        instance_key="inst",
+        url="http://arr",
+        api_key="k",
+        tag_id=7,
+        entry={"tmdb_id": 1, "tvdb_id": 1},
+        prune_mode=prune_mode,
+        placeholder_policy=placeholder_policy,
+        arr_api=SimpleNamespace(),
+        Movie=Movie,
+        Series=Series,
+        session_scope=_scope,
+    )
+
+
+def _real_movie(**kw):
+    from services.postgres.models import Movie
+
+    base = dict(id=1, radarrid=11, instance_key="inst", has_file=False, radarr_monitored=False,
+                block_placeholder=False, is_deleted=False)
+    base.update(kw)
+    return Movie(**base)
+
+
+def _real_series(**kw):
+    from services.postgres.models import Series
+
+    base = dict(id=2, sonarrid=22, instance_key="inst", has_files=False, episode_files=0,
+                sonarr_monitored=False, block_placeholder=False, is_deleted=False)
+    base.update(kw)
+    return Series(**base)
+
+
+def test_prune_skips_movie_monitored_in_radarr(monkeypatch):
+    row = _real_movie(radarr_monitored=True)
+    assert _prune_with_real_row(monkeypatch, "movie", row) == (False, "skipped")
+
+
+def test_prune_skips_series_monitored_in_sonarr(monkeypatch):
+    row = _real_series(sonarr_monitored=True)
+    assert _prune_with_real_row(monkeypatch, "show", row) == (False, "skipped")
+
+
+def test_prune_skips_series_with_downloaded_episodes(monkeypatch):
+    assert _prune_with_real_row(monkeypatch, "show", _real_series(has_files=True)) == (False, "skipped")
+    assert _prune_with_real_row(monkeypatch, "show", _real_series(episode_files=3)) == (False, "skipped")
+
+
+def test_prune_skips_movie_with_file(monkeypatch):
+    assert _prune_with_real_row(monkeypatch, "movie", _real_movie(has_file=True)) == (False, "skipped")
+
+
+def test_prune_never_applies_to_unmonitored_fileless_series(monkeypatch):
+    row = _real_series()
+    ok, action = _prune_with_real_row(monkeypatch, "show", row)
+    assert (ok, action) == (True, "never")
+    assert row.block_placeholder is True
+
+
+def _auto_add_defn(prune_days=7):
+    return {
+        "auto_add": {
+            "enabled": True,
+            "targets": [{"arr_instance_key": "radarr", "quality_profile_id": 1, "root_folder_path": "/m"}],
+            "prune_days": prune_days,
+            "prune_mode": "remove",
+        }
+    }
+
+
+def test_stale_sibling_hold_does_not_start_grace_clock(monkeypatch):
+    pruned_calls = _stub_run_job_deps(monkeypatch)
+    monkeypatch.setattr(
+        auto_add,
+        "_other_recipes_active_state",
+        lambda *a, **k: (set(), ["Slow sibling"]),
+    )
+    prev = {
+        "auto_add": {
+            "cut_count": 1,
+            "members": {"tmdb:1@radarr": {"tmdb_id": 1, "instance_key": "radarr"}},
+        }
+    }
+    out = auto_add.run_job(
+        recipe_id=1,
+        definition=_auto_add_defn(),
+        section_type="movie",
+        missing_items=[],
+        cut_keys=["tmdb:99"],
+        previous_summary=prev,
+    )
+    assert out["prune_held_stale_siblings"] == ["Slow sibling"]
+    assert "missing_since" not in out["members"]["tmdb:1@radarr"]
+    assert pruned_calls == []
+
+
+def _truncated_prev(cut_count=20, **extra):
+    block = {
+        "cut_count": cut_count,
+        "members": {"tmdb:1@radarr": {"tmdb_id": 1, "instance_key": "radarr"}},
+        "active_cut": [f"tmdb:{i}" for i in range(1, cut_count + 1)],
+    }
+    block.update(extra)
+    return {"auto_add": block}
+
+
+def test_consecutive_truncated_fetches_stay_untrusted(monkeypatch):
+    _stub_run_job_deps(monkeypatch)
+    prev = _truncated_prev()
+    for expected_streak in (1, 2, 3):
+        out = auto_add.run_job(
+            recipe_id=1,
+            definition=_auto_add_defn(),
+            section_type="movie",
+            missing_items=[],
+            cut_keys=["tmdb:98", "tmdb:99"],
+            previous_summary=prev,
+            other_active_keys=set(),
+        )
+        assert out["fetch_untrusted"] is True
+        assert out["cut_count"] == 20  # last trusted baseline is preserved, never zeroed
+        assert out["untrusted_streak"] == expected_streak
+        assert out["pruned"] == 0
+        prev = {"auto_add": out}
+
+
+def test_real_shrink_is_accepted_after_streak_limit(monkeypatch):
+    _stub_run_job_deps(monkeypatch)
+    prev = _truncated_prev(fetch_untrusted=True, untrusted_streak=auto_add.MAX_UNTRUSTED_STREAK)
+    out = auto_add.run_job(
+        recipe_id=1,
+        definition=_auto_add_defn(),
+        section_type="movie",
+        missing_items=[],
+        cut_keys=["tmdb:98", "tmdb:99"],
+        previous_summary=prev,
+        other_active_keys=set(),
+    )
+    assert out["fetch_untrusted"] is False
+    assert out["cut_count"] == 2
+    assert out["untrusted_streak"] == 0
+
+
+def test_ledger_entry_protected_when_cut_uses_other_id_type(monkeypatch):
+    """Ledger keys are tvdb-first for shows; the engine cut is tmdb-first. Same title must match."""
+    from datetime import datetime, timedelta, timezone
+
+    pruned_calls = _stub_run_job_deps(monkeypatch)
+    old = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    prev = {
+        "auto_add": {
+            "cut_count": 1,
+            "members": {
+                "tvdb:555@sonarr": {
+                    "tvdb_id": 555,
+                    "tmdb_id": 9001,
+                    "instance_key": "sonarr",
+                    "missing_since": old,
+                },
+            },
+        }
+    }
+    defn = _auto_add_defn()
+    defn["auto_add"]["targets"][0]["arr_instance_key"] = "sonarr"
+    out = auto_add.run_job(
+        recipe_id=1,
+        definition=defn,
+        section_type="show",
+        missing_items=[],
+        cut_keys=["tmdb:9001"],  # still on the list, keyed by tmdb
+        previous_summary=prev,
+        other_active_keys=set(),
+    )
+    assert pruned_calls == []
+    assert "missing_since" not in out["members"]["tvdb:555@sonarr"]
+
+
+def test_carry_auto_add_ledger_keeps_prior_ledger_on_failed_or_inactive_summary():
+    from services.collections import engine
+
+    prior = {"status": "ok", "auto_add": {"members": {"tmdb:1@radarr": {}}, "active_cut": ["tmdb:1"], "cut_count": 1}}
+
+    failed = engine._carry_auto_add_ledger(prior, {"status": "error", "error": "boom"})
+    assert failed["auto_add"]["active_cut"] == ["tmdb:1"]
+    assert failed["auto_add"]["members"] == {"tmdb:1@radarr": {}}
+
+    # A fresh Auto Add block from the current run always wins.
+    fresh = engine._carry_auto_add_ledger(prior, {"status": "ok", "auto_add": {"active_cut": ["tmdb:2"]}})
+    assert fresh["auto_add"]["active_cut"] == ["tmdb:2"]
+
+    # No prior ledger: nothing is invented.
+    assert "auto_add" not in engine._carry_auto_add_ledger(None, {"status": "cleared"})
+    assert "auto_add" not in engine._carry_auto_add_ledger({"status": "ok"}, {"status": "cleared"})
+
+
+def _fake_sibling_scope(recipes):
+    from contextlib import contextmanager
+
+    class _Query:
+        def filter(self, *a, **k):
+            return self
+
+        def all(self):
+            return recipes
+
+    class _Session:
+        def query(self, *a, **k):
+            return _Query()
+
+    @contextmanager
+    def _scope():
+        yield _Session()
+
+    return _scope
+
+
+def _sibling(name, *, last_run_at, summary, window=None, enabled=True):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        id=hash(name) % 1000,
+        name=name,
+        definition={"auto_add": {"enabled": enabled}},
+        last_run_at=last_run_at,
+        last_run_summary=summary,
+        active_window=window,
+    )
+
+
+def test_sibling_state_protects_paused_sibling_without_marking_it_stale():
+    from datetime import datetime, timedelta, timezone
+
+    old = datetime.now(timezone.utc) - timedelta(days=30)
+    paused = _sibling(
+        "Paused",
+        last_run_at=old,
+        summary={"auto_add": {"skipped": "paused", "active_cut": ["tmdb:1"], "members": {}}},
+    )
+    active, stale = auto_add._other_recipes_active_state(
+        _fake_sibling_scope([paused]),
+        exclude_recipe_id=99,
+        section_type="movie",
+        now=datetime.now(timezone.utc),
+        stale_after=timedelta(days=7),
+    )
+    assert "tmdb:1" in active
+    assert stale == []
+
+
+def test_sibling_state_recent_run_without_auto_add_block_is_stale():
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    nobody = _sibling("No ledger", last_run_at=now - timedelta(hours=1), summary={"status": "error"})
+    active, stale = auto_add._other_recipes_active_state(
+        _fake_sibling_scope([nobody]),
+        exclude_recipe_id=99,
+        section_type="movie",
+        now=now,
+        stale_after=timedelta(days=7),
+    )
+    assert stale == ["No ledger"]
+
+
+def test_sibling_state_database_error_holds_prune():
+    from contextlib import contextmanager
+    from datetime import datetime, timedelta, timezone
+
+    @contextmanager
+    def _broken_scope():
+        raise RuntimeError("db down")
+        yield
+
+    active, stale = auto_add._other_recipes_active_state(
+        _broken_scope,
+        exclude_recipe_id=99,
+        section_type="movie",
+        now=datetime.now(timezone.utc),
+        stale_after=timedelta(days=7),
+    )
+    assert active == set()
+    assert stale  # run_job holds prune when sibling state is unreadable
+
+
+def test_dedupe_rows_does_not_collapse_rows_missing_primary_id():
+    from types import SimpleNamespace
+
+    from services.collections import engine
+
+    rows = [
+        SimpleNamespace(id=1, tmdbid=None, tvdbid=None, imdbid="tt1"),
+        SimpleNamespace(id=2, tmdbid=None, tvdbid=None, imdbid="tt2"),
+        SimpleNamespace(id=3, tmdbid=None, tvdbid=None, imdbid="tt2"),  # same title, other instance
+        SimpleNamespace(id=4, tmdbid=None, tvdbid=None, imdbid=None),
+        SimpleNamespace(id=5, tmdbid=7, tvdbid=None, imdbid=None),
+        SimpleNamespace(id=6, tmdbid=7, tvdbid=None, imdbid=None),
+    ]
+    kept = engine._dedupe_rows(rows, "movie")
+    assert [r.id for r in kept] == [1, 2, 4, 5]
+
+
+def test_run_recipe_skips_overlapping_run_for_same_recipe(monkeypatch):
+    import threading
+
+    from services.collections import engine
+
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def _slow(recipe_id, *, allow_post_materialization_followup=True):
+        calls.append(recipe_id)
+        started.set()
+        release.wait(timeout=5)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(engine, "_run_recipe_locked", _slow)
+    first = {}
+    t = threading.Thread(target=lambda: first.update(engine.run_recipe(424242)))
+    t.start()
+    assert started.wait(timeout=5)
+    assert engine.run_recipe(424242) == {"status": "skipped", "reason": "already_running"}
+    # A different recipe is not blocked.
+    started.clear()
+    other = engine.run_recipe(424243)
+    assert other == {"status": "ok"}
+    release.set()
+    t.join(timeout=5)
+    assert first == {"status": "ok"}
+    # Lock is released afterwards.
+    assert engine.run_recipe(424242) == {"status": "ok"}
+
+
+class _MembershipSession:
+    def __init__(self, rows):
+        self.rows = list(rows)
+        self.deleted = []
+
+    def query(self, *a, **k):
+        return self
+
+    def filter(self, *a, **k):
+        return self
+
+    def all(self):
+        return list(self.rows)
+
+    def add(self, obj):
+        if obj not in self.rows:
+            self.rows.append(obj)
+
+    def delete(self, obj):
+        self.deleted.append(obj)
+        if obj in self.rows:
+            self.rows.remove(obj)
+
+
+def _member_rows(n, *, seen):
+    from services.postgres.models import CollectionMembership
+
+    return [
+        CollectionMembership(
+            id=i, recipe_id=1, media_type="movie", tmdb_id=1000 + i, tvdb_id=None,
+            in_active_cut=True, last_seen_in_cut=seen, grace_until=None,
+        )
+        for i in range(1, n + 1)
+    ]
+
+
+def test_membership_truncated_cut_does_not_start_grace_when_auto_add_is_off():
+    from datetime import datetime, timedelta, timezone
+
+    from services.collections.membership import sync_recipe_memberships
+
+    now = datetime.now(timezone.utc)
+    session = _MembershipSession(_member_rows(10, seen=now - timedelta(hours=2)))
+    out = sync_recipe_memberships(
+        session,
+        recipe_id=1,
+        media_type="movie",
+        active_identities=[{"tmdb_id": 1001}],  # short fetch: 1 of 10
+        prune_days=2,
+        ignore_lookahead=True,
+        hold_grace=False,
+        now=now,
+    )
+    assert out["held"] is True
+    assert out["removed"] == 0
+    # Departing rows were left untouched (still in the active cut, no grace window started).
+    departing = [r for r in session.rows if r.tmdb_id != 1001]
+    assert departing and all(r.in_active_cut and r.grace_until is None for r in departing)
+
+
+def test_membership_real_shrink_is_accepted_after_hold_window():
+    from datetime import datetime, timedelta, timezone
+
+    from services.collections.membership import TRUNCATION_ACCEPT_AFTER, sync_recipe_memberships
+
+    now = datetime.now(timezone.utc)
+    session = _MembershipSession(_member_rows(10, seen=now - TRUNCATION_ACCEPT_AFTER - timedelta(hours=1)))
+    out = sync_recipe_memberships(
+        session,
+        recipe_id=1,
+        media_type="movie",
+        active_identities=[{"tmdb_id": 1001}],
+        prune_days=2,
+        ignore_lookahead=True,
+        now=now,
+    )
+    assert not out.get("held")
+    departing = [r for r in session.rows if r.tmdb_id != 1001]
+    assert departing and all((not r.in_active_cut) and r.grace_until is not None for r in departing)
+
+
+def test_membership_small_normal_change_is_not_held():
+    from datetime import datetime, timedelta, timezone
+
+    from services.collections.membership import sync_recipe_memberships
+
+    now = datetime.now(timezone.utc)
+    session = _MembershipSession(_member_rows(10, seen=now - timedelta(hours=1)))
+    out = sync_recipe_memberships(
+        session,
+        recipe_id=1,
+        media_type="movie",
+        active_identities=[{"tmdb_id": 1000 + i} for i in range(1, 9)],  # 8 of 10
+        prune_days=2,
+        ignore_lookahead=True,
+        now=now,
+    )
+    assert not out.get("held")
+    assert out["grace"] == 2
 
