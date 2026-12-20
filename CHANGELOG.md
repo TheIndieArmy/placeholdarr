@@ -9,6 +9,11 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+### Fixed
+
+- **Checkboxes in Firefox-based browsers**: Clicking a checked box inside a label (for example the Plex library list when creating a collection) no longer toggles twice, so it deselects instead of snapping back.
+- **Collection Set TMDB options without a library**: Region and other TMDB choices now load before a Plex library is selected, instead of showing only US.
+
 ## Pre-release
 
 ## Released
