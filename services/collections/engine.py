@@ -1434,6 +1434,11 @@ def _dedupe_rows(rows: list[Any], section_type: str) -> list[Any]:
     deduped = []
     for row in rows:
         key = row.tmdbid if section_type == "movie" else row.tvdbid
+        if not key:
+            # Rows without the primary id (IMDB-only, partially synced) must not collapse into
+            # one another; fall back to the next best identity, then the row itself.
+            imdb = str(getattr(row, "imdbid", None) or "").strip()
+            key = ("imdb", imdb) if imdb else ("row", getattr(row, "id", None) or id(row))
         if key in seen:
             continue
         seen.add(key)
@@ -3486,12 +3491,50 @@ def _schedule_post_materialization_followup(
     t.start()
 
 
+_RECIPE_RUN_LOCKS: dict[int, threading.Lock] = {}
+_RECIPE_RUN_LOCKS_GUARD = threading.Lock()
+
+
+def _recipe_run_lock(recipe_id: int) -> threading.Lock:
+    with _RECIPE_RUN_LOCKS_GUARD:
+        lock = _RECIPE_RUN_LOCKS.get(int(recipe_id))
+        if lock is None:
+            lock = threading.Lock()
+            _RECIPE_RUN_LOCKS[int(recipe_id)] = lock
+        return lock
+
+
 def run_recipe(
     recipe_id: int,
     *,
     allow_post_materialization_followup: bool = True,
 ) -> dict[str, Any]:
-    """Execute one recipe end-to-end and persist its run summary."""
+    """Execute one recipe end-to-end and persist its run summary.
+
+    Only one run per recipe at a time: a manual Run now that overlaps a scheduled run (or a
+    second click) returns ``skipped`` instead of racing the same Plex collection and ledger.
+    """
+    lock = _recipe_run_lock(int(recipe_id))
+    if not lock.acquire(blocking=False):
+        logger.info(
+            f"Collections: recipe #{recipe_id} is already running; skipping overlapping run",
+            extra={"emoji_type": "info"},
+        )
+        return {"status": "skipped", "reason": "already_running"}
+    try:
+        return _run_recipe_locked(
+            int(recipe_id),
+            allow_post_materialization_followup=allow_post_materialization_followup,
+        )
+    finally:
+        lock.release()
+
+
+def _run_recipe_locked(
+    recipe_id: int,
+    *,
+    allow_post_materialization_followup: bool = True,
+) -> dict[str, Any]:
     _cancel_post_materialization_waiter(int(recipe_id))
     # Clear stale Plex section listing/index caches at the start of every recipe run so a new
     # Run now or scheduled run always sees recently scanned items, while sub-collections inside
@@ -3806,7 +3849,10 @@ def run_recipe(
     with session_scope() as session:
         recipe = session.query(CollectionRecipe).filter(CollectionRecipe.id == recipe_id).first()
         if recipe is not None:
-            recipe.last_run_at = datetime.now(timezone.utc)
+            if summary.get("status") != "paused":
+                # A paused run did no work; stamping last_run_at would push the next real
+                # run out by a full interval once Coming Soon is turned back on.
+                recipe.last_run_at = datetime.now(timezone.utc)
             summary = _carry_auto_add_ledger(recipe.last_run_summary, summary)
             recipe.last_run_summary = summary
             if summary.get("status") == "ok" and not sets_mod.is_collection_set_definition(definition):
@@ -4292,8 +4338,12 @@ def run_all_enabled_recipes(*, force: bool = False, default_interval_hours: int 
         except RecipeValidationError as exc:
             summary = {"status": "error", "error": str(exc)}
         results["recipes"][str(recipe_id)] = summary
-        if summary.get("status") == "ok":
+        status = summary.get("status")
+        if status == "ok":
             results["ok"] += 1
+        elif status in ("paused", "skipped"):
+            # Paused (Coming Soon off) or an overlapping run: intentional, not a failure.
+            results["skipped"] += 1
         else:
             results["failed"] += 1
     return results

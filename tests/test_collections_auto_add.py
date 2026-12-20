@@ -2025,3 +2025,141 @@ def test_carry_auto_add_ledger_keeps_prior_ledger_on_failed_or_inactive_summary(
     # No prior ledger: nothing is invented.
     assert "auto_add" not in engine._carry_auto_add_ledger(None, {"status": "cleared"})
     assert "auto_add" not in engine._carry_auto_add_ledger({"status": "ok"}, {"status": "cleared"})
+
+
+def _fake_sibling_scope(recipes):
+    from contextlib import contextmanager
+
+    class _Query:
+        def filter(self, *a, **k):
+            return self
+
+        def all(self):
+            return recipes
+
+    class _Session:
+        def query(self, *a, **k):
+            return _Query()
+
+    @contextmanager
+    def _scope():
+        yield _Session()
+
+    return _scope
+
+
+def _sibling(name, *, last_run_at, summary, window=None, enabled=True):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        id=hash(name) % 1000,
+        name=name,
+        definition={"auto_add": {"enabled": enabled}},
+        last_run_at=last_run_at,
+        last_run_summary=summary,
+        active_window=window,
+    )
+
+
+def test_sibling_state_protects_paused_sibling_without_marking_it_stale():
+    from datetime import datetime, timedelta, timezone
+
+    old = datetime.now(timezone.utc) - timedelta(days=30)
+    paused = _sibling(
+        "Paused",
+        last_run_at=old,
+        summary={"auto_add": {"skipped": "paused", "active_cut": ["tmdb:1"], "members": {}}},
+    )
+    active, stale = auto_add._other_recipes_active_state(
+        _fake_sibling_scope([paused]),
+        exclude_recipe_id=99,
+        section_type="movie",
+        now=datetime.now(timezone.utc),
+        stale_after=timedelta(days=7),
+    )
+    assert "tmdb:1" in active
+    assert stale == []
+
+
+def test_sibling_state_recent_run_without_auto_add_block_is_stale():
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    nobody = _sibling("No ledger", last_run_at=now - timedelta(hours=1), summary={"status": "error"})
+    active, stale = auto_add._other_recipes_active_state(
+        _fake_sibling_scope([nobody]),
+        exclude_recipe_id=99,
+        section_type="movie",
+        now=now,
+        stale_after=timedelta(days=7),
+    )
+    assert stale == ["No ledger"]
+
+
+def test_sibling_state_database_error_holds_prune():
+    from contextlib import contextmanager
+    from datetime import datetime, timedelta, timezone
+
+    @contextmanager
+    def _broken_scope():
+        raise RuntimeError("db down")
+        yield
+
+    active, stale = auto_add._other_recipes_active_state(
+        _broken_scope,
+        exclude_recipe_id=99,
+        section_type="movie",
+        now=datetime.now(timezone.utc),
+        stale_after=timedelta(days=7),
+    )
+    assert active == set()
+    assert stale  # run_job holds prune when sibling state is unreadable
+
+
+def test_dedupe_rows_does_not_collapse_rows_missing_primary_id():
+    from types import SimpleNamespace
+
+    from services.collections import engine
+
+    rows = [
+        SimpleNamespace(id=1, tmdbid=None, tvdbid=None, imdbid="tt1"),
+        SimpleNamespace(id=2, tmdbid=None, tvdbid=None, imdbid="tt2"),
+        SimpleNamespace(id=3, tmdbid=None, tvdbid=None, imdbid="tt2"),  # same title, other instance
+        SimpleNamespace(id=4, tmdbid=None, tvdbid=None, imdbid=None),
+        SimpleNamespace(id=5, tmdbid=7, tvdbid=None, imdbid=None),
+        SimpleNamespace(id=6, tmdbid=7, tvdbid=None, imdbid=None),
+    ]
+    kept = engine._dedupe_rows(rows, "movie")
+    assert [r.id for r in kept] == [1, 2, 4, 5]
+
+
+def test_run_recipe_skips_overlapping_run_for_same_recipe(monkeypatch):
+    import threading
+
+    from services.collections import engine
+
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def _slow(recipe_id, *, allow_post_materialization_followup=True):
+        calls.append(recipe_id)
+        started.set()
+        release.wait(timeout=5)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(engine, "_run_recipe_locked", _slow)
+    first = {}
+    t = threading.Thread(target=lambda: first.update(engine.run_recipe(424242)))
+    t.start()
+    assert started.wait(timeout=5)
+    assert engine.run_recipe(424242) == {"status": "skipped", "reason": "already_running"}
+    # A different recipe is not blocked.
+    started.clear()
+    other = engine.run_recipe(424243)
+    assert other == {"status": "ok"}
+    release.set()
+    t.join(timeout=5)
+    assert first == {"status": "ok"}
+    # Lock is released afterwards.
+    assert engine.run_recipe(424242) == {"status": "ok"}

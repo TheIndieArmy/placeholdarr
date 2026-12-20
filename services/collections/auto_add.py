@@ -211,22 +211,30 @@ def _other_recipes_active_state(
                 defn = recipe.definition if isinstance(recipe.definition, dict) else {}
                 if not auto_add_enabled(defn):
                     continue
+                label = str(getattr(recipe, "name", "") or f"#{getattr(recipe, 'id', '?')}")
+                summary = recipe.last_run_summary if isinstance(recipe.last_run_summary, dict) else {}
+                aa = summary.get("auto_add") if isinstance(summary.get("auto_add"), dict) else {}
+
+                # Off-season and paused siblings do not run, so they are never "stale", but the
+                # titles they last held stay protected so a running sibling cannot prune them.
+                dormant = False
                 active_window = getattr(recipe, "active_window", None)
                 if callable(window_is_active) and isinstance(active_window, dict):
                     if not window_is_active(active_window):
-                        continue
-                summary = recipe.last_run_summary if isinstance(recipe.last_run_summary, dict) else {}
-                aa = summary.get("auto_add") if isinstance(summary.get("auto_add"), dict) else {}
-                if aa.get("skipped") in ("disabled", "paused"):
+                        dormant = True
+                if aa.get("skipped") == "paused":
+                    dormant = True
+                if aa.get("skipped") == "disabled":
                     continue
-                label = str(getattr(recipe, "name", "") or f"#{getattr(recipe, 'id', '?')}")
-                last_run = getattr(recipe, "last_run_at", None)
-                if isinstance(last_run, str):
-                    last_run = _parse_ts(last_run)
-                elif isinstance(last_run, datetime) and last_run.tzinfo is None:
-                    last_run = last_run.replace(tzinfo=timezone.utc)
-                if stale_after is not None:
-                    if last_run is None or (check_now - last_run) > stale_after:
+
+                if not dormant and stale_after is not None:
+                    last_run = getattr(recipe, "last_run_at", None)
+                    if isinstance(last_run, str):
+                        last_run = _parse_ts(last_run)
+                    elif isinstance(last_run, datetime) and last_run.tzinfo is None:
+                        last_run = last_run.replace(tzinfo=timezone.utc)
+                    # A sibling that ran recently but wrote no Auto Add block has an unknown cut.
+                    if last_run is None or (check_now - last_run) > stale_after or not aa:
                         stale_siblings.append(label)
                 if not aa:
                     continue
@@ -240,14 +248,14 @@ def _other_recipes_active_state(
                 if isinstance(raw_members, dict):
                     for key, meta in raw_members.items():
                         if isinstance(meta, dict) and not meta.get("missing_since"):
-                            base = str(key or "").split("@", 1)[0].strip()
-                            if base:
-                                active.add(base)
+                            active.update(_entry_alias_keys(key, meta))
     except Exception as exc:
         logger.warning(
             f"Collections auto-add: failed reading other recipes' active cuts: {exc}",
             extra={"emoji_type": "warning"},
         )
+        # Unknown sibling state: fail closed so prune is held rather than running unprotected.
+        stale_siblings.append("(sibling recipes unreadable)")
     return active, stale_siblings
 
 
