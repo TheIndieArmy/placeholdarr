@@ -9,6 +9,16 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+## Pre-release
+
+## Released
+
+## [0.14.2] - 2026-12-20
+
+### Summary
+
+Fixes Collections Auto Add so it can no longer prune or set to Never titles you monitored or already have files for, and tightens the safeguards that decide when Auto Add and Match list membership are allowed to remove anything.
+
 ### Fixed
 
 - **Auto Add prune ignored Arr monitoring**: Prune read a field that does not exist, so titles you monitored in Radarr or Sonarr could still be pruned. It now reads `radarr_monitored` / `sonarr_monitored`.
@@ -29,10 +39,6 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 - **Empty TMDB Collection Set**: A set whose lists really became empty no longer holds Match list membership forever.
 - **Collection Set preview totals**: Titles that appear in several children are counted once in the set totals.
 - **Match list membership uniqueness**: `collection_membership` now has a unique index per recipe and title. Existing duplicate rows are collapsed on startup.
-
-## Pre-release
-
-## Released
 
 ## [0.14.1] - 2026-12-18
 

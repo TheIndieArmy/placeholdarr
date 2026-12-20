@@ -659,6 +659,18 @@ NOTICES: tuple[WhatsNewNotice, ...] = (
         cta_label="Open Collections",
         cta_path="/collections",
     ),
+    WhatsNewNotice(
+        id="auto-add-safety-0-14-2",
+        since_version="0.14.2",
+        title="Safer Auto Add pruning",
+        body=(
+            "Auto Add no longer removes or sets to Never a title you've monitored in Radarr or "
+            "Sonarr, or one that already has files. It also waits longer before pruning when a "
+            "list looks incomplete, and keeps its records after a failed or out-of-season run."
+        ),
+        cta_label="Open Collections",
+        cta_path="/collections",
+    ),
 )
 
 
