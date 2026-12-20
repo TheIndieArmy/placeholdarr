@@ -13,7 +13,7 @@ from core.logger import logger
 from services.messages import render as render_message
 from services.placeholders import ensure_placeholder_file, resolve_calendar_variant_dummy_path
 from services.postgres.db import get_session
-from services.postgres.models import Episode, Movie, Placeholder
+from services.postgres.models import Episode, Movie, Placeholder, Season, Series
 from services.app_timezone import local_today
 from services.source_of_truth.status_intent import DisplayStatus, StatusIntent, StatusSource
 
