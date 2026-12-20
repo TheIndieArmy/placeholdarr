@@ -17,11 +17,12 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ### Summary
 
-Fixes the calendar sync skipping every status and poster update, which left titles on their Coming Soon posters after release day. Also fixes a duplicate filter chip on the Maintenance runs page.
+Fixes the calendar sync skipping every status and poster update, which left titles on their Coming Soon posters after release day. Also keeps pinned titles on Coming Soon while they wait for a digital date, and fixes a duplicate filter chip on the Maintenance runs page.
 
 ### Fixed
 
 - **Calendar sync skipped status updates**: A missing import made every release-window chunk that included TV episodes fail with `name 'Season' is not defined`. Coming Soon countdowns, release-day status changes, and the poster rebakes that follow them did not run. This was introduced in 0.14.0.
+- **Pinned titles flipped to Request while still in theaters**: Titles kept on Coming Soon by a collection (such as a trending list) fell back to their theatrical date when the preferred digital or physical date was missing. Once that theatrical date passed, they switched to the standard poster. Past dates are no longer used as a fallback, so they stay on Coming Soon with a TBD label until the preferred date is known.
 - **Duplicate "Art refresh" chip on Maintenance runs**: Art-only placeholder refresh runs were labeled "Art refresh", so two filter chips read the same. Each task type now has a fixed label, and placeholder refresh reads "Placeholder refresh".
 
 ## [0.14.3] - 2026-12-20
