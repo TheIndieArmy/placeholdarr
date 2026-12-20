@@ -9,14 +9,20 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+## Pre-release
+
+## Released
+
+## [0.14.4] - 2026-12-20
+
+### Summary
+
+Fixes the calendar sync skipping every status and poster update, which left titles on their Coming Soon posters after release day. Also fixes a duplicate filter chip on the Maintenance runs page.
+
 ### Fixed
 
 - **Calendar sync skipped status updates**: A missing import made every release-window chunk that included TV episodes fail with `name 'Season' is not defined`. Coming Soon countdowns, release-day status changes, and the poster rebakes that follow them did not run. This was introduced in 0.14.0.
 - **Duplicate "Art refresh" chip on Maintenance runs**: Art-only placeholder refresh runs were labeled "Art refresh", so two filter chips read the same. Each task type now has a fixed label, and placeholder refresh reads "Placeholder refresh".
-
-## Pre-release
-
-## Released
 
 ## [0.14.3] - 2026-12-20
 
