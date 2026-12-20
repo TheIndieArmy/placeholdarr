@@ -9,6 +9,16 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+### Fixed
+
+- **Auto Add prune ignored Arr monitoring**: Prune read a field that does not exist, so titles you monitored in Radarr or Sonarr could still be pruned. It now reads `radarr_monitored` / `sonarr_monitored`.
+- **Auto Add prune ignored downloaded TV episodes**: Prune read the wrong file-count fields, so a show with downloaded episodes could still be removed or set to Never. It now reads `has_files` / `episode_files`.
+- **Auto Add grace clock ran during a sibling hold**: While prune was held for a stale sibling recipe, titles still collected a "missing since" date, so prune could fire as soon as the hold lifted. The clock now waits for the hold.
+- **Auto Add truncated-fetch guard reset after one run**: A second short TMDB fetch in a row could prune. The last trusted list size is now kept, and a real shrink is accepted after three held runs.
+- **Auto Add on catalog-backed recipes**: The current list was not passed to Auto Add, so titles still on the list could be pruned after the grace period. It now receives the real list.
+- **Auto Add matching across ID types**: A title kept under a TVDB id no longer looks missing when the list uses its TMDB id (and the reverse).
+- **Failed and out-of-season runs kept the Auto Add ledger**: A failed run, or a seasonal keep, clear or delete, no longer erases the Auto Add ledger that sibling recipes use for prune protection.
+
 ## Pre-release
 
 ## Released

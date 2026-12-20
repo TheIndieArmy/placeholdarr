@@ -18,6 +18,10 @@ MIN_PRUNE_DAYS = 1
 MAX_PRUNE_DAYS = 90
 PRUNE_MODES = ("remove", "never")
 MAX_BATCH = 100
+# Truncated-fetch guard: only judge a cut as "truncated" once the last trusted cut had this many
+# titles, and accept a real shrink after this many consecutive held runs.
+MIN_TRUNCATION_BASELINE = 3
+MAX_UNTRUSTED_STREAK = 3
 
 
 class AutoAddConfigError(ValueError):
@@ -336,9 +340,14 @@ def run_job(
     prev = dict(prev_block.get("members") or {})
 
     # Fetch-safety guard: a sharply truncated TMDB fetch must not start or advance prune.
-    prev_cut_count = int(prev_block.get("cut_count") or 0) if not prev_block.get("fetch_untrusted") else 0
-    fetch_untrusted = prev_cut_count >= 4 and len(cut_set) < max(1, prev_cut_count // 2)
-    hold_prune = fetch_untrusted or bool(skip_prune)
+    # The baseline is the last TRUSTED cut size; untrusted runs preserve it (they do not zero it),
+    # so a second consecutive truncated fetch is still held. A list that really did shrink is
+    # accepted after MAX_UNTRUSTED_STREAK held runs in a row so prune cannot be blocked forever.
+    prev_cut_count = int(prev_block.get("cut_count") or 0)
+    prev_streak = int(prev_block.get("untrusted_streak") or 0) if prev_block.get("fetch_untrusted") else 0
+    looks_truncated = prev_cut_count >= MIN_TRUNCATION_BASELINE and len(cut_set) < max(1, prev_cut_count // 2)
+    fetch_untrusted = looks_truncated and prev_streak < MAX_UNTRUSTED_STREAK
+    untrusted_streak = prev_streak + 1 if fetch_untrusted else 0
 
     now = _utcnow()
     prune_days = int(block["prune_days"])
@@ -358,6 +367,11 @@ def run_job(
         other_active = {str(k) for k in other_active_keys if k}
     protected_keys = cut_set | other_active
 
+    # Hold the prune clock (not just the prune call) while the cut is untrusted, the caller asked
+    # to skip prune, or a sibling recipe's cut is unknown/stale. Otherwise ``missing_since`` keeps
+    # aging during the hold and prune fires the moment the hold lifts.
+    hold_prune = fetch_untrusted or bool(skip_prune) or bool(stale_siblings)
+
     members: dict[str, dict[str, Any]] = {}
     protected_by_other = 0
     for key, meta in prev.items():
@@ -366,8 +380,9 @@ def run_job(
         entry = dict(meta)
         # Ledger keys are "id" or "id@instance". Title stays protected if on ANY active cut.
         base = key.split("@", 1)[0]
-        if base in protected_keys:
-            if base not in cut_set and base in other_active:
+        aliases = _entry_alias_keys(key, entry)
+        if aliases & protected_keys:
+            if not (aliases & cut_set) and (aliases & other_active):
                 protected_by_other += 1
             entry.pop("missing_since", None)
             entry.setdefault("since", _iso(now))
@@ -447,17 +462,16 @@ def run_job(
     soft_never = 0
     prune_skipped = 0
 
-    if stale_siblings and not hold_prune:
+    if stale_siblings:
         logger.info(
             f"Collections auto-add: holding prune for recipe={recipe_id} because sibling Auto Add "
             f"recipe(s) have not run recently: {', '.join(stale_siblings)}",
             extra={"emoji_type": "info"},
         )
 
-    if not hold_prune and not stale_siblings:
+    if not hold_prune:
         for key, entry in list(members.items()):
-            base = key.split("@", 1)[0]
-            if base in protected_keys:
+            if _entry_alias_keys(key, entry) & protected_keys:
                 continue
             missing_since = _parse_ts(entry.get("missing_since"))
             if missing_since is None:
@@ -520,6 +534,7 @@ def run_job(
         "tag": tag_label,
         "prune_mode": prune_mode,
         "cut_count": prev_cut_count if fetch_untrusted else len(cut_set),
+        "untrusted_streak": untrusted_streak,
         "targets": len(resolved),
     }
     if stale_siblings:
@@ -531,6 +546,30 @@ def run_job(
         extra={"emoji_type": "info"},
     )
     return summary
+
+
+def _entry_alias_keys(key: str, entry: dict[str, Any]) -> set[str]:
+    """Every identity key a ledger entry can be matched by.
+
+    Ledger keys use one id (movies: tmdb first; shows: tvdb first) while a recipe cut may
+    carry a different id for the same title (engine keys are tmdb first). Matching on all
+    stored ids keeps a title that is still on a list from looking "missing".
+    """
+    out: set[str] = set()
+    base = str(key or "").split("@", 1)[0].strip()
+    if base:
+        out.add(base)
+    for field, prefix in (("tmdb_id", "tmdb"), ("tvdb_id", "tvdb")):
+        try:
+            value = int(entry.get(field) or 0)
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            out.add(f"{prefix}:{value}")
+    imdb = str(entry.get("imdb_id") or "").strip()
+    if imdb:
+        out.add(f"imdb:{imdb}")
+    return out
 
 
 def _item_key(item: dict[str, Any], section_type: str) -> Optional[str]:
@@ -572,11 +611,15 @@ def _prune_one(
         row = _find_row(session, Movie, Series, section_type, instance_key, entry)
         if row is None:
             return True, "removed"  # already gone from our catalog
-        if bool(getattr(row, "monitored", False)):
+        # Real column names: Movie.radarr_monitored / Movie.has_file,
+        # Series.sonarr_monitored / Series.has_files / Series.episode_files.
+        monitored_attr = "radarr_monitored" if section_type == "movie" else "sonarr_monitored"
+        if bool(getattr(row, monitored_attr, False)):
             return False, "skipped"
-        has_file = bool(getattr(row, "has_file", False))
         if section_type == "show":
-            has_file = has_file or int(getattr(row, "episode_file_count", 0) or 0) > 0
+            has_file = bool(getattr(row, "has_files", False)) or int(getattr(row, "episode_files", 0) or 0) > 0
+        else:
+            has_file = bool(getattr(row, "has_file", False))
         if has_file:
             return False, "skipped"
         if bool(getattr(row, "block_placeholder", False)):

@@ -3626,6 +3626,9 @@ def run_recipe(
                     ident = _row_membership_identity(row, section_type)
                     if ident:
                         active_identities.append(ident)
+                # Catalog-backed cut: Auto Add needs the real cut keys too, otherwise titles
+                # still on the list look "missing" and can be pruned after the grace period.
+                cut_keys = _missing_identity_keys(active_identities)
 
             if use_auto_add:
                 pre_primary = _evaluate(
@@ -3804,6 +3807,7 @@ def run_recipe(
         recipe = session.query(CollectionRecipe).filter(CollectionRecipe.id == recipe_id).first()
         if recipe is not None:
             recipe.last_run_at = datetime.now(timezone.utc)
+            summary = _carry_auto_add_ledger(recipe.last_run_summary, summary)
             recipe.last_run_summary = summary
             if summary.get("status") == "ok" and not sets_mod.is_collection_set_definition(definition):
                 recipe.plex_collection_keys = keys_map
@@ -3926,6 +3930,20 @@ def _applied_inactive_action(summary: Optional[dict[str, Any]]) -> Optional[str]
     return None
 
 
+def _carry_auto_add_ledger(previous_summary: Any, summary: dict[str, Any]) -> dict[str, Any]:
+    """Keep the prior Auto Add ledger when a run/inactive pass writes a summary without one.
+
+    Failed runs, seasonal keep/clear/delete and Auto Add being switched off all replace
+    ``last_run_summary``. Dropping ``auto_add`` would erase the ledger (grace clocks,
+    owned titles) and the active cut that sibling recipes read for prune protection.
+    """
+    if not isinstance(summary, dict) or isinstance(summary.get("auto_add"), dict):
+        return summary
+    if isinstance(previous_summary, dict) and isinstance(previous_summary.get("auto_add"), dict):
+        summary["auto_add"] = dict(previous_summary["auto_add"])
+    return summary
+
+
 def _persist_inactive_summary(
     recipe_id: int,
     summary: dict[str, Any],
@@ -3936,6 +3954,7 @@ def _persist_inactive_summary(
         recipe = session.query(CollectionRecipe).filter(CollectionRecipe.id == recipe_id).first()
         if recipe is not None:
             recipe.last_run_at = datetime.now(timezone.utc)
+            summary = _carry_auto_add_ledger(recipe.last_run_summary, summary)
             recipe.last_run_summary = summary
             if keys_map is not None and summary.get("status") in ("cleared", "removed"):
                 recipe.plex_collection_keys = keys_map
@@ -4089,6 +4108,7 @@ def _clear_recipe_collection(recipe_id: int) -> dict[str, Any]:
         recipe = session.query(CollectionRecipe).filter(CollectionRecipe.id == recipe_id).first()
         if recipe is not None:
             recipe.last_run_at = datetime.now(timezone.utc)
+            summary = _carry_auto_add_ledger(recipe.last_run_summary, summary)
             recipe.last_run_summary = summary
             if summary.get("status") == "cleared":
                 recipe.plex_collection_keys = keys_map
