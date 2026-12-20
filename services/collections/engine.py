@@ -2861,6 +2861,9 @@ def preview_collection_set_definition(
     catalog_total = 0
     unique_total = 0
     built_count = 0
+    # Titles in several children (e.g. Trending and Top Rated) must count once in set totals.
+    built_catalog_ids: set[Any] = set()
+    built_present_ids: set[Any] = set()
     outside_lookahead_unique: set[Any] = set()
     per_library_totals: dict[int, int] = {sid: 0 for sid in section_ids}
     plex_error: str | None = None
@@ -2946,8 +2949,13 @@ def preview_collection_set_definition(
 
         if not below_min:
             built_count += 1
-            catalog_total += catalog_count
-            unique_total += unique_count
+            for row_index, row in enumerate(rows):
+                row_id = _row_identity(row, section_type) or ("row", getattr(row, "id", None) or id(row))
+                built_catalog_ids.add(row_id)
+                if row_index < len(present_any) and present_any[row_index]:
+                    built_present_ids.add(row_id)
+            catalog_total = len(built_catalog_ids)
+            unique_total = len(built_present_ids)
 
         collections.append(
             {
@@ -3162,7 +3170,13 @@ def run_collection_set_recipe(
     fetch_untrusted = bool(
         isinstance(auto_add_summary, dict) and auto_add_summary.get("fetch_untrusted")
     ) or bool(is_tmdb_set and active_children and not union_cut_keys)
-    hold_grace = bool(paused_upcoming_children) or fetch_untrusted
+    # Membership grace is held for paused children and Auto Add's untrusted fetch. An empty TMDB
+    # union is covered by the time-bounded truncation guard inside sync_recipe_memberships, so a
+    # list that truly became empty is not held forever (Plex cleanup above still stays guarded).
+    auto_add_untrusted = bool(
+        isinstance(auto_add_summary, dict) and auto_add_summary.get("fetch_untrusted")
+    )
+    hold_grace = bool(paused_upcoming_children) or auto_add_untrusted
     with session_scope() as session:
         sync_recipe_memberships(
             session,

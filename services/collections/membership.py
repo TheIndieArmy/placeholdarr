@@ -237,6 +237,16 @@ def load_lookahead_exempt_sets(
     return exempt
 
 
+MIN_TRUNCATION_BASELINE = 3
+TRUNCATION_ACCEPT_AFTER = timedelta(days=3)
+
+
+def _aware(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return datetime.min.replace(tzinfo=timezone.utc)
+
+
 def _identity_key(tmdb_id: Optional[int], tvdb_id: Optional[int]) -> Optional[tuple[Optional[int], Optional[int]]]:
     if tmdb_id is None and tvdb_id is None:
         return None
@@ -300,6 +310,19 @@ def sync_recipe_memberships(
             continue
         by_key[rkey] = row
 
+    # Truncation guard (independent of Auto Add): a sharply smaller cut than the last known
+    # one is most likely a short or failed fetch, so keep departing rows untouched instead of
+    # starting grace. A real shrink is accepted once the stalest in-cut row has gone unseen
+    # for TRUNCATION_ACCEPT_AFTER, so exemptions can never be held forever.
+    truncation_held = False
+    if not hold_grace:
+        prev_in_cut = [r for r in by_key.values() if r.in_active_cut]
+        if len(prev_in_cut) >= MIN_TRUNCATION_BASELINE and len(active_map) < max(1, len(prev_in_cut) // 2):
+            stalest = min(_aware(r.last_seen_in_cut) for r in prev_in_cut)
+            if eff_now - stalest < TRUNCATION_ACCEPT_AFTER:
+                hold_grace = True
+                truncation_held = True
+
     active_count = 0
     grace_count = 0
     removed_count = 0
@@ -347,7 +370,10 @@ def sync_recipe_memberships(
         else:
             grace_count += 1
 
-    return {"active": active_count, "grace": grace_count, "removed": removed_count}
+    result = {"active": active_count, "grace": grace_count, "removed": removed_count}
+    if truncation_held:
+        result["held"] = True
+    return result
 
 
 def clear_recipe_memberships(session, recipe_id: int) -> int:

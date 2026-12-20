@@ -25,6 +25,10 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 - **Catalog rows without a TMDB/TVDB id**: Rows missing the primary id are no longer collapsed into one entry.
 - **Paused recipes no longer count as failed**: A recipe paused because Coming Soon is off is reported as skipped, and it no longer resets its schedule timer.
 - **Overlapping recipe runs**: A manual Run now that overlaps a running recipe is skipped instead of racing it.
+- **Match list membership and short fetches**: A sharply smaller list than last time no longer starts the grace countdown for the missing titles, even with Auto Add off. A real shrink is accepted after 3 days.
+- **Empty TMDB Collection Set**: A set whose lists really became empty no longer holds Match list membership forever.
+- **Collection Set preview totals**: Titles that appear in several children are counted once in the set totals.
+- **Match list membership uniqueness**: `collection_membership` now has a unique index per recipe and title. Existing duplicate rows are collapsed on startup.
 
 ## Pre-release
 

@@ -2163,3 +2163,105 @@ def test_run_recipe_skips_overlapping_run_for_same_recipe(monkeypatch):
     assert first == {"status": "ok"}
     # Lock is released afterwards.
     assert engine.run_recipe(424242) == {"status": "ok"}
+
+
+class _MembershipSession:
+    def __init__(self, rows):
+        self.rows = list(rows)
+        self.deleted = []
+
+    def query(self, *a, **k):
+        return self
+
+    def filter(self, *a, **k):
+        return self
+
+    def all(self):
+        return list(self.rows)
+
+    def add(self, obj):
+        if obj not in self.rows:
+            self.rows.append(obj)
+
+    def delete(self, obj):
+        self.deleted.append(obj)
+        if obj in self.rows:
+            self.rows.remove(obj)
+
+
+def _member_rows(n, *, seen):
+    from services.postgres.models import CollectionMembership
+
+    return [
+        CollectionMembership(
+            id=i, recipe_id=1, media_type="movie", tmdb_id=1000 + i, tvdb_id=None,
+            in_active_cut=True, last_seen_in_cut=seen, grace_until=None,
+        )
+        for i in range(1, n + 1)
+    ]
+
+
+def test_membership_truncated_cut_does_not_start_grace_when_auto_add_is_off():
+    from datetime import datetime, timedelta, timezone
+
+    from services.collections.membership import sync_recipe_memberships
+
+    now = datetime.now(timezone.utc)
+    session = _MembershipSession(_member_rows(10, seen=now - timedelta(hours=2)))
+    out = sync_recipe_memberships(
+        session,
+        recipe_id=1,
+        media_type="movie",
+        active_identities=[{"tmdb_id": 1001}],  # short fetch: 1 of 10
+        prune_days=2,
+        ignore_lookahead=True,
+        hold_grace=False,
+        now=now,
+    )
+    assert out["held"] is True
+    assert out["removed"] == 0
+    # Departing rows were left untouched (still in the active cut, no grace window started).
+    departing = [r for r in session.rows if r.tmdb_id != 1001]
+    assert departing and all(r.in_active_cut and r.grace_until is None for r in departing)
+
+
+def test_membership_real_shrink_is_accepted_after_hold_window():
+    from datetime import datetime, timedelta, timezone
+
+    from services.collections.membership import TRUNCATION_ACCEPT_AFTER, sync_recipe_memberships
+
+    now = datetime.now(timezone.utc)
+    session = _MembershipSession(_member_rows(10, seen=now - TRUNCATION_ACCEPT_AFTER - timedelta(hours=1)))
+    out = sync_recipe_memberships(
+        session,
+        recipe_id=1,
+        media_type="movie",
+        active_identities=[{"tmdb_id": 1001}],
+        prune_days=2,
+        ignore_lookahead=True,
+        now=now,
+    )
+    assert not out.get("held")
+    departing = [r for r in session.rows if r.tmdb_id != 1001]
+    assert departing and all((not r.in_active_cut) and r.grace_until is not None for r in departing)
+
+
+def test_membership_small_normal_change_is_not_held():
+    from datetime import datetime, timedelta, timezone
+
+    from services.collections.membership import sync_recipe_memberships
+
+    now = datetime.now(timezone.utc)
+    session = _MembershipSession(_member_rows(10, seen=now - timedelta(hours=1)))
+    out = sync_recipe_memberships(
+        session,
+        recipe_id=1,
+        media_type="movie",
+        active_identities=[{"tmdb_id": 1000 + i} for i in range(1, 9)],  # 8 of 10
+        prune_days=2,
+        ignore_lookahead=True,
+        now=now,
+    )
+    assert not out.get("held")
+    assert out["grace"] == 2
+
