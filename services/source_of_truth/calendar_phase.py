@@ -13,7 +13,7 @@ from core.logger import logger
 from services.messages import render as render_message
 from services.placeholders import ensure_placeholder_file, resolve_calendar_variant_dummy_path
 from services.postgres.db import get_session
-from services.postgres.models import Episode, Movie, Placeholder
+from services.postgres.models import Episode, Movie, Placeholder, Season, Series
 from services.app_timezone import local_today
 from services.source_of_truth.status_intent import DisplayStatus, StatusIntent, StatusSource
 
@@ -361,18 +361,26 @@ def _calendar_settings_snapshot(*, now_date: date | None = None) -> dict[str, An
     }
 
 
-def _fallback_movie_display_release_date(movie: Movie) -> tuple[date | None, str | None, bool]:
-    """For lookahead-exempt movies whose preferred date is unknown, fall back for display only."""
+def _fallback_movie_display_release_date(
+    movie: Movie, *, now_date: date | None = None
+) -> tuple[date | None, str | None, bool]:
+    """For lookahead-exempt movies whose preferred date is unknown, fall back for display only.
+
+    Only upcoming dates are used. A past theatrical date must not stand in for a missing
+    digital date, or a pinned title still waiting on its digital date flips to Request the
+    day after it opens in theaters. With no upcoming date the caller shows the TBA label.
+    """
     target_date, release_type, is_preferred = _preferred_movie_release_date(movie)
     if target_date is not None:
         return target_date, release_type, is_preferred
+    today = now_date or local_today()
     for rtype, field in (
         ("physicalRelease", "physical_release_date"),
         ("inCinemas", "theater_release_date"),
         ("digitalRelease", "digital_release_date"),
     ):
         candidate = getattr(movie, field, None)
-        if candidate is not None:
+        if candidate is not None and candidate >= today:
             return candidate, rtype, False
     return None, release_type, True
 
@@ -421,7 +429,9 @@ def compute_calendar_decision_for_movie(
 
         is_exempt = load_lookahead_exempt_sets(session).is_movie_exempt(movie)
     if is_exempt:
-        target_date, release_type, is_preferred = _fallback_movie_display_release_date(movie)
+        target_date, release_type, is_preferred = _fallback_movie_display_release_date(
+            movie, now_date=snap["now_date"]
+        )
     else:
         target_date, release_type, is_preferred = _preferred_movie_release_date(movie)
     return _compute_calendar_decision(

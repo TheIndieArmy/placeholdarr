@@ -1129,10 +1129,17 @@ def test_calendar_fallback_display_date_for_exempt_movies(monkeypatch):
         physical_release_date=None,
         theater_release_date=date(2026, 12, 25),
     )
-    d, rtype, is_pref = _fallback_movie_display_release_date(m)
+    d, rtype, is_pref = _fallback_movie_display_release_date(m, now_date=date(2026, 12, 20))
     assert d == date(2026, 12, 25)
     assert rtype == "inCinemas"
     assert is_pref is False
+
+    # Theatrical date already passed and no digital date yet: do not use the past date
+    # (that flipped pinned titles to Request); report "unknown" so the TBA label shows.
+    d_past, rtype_past, pref_past = _fallback_movie_display_release_date(m, now_date=date(2026, 12, 26))
+    assert d_past is None
+    assert rtype_past == "digitalRelease"
+    assert pref_past is True
 
     # No dates at all -> (None, "digitalRelease", True) without fabricating a date.
     m_empty = SimpleNamespace(
@@ -2265,3 +2272,38 @@ def test_membership_small_normal_change_is_not_held():
     assert not out.get("held")
     assert out["grace"] == 2
 
+
+
+def test_pinned_movie_in_theaters_without_digital_date_stays_coming_soon(monkeypatch):
+    """Trending-list titles already in theaters but with no digital date must not flip to Request."""
+    from datetime import date
+    from types import SimpleNamespace
+    from core.config import settings
+    from services.source_of_truth import calendar_phase
+
+    monkeypatch.setattr(settings, "PREFERRED_MOVIE_DATE_TYPE", "digitalRelease")
+    movie = SimpleNamespace(
+        title="Avengers: Doomsday",
+        has_file=False,
+        force_placeholder=False,
+        digital_release_date=None,
+        physical_release_date=None,
+        theater_release_date=date(2026, 12, 16),
+    )
+    target, rtype, preferred = calendar_phase._fallback_movie_display_release_date(
+        movie, now_date=date(2026, 12, 20)
+    )
+    decision = calendar_phase._compute_calendar_decision(
+        target_date=target,
+        has_file=False,
+        media_type="movie",
+        lookahead_days=30,
+        countdown_enabled=True,
+        placeholders_enabled=True,
+        now_date=date(2026, 12, 20),
+        release_type=rtype,
+        release_type_preferred=preferred,
+        force_pinned=True,
+        movie=movie,
+    )
+    assert decision.status == "COMING_SOON"
