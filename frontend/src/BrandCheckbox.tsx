@@ -44,7 +44,11 @@ export function BrandCheckbox(props: {
       aria-checked={props.checked}
       aria-label={props.ariaLabel}
       disabled={props.disabled}
-      onClick={() => {
+      onClick={(e) => {
+        // Usually rendered inside a <label>. Firefox-based browsers can re-dispatch the click
+        // to this button via the label, which toggles twice (off, then back on). Cancelling the
+        // default stops the label's re-dispatch so each click toggles exactly once.
+        e.preventDefault();
         if (!props.disabled) props.onChange(!props.checked);
       }}
       className={[

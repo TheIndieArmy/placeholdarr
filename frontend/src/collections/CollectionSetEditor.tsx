@@ -402,13 +402,16 @@ export function CollectionSetEditor(props: {
   useEffect(() => {
     if (!hasLibrary) {
       setBuilderMeta(null);
-      setTmdbMeta(null);
       return;
     }
-    const mt = sectionType === "show" ? "tv" : "movie";
     getCollectionBuilderMeta(sectionType)
       .then(setBuilderMeta)
       .catch(() => setBuilderMeta(null));
+  }, [hasLibrary, sectionType]);
+  // TMDB metadata (regions, genres, studios) does not depend on a Plex library, so load it
+  // up front. Gating it on a library left the Region menu with only "All regions" and US.
+  useEffect(() => {
+    const mt = sectionType === "show" ? "tv" : "movie";
     const refreshTmdbMeta = () => {
       getCollectionTmdbMeta(mt, "US")
         .then(setTmdbMeta)
@@ -417,7 +420,7 @@ export function CollectionSetEditor(props: {
     refreshTmdbMeta();
     window.addEventListener("focus", refreshTmdbMeta);
     return () => window.removeEventListener("focus", refreshTmdbMeta);
-  }, [hasLibrary, sectionType]);
+  }, [sectionType]);
 
   // Debounced TMDB company search for movie studios.
   useEffect(() => {
