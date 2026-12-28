@@ -1236,6 +1236,18 @@ def enqueue_art_refresh_for_calendar_coming_soon(
         if art_task_run_id is not None:
             out["art_refresh_task_run_id"] = int(art_task_run_id)
             out["art_refresh_task_reused"] = bool(reused_sibling)
+        try:
+            from services.source_of_truth.real_art_reconciler import enqueue_real_art_calendar_series
+
+            series_with_files = [
+                int(r[0])
+                for r in session.query(Series.id)
+                .filter(Series.has_files == True, Series.is_deleted == False)  # noqa: E712
+                .all()
+            ]
+            out["real_art"] = enqueue_real_art_calendar_series(series_with_files)
+        except Exception as real_exc:
+            logger.debug(f"real art calendar follow-up skipped: {real_exc}", extra={"emoji_type": "debug"})
         return out
     finally:
         session.close()

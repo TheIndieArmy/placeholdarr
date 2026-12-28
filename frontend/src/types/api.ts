@@ -1,4 +1,12 @@
-export type DashboardTab = "activity" | "library" | "collections" | "calendar" | "logs" | "settings" | "setup";
+export type DashboardTab =
+  | "activity"
+  | "library"
+  | "collections"
+  | "posters"
+  | "calendar"
+  | "logs"
+  | "settings"
+  | "setup";
 
 export type ActivitySubPage = "placeholders" | "tasks" | "operations" | "watchlist";
 
@@ -93,6 +101,8 @@ export interface TaskRunRow {
   details?: string | null;
   progress?: ActivityRow["progress"];
   live?: TaskRunLiveProgress | null;
+  /** Real overlay run outcomes when ``summary.live`` is missing (revert / refresh). */
+  real_art?: Record<string, unknown> | null;
 }
 
 export interface TaskRunStatusResponse {

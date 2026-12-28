@@ -35,6 +35,18 @@ function normalizePhaseStatus(raw: unknown): LivePhaseBar["status"] {
   return "working";
 }
 
+/** Full progress with stale ``working`` status still paints blue; treat as done when counts match. */
+function phaseStatusWithCounts(
+  status: LivePhaseBar["status"],
+  done: number,
+  total: number,
+): LivePhaseBar["status"] {
+  if (status === "failed" || status === "skipped" || status === "pending") return status;
+  if (status === "done") return status;
+  if (total > 0 && done >= total) return "done";
+  return status;
+}
+
 function mapMetrics(raw: unknown): LiveDetailMetric[] {
   if (!Array.isArray(raw)) return [];
   return raw
@@ -255,12 +267,13 @@ export function phasesFromLive(live: TaskRunLiveProgress): LivePhaseBar[] {
         const metrics = mapMetrics(phase.metrics);
         const units = mapPhaseUnits(phase.units);
         const refined = refineDoneTotal(key, status, done, total, metrics);
+        const resolvedStatus = phaseStatusWithCounts(status, refined.done, refined.total);
         return {
           key,
           label: String(phase.label || key.replace(/_/g, " ")),
           done: refined.done,
           total: refined.total,
-          status,
+          status: resolvedStatus,
           metrics,
           units,
         } satisfies LivePhaseBar;
@@ -450,6 +463,97 @@ export function taskLiveFromApi(live: TaskRunLiveProgress | null | undefined): T
       };
     }),
     detailSections: leftoverDetailSections,
+  };
+}
+
+/** Rebuild task history live bars from ``summary.real_art`` when ``live`` was not stored. */
+export function realArtLiveFallbackFromSummary(
+  taskKey: string,
+  block: unknown,
+): TaskLiveProgressModel | null {
+  if (String(taskKey || "").trim().toLowerCase() !== "real_art_refresh") return null;
+  if (!block || typeof block !== "object") return null;
+  const ra = block as Record<string, unknown>;
+  const reverting = String(ra.mode || "").trim().toLowerCase() === "revert";
+  const batchesTotal = Math.max(0, Number(ra.batches_total ?? ra.jobs_created ?? 0));
+  const batchesDone = Math.max(0, Number(ra.batches_done ?? 0));
+  const queued = Math.max(0, Number(ra.queued ?? 0));
+  const uploadMetrics: LiveDetailMetric[] = [
+    { label: "Upload batches", value: `${batchesDone} / ${batchesTotal}` },
+  ];
+  if (reverting) {
+    uploadMetrics.unshift({ label: "Poster targets", value: queued });
+    uploadMetrics.push(
+      { label: "Reverted", value: Math.max(0, Number(ra.reverted ?? 0)) },
+      { label: "Failed", value: Math.max(0, Number(ra.failed ?? 0)) },
+    );
+  } else {
+    const scanning: LivePhaseBar = {
+      key: "scanning",
+      label: "Scanning",
+      done: Math.max(0, Number(ra.scanned ?? 0)),
+      total: Math.max(0, Number(ra.scan_total ?? ra.scanned ?? 0), 1),
+      status: "done",
+      metrics: [
+        { label: "Titles scanned", value: Math.max(0, Number(ra.scanned ?? 0)) },
+        { label: "Queued for upload", value: queued },
+      ],
+    };
+    uploadMetrics.push(
+      { label: "Applied", value: Math.max(0, Number(ra.applied ?? 0)) },
+      { label: "Skipped", value: Math.max(0, Number(ra.skipped ?? 0)) },
+      { label: "Failed", value: Math.max(0, Number(ra.failed ?? 0)) },
+    );
+    const uploading: LivePhaseBar = {
+      key: "uploading",
+      label: "Uploading",
+      done: batchesDone,
+      total: batchesTotal,
+      status: batchesTotal > 0 && batchesDone >= batchesTotal ? "done" : "working",
+      metrics: uploadMetrics,
+    };
+    const uploadPct =
+      batchesTotal > 0 ? Math.round((batchesDone / Math.max(batchesTotal, 1)) * 100) : 0;
+    const overallPct =
+      batchesTotal > 0 && batchesDone >= batchesTotal ? 100 : Math.min(99, uploadPct);
+    return {
+      label: "Real library overlays",
+      kind: "real_art_refresh",
+      stage: "updating",
+      stageLabel: "Uploading",
+      overallPct,
+      unitsDone: batchesDone,
+      unitsTotal: Math.max(batchesTotal, 1),
+      unitLabel: "batches",
+      phases: [scanning, uploading],
+      activeUnits: [],
+      detailSections: [],
+    };
+  }
+  const uploading: LivePhaseBar = {
+    key: "uploading",
+    label: "Reverting",
+    done: batchesDone,
+    total: batchesTotal,
+    status: batchesTotal > 0 && batchesDone >= batchesTotal ? "done" : "working",
+    metrics: uploadMetrics,
+  };
+  const revertPct =
+    batchesTotal > 0 ? Math.round((batchesDone / Math.max(batchesTotal, 1)) * 100) : 0;
+  const revertOverall =
+    batchesTotal > 0 && batchesDone >= batchesTotal ? 100 : Math.min(99, revertPct);
+  return {
+    label: "Real library overlays",
+    kind: "real_art_refresh",
+    stage: "updating",
+    stageLabel: "Reverting",
+    overallPct: revertOverall,
+    unitsDone: batchesDone,
+    unitsTotal: Math.max(batchesTotal, 1),
+    unitLabel: "batches",
+    phases: [uploading],
+    activeUnits: [],
+    detailSections: [],
   };
 }
 

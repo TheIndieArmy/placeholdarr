@@ -147,6 +147,18 @@ export function useActivityTasks(opts: {
   }, [refreshTasks]);
 
   useEffect(() => {
+    const onPoke = () => {
+      pokeActivePollRef.current();
+      void (async () => {
+        await refreshWorkingLive();
+        await refreshTasks();
+      })();
+    };
+    window.addEventListener("placeholdarr:tasks-poke", onPoke);
+    return () => window.removeEventListener("placeholdarr:tasks-poke", onPoke);
+  }, [refreshWorkingLive, refreshTasks]);
+
+  useEffect(() => {
     if (!opts.enabled) return;
 
     let stopped = false;

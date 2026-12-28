@@ -75,6 +75,14 @@ from services.source_of_truth.placeholder_art_reconciler import (
     PLACEHOLDER_ART_REFRESH_JOB_TYPE,
     process_placeholder_art_refresh_job,
 )
+from services.source_of_truth.real_art_reconciler import (
+    REAL_ART_COLLECT_JOB_TYPE,
+    REAL_ART_REFRESH_JOB_TYPE,
+    REAL_ART_REVERT_JOB_TYPE,
+    process_real_art_collect_job,
+    process_real_art_refresh_job,
+    process_real_art_revert_job,
+)
 from services.source_of_truth.poster_language_job import (
     POSTER_LANGUAGE_RESOLVE_JOB_TYPE,
     process_poster_language_resolve_job,
@@ -166,6 +174,9 @@ _CLAIM_CONCURRENCY_CAPS: dict[str, int] = {
     "media_refresh": 2,
     "nfo_refresh": 2,
     "placeholder_art_refresh": 2,
+    "real_art_refresh": 1,
+    "real_art_revert": 1,
+    "real_art_collect": 1,
     "poster_language_resolve": 2,
     # Large series-add mats amplify episode FS; keep concurrency low and rely on coalesce.
     "entity_materialization": 2,
@@ -878,7 +889,13 @@ def _try_complete_task_runs_after_job_commit(
     error_message: str | None = None,
 ) -> None:
     """Close linked task runs after a follow-up job finish has committed."""
-    if descriptor.job_type not in (PLACEHOLDER_ART_REFRESH_JOB_TYPE, NFO_REFRESH_JOB_TYPE):
+    if descriptor.job_type not in (
+        PLACEHOLDER_ART_REFRESH_JOB_TYPE,
+        NFO_REFRESH_JOB_TYPE,
+        REAL_ART_COLLECT_JOB_TYPE,
+        REAL_ART_REFRESH_JOB_TYPE,
+        REAL_ART_REVERT_JOB_TYPE,
+    ):
         return
     payload = descriptor.payload if isinstance(descriptor.payload, dict) else {}
     if failed and descriptor.job_type == PLACEHOLDER_ART_REFRESH_JOB_TYPE:
@@ -924,6 +941,27 @@ def _try_complete_task_runs_after_job_commit(
                 f"placeholder_refresh completion check after job_id={descriptor.id} skipped: {exc}",
                 extra={"emoji_type": "debug"},
             )
+    if descriptor.job_type in (
+        REAL_ART_COLLECT_JOB_TYPE,
+        REAL_ART_REFRESH_JOB_TYPE,
+        REAL_ART_REVERT_JOB_TYPE,
+    ):
+        raw_real_tid = payload.get("task_run_id")
+        if raw_real_tid is not None:
+            try:
+                from services.postgres.db import get_session
+                from services.source_of_truth.real_art_reconciler import try_complete_real_art_task_run
+
+                fin = get_session()
+                try:
+                    try_complete_real_art_task_run(fin, int(raw_real_tid))
+                finally:
+                    fin.close()
+            except Exception as exc:
+                logger.debug(
+                    f"real_art task completion check after job_id={descriptor.id} skipped: {exc}",
+                    extra={"emoji_type": "debug"},
+                )
 
 
 def _mark_descriptor_deferred(session, descriptor: ClaimedJobDescriptor, *, delay_seconds: int, reason: str) -> None:
@@ -1182,6 +1220,24 @@ def _process_claimed_job(session, job: Job):
         result = process_placeholder_art_refresh_job(session, job)
         if not result.get('ok', False):
             raise ValueError(str(result.get('reason') or 'placeholder_art_refresh_failed'))
+        return
+
+    if job.job_type == REAL_ART_COLLECT_JOB_TYPE:
+        result = process_real_art_collect_job(session, job)
+        if not result.get("ok", False):
+            raise ValueError(str(result.get("reason") or "real_art_collect_failed"))
+        return
+
+    if job.job_type == REAL_ART_REFRESH_JOB_TYPE:
+        result = process_real_art_refresh_job(session, job)
+        if not result.get("ok", False):
+            raise ValueError(str(result.get("reason") or "real_art_refresh_failed"))
+        return
+
+    if job.job_type == REAL_ART_REVERT_JOB_TYPE:
+        result = process_real_art_revert_job(session, job)
+        if not result.get("ok", False):
+            raise ValueError(str(result.get("reason") or "real_art_revert_failed"))
         return
 
     if job.job_type == POSTER_LANGUAGE_RESOLVE_JOB_TYPE:

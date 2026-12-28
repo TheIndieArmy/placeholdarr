@@ -615,6 +615,27 @@ async def dashboard_collections_nested(path: str):
     return _serve_dashboard_index()
 
 
+@router.get("/posters", response_class=HTMLResponse)
+async def dashboard_posters_page():
+    return _serve_dashboard_index()
+
+
+@router.get("/posters/{path:path}", response_class=HTMLResponse)
+async def dashboard_posters_nested(path: str):
+    return _serve_dashboard_index()
+
+
+@router.get("/poster-art", response_class=HTMLResponse)
+async def dashboard_poster_art_legacy_page():
+    """Legacy URL; client redirects to /posters."""
+    return _serve_dashboard_index()
+
+
+@router.get("/poster-art/{path:path}", response_class=HTMLResponse)
+async def dashboard_poster_art_legacy_nested(path: str):
+    return _serve_dashboard_index()
+
+
 @router.get("/errors")
 async def dashboard_errors_page():
     return RedirectResponse(url="/logs", status_code=307)

@@ -173,8 +173,8 @@ NOTICES: tuple[WhatsNewNotice, ...] = (
             "selected Language, then the Arr poster if neither is available. Episode stills are unchanged.\n\n"
             "This needs a TMDB API key under Optional APIs."
         ),
-        cta_label="Open Poster Art",
-        cta_path="/settings/poster-art",
+        cta_label="Open Posters",
+        cta_path="/posters",
         requires_ack=True,
     ),
     WhatsNewNotice(
@@ -265,10 +265,10 @@ NOTICES: tuple[WhatsNewNotice, ...] = (
             "airing episode's date. Episode thumb art shows the air date for that episode.\n\n"
             "Poster overlays are now more flexible: apply grayscale, Placeholdarr badging, and banners "
             "independently so you can mix the elements to your liking. Find these settings on the "
-            "updated Poster Art page."
+            "updated Posters page."
         ),
-        cta_label="Open Poster Art",
-        cta_path="/settings/poster-art",
+        cta_label="Open Posters",
+        cta_path="/posters",
         requires_ack=True,
     ),
     WhatsNewNotice(
@@ -346,8 +346,8 @@ NOTICES: tuple[WhatsNewNotice, ...] = (
             "status flip.\n\n"
             "Support for overlays on real file posters is coming in a future update."
         ),
-        cta_label="Open Poster Art",
-        cta_path="/settings/poster-art",
+        cta_label="Open Posters",
+        cta_path="/posters",
         requires_ack=True,
     ),
     WhatsNewNotice(
@@ -451,10 +451,10 @@ NOTICES: tuple[WhatsNewNotice, ...] = (
             "to corner.\n\n"
             "Fills support a full-frame border (color, opacity, thickness) and per-edge fade. A faded edge "
             "drops its border automatically. Custom text can stack vertically.\n\n"
-            "Open Poster Art to try the new controls on your placeholder layouts."
+            "Open Posters to try the new controls on your placeholder layouts."
         ),
-        cta_label="Open Poster Art",
-        cta_path="/settings/poster-art",
+        cta_label="Open Posters",
+        cta_path="/posters",
         requires_ack=True,
     ),
     WhatsNewNotice(

@@ -688,6 +688,13 @@ def process_movie_imported_event(payload: dict[str, Any], instance: str | None =
                 )
         session.commit()
 
+        try:
+            from services.source_of_truth.real_art_reconciler import schedule_real_art_after_movie_import
+
+            schedule_real_art_after_movie_import(movie_row_id)
+        except Exception as real_art_exc:
+            logger.debug(f"real art movie import schedule skipped: {real_art_exc}", extra={"emoji_type": "debug"})
+
         movie_ref = session.query(Movie).filter(Movie.id == movie_row_id).first()
         g = grace_stats if isinstance(grace_stats, dict) else {}
         ph_count = int(g.get("placeholder_count", 0) or 0)

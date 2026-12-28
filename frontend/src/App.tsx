@@ -121,6 +121,7 @@ import { CollectionsPanel } from "./collections/CollectionsPanel";
 import { OrderingNext } from "./collections/next/OrderingNext";
 import DummyMediaSettings from "./DummyMediaSettings";
 import PosterLayoutDesigner from "./settings/PosterLayoutDesigner";
+import { RealLibraryOverlaysPanel } from "./settings/RealLibraryOverlaysPanel";
 import { useActivityTasks } from "./activity/useActivityTasks";
 import { useActivityFeed } from "./activity/useActivityFeed";
 import { PlaceholdersPanel } from "./activity/PlaceholdersPanel";
@@ -159,6 +160,8 @@ function formatSettingsSaveSuccessMessage(restartRequiredKeys?: string[] | null)
 }
 const LIBRARY_MOVIES_PATH = "/library";
 const LIBRARY_TV_PATH = "/library/tv";
+const LIBRARY_SHELF_LABEL_MOVIES = "Movie Library";
+const LIBRARY_SHELF_LABEL_TV = "TV Library";
 const ACTIVITY_PLACEHOLDERS_PATH = "/activity/placeholders";
 const ACTIVITY_TASKS_PATH = "/activity/tasks";
 const ACTIVITY_WATCHLIST_PATH = "/activity/watchlist";
@@ -425,7 +428,6 @@ const SETTINGS_SECTION_ORDER = [
   "Library sync",
   "Calendar",
   "Status Updates",
-  "Poster Art",
   "Dummy Video",
   "Advanced",
   "Security",
@@ -443,7 +445,7 @@ const SETTINGS_SECTION_ICONS: Record<string, string> = {
   Playback: "play_circle",
   Watchlist: "playlist_add_check",
   "Status Updates": "edit_notifications",
-  "Poster Art": "image",
+  Posters: "image",
   "Dummy Video": "movie",
   Advanced: "tune",
 };
@@ -459,7 +461,7 @@ const SETTINGS_SECTION_SLUGS: Record<string, string> = {
   Playback: "playback",
   Watchlist: "watchlist",
   "Status Updates": "status-updates",
-  "Poster Art": "poster-art",
+  Posters: "posters",
   "Dummy Video": "dummy-video",
   Advanced: "advanced",
 };
@@ -534,7 +536,7 @@ function resolveSettingsSectionFromSlug(slug: string): string | undefined {
   // Former Lookahead settings URL (bookmarks / What's New CTAs).
   if (slug === "lookahead") return "Density & Lookahead";
   // Former Poster Overlay / Poster Language URLs.
-  if (slug === "poster-overlay" || slug === "poster-language") return "Poster Art";
+  if (slug === "poster-overlay" || slug === "poster-language") return "Posters";
   // Former Watching settings URL (bookmarks / old CTAs).
   if (slug === "watching") return "Watchlist";
   return SETTINGS_SECTION_ORDER.find((name) => SETTINGS_SECTION_SLUGS[name] === slug);
@@ -1565,7 +1567,7 @@ export function App() {
   /** Settings: reload on tab focus when there are no unsaved edits (no periodic 5s poll). */
   useEffect(() => {
     if (!authReady) return;
-    if (currentTab !== "settings") return;
+    if (currentTab !== "settings" && currentTab !== "posters") return;
 
     let stopped = false;
 
@@ -1768,12 +1770,22 @@ export function App() {
   }, [loading, setupStatus, location.pathname, navigate]);
 
   useEffect(() => {
+    if (location.pathname.startsWith("/poster-art")) {
+      navigate(`${POSTERS_PATH}${location.pathname.slice("/poster-art".length)}`, { replace: true });
+    }
+  }, [location.pathname, navigate]);
+
+  useEffect(() => {
     if (currentTab !== "settings") return;
     if (location.pathname === "/settings" || location.pathname === "/settings/") {
       navigate(firstSettingsPath, { replace: true });
       return;
     }
     const slug = location.pathname.split("/")[2] || "";
+    if (slug === "poster-art" || slug === "posters" || slug === "poster-overlay" || slug === "poster-language") {
+      navigate(POSTERS_PATH, { replace: true });
+      return;
+    }
     if (slug === "collection-sources") {
       navigate("/settings/optional-apis", { replace: true });
       return;
@@ -1885,7 +1897,7 @@ export function App() {
    * was already cached so DB restores (e.g. Arr instances) are not stuck behind a
    * stale empty form state from an earlier session in this tab. */
   useEffect(() => {
-    if (currentTab !== "settings") return;
+    if (currentTab !== "settings" && currentTab !== "posters") return;
     if (hasUnsavedChangesRef.current) {
       // Heal empty Arr form state from the server without discarding other dirty fields.
       const localArr = String(fieldValues.ARR_INSTANCES_JSON ?? "").trim();
@@ -1965,7 +1977,14 @@ export function App() {
 
   function tryNavigate(path: string): boolean {
     const stayingWithinSettings = currentTab === "settings" && path.startsWith("/settings");
-    if (combinedSettingsDirty && currentTab === "settings" && !stayingWithinSettings) {
+    const onPostersTab = currentTab === "posters";
+    const stayingOnPosters = onPostersTab && path.startsWith(POSTERS_PATH);
+    if (
+      combinedSettingsDirty &&
+      (currentTab === "settings" || onPostersTab) &&
+      !stayingWithinSettings &&
+      !stayingOnPosters
+    ) {
       setLeaveConfirm({ path, kind: "settings" });
       return false;
     }
@@ -2120,7 +2139,8 @@ export function App() {
       if (shelf === "movies" || shelf === "tv") {
         const libraryPanel = (
           <LibraryPanel
-            shelfTitle={shelf === "tv" ? "TV Library" : "Movies"}
+            shelf={shelf}
+            shelfTitle={shelf === "tv" ? LIBRARY_SHELF_LABEL_TV : LIBRARY_SHELF_LABEL_MOVIES}
             items={filteredLibrary}
             catalogTotal={activeShelfCache?.total ?? filteredLibrary.length}
             activeFilter={shelf === "tv" ? libraryShelfFilters.tv : libraryShelfFilters.movies}
@@ -2386,11 +2406,12 @@ export function App() {
       return <div className="empty">Setup is handled on the /setup route.</div>;
     }
 
-    if (currentTab === "settings") {
+    if (currentTab === "posters" || currentTab === "settings") {
       return (
         <SettingsPanel
           payload={settingsPayload}
-          activeSection={activeSettingsSection}
+          posterArtStandalone={currentTab === "posters"}
+          activeSection={currentTab === "posters" ? "Posters" : activeSettingsSection}
           values={fieldValues}
           hasUnsavedChanges={combinedSettingsDirty}
           messagesSaveBlocked={
@@ -3070,19 +3091,19 @@ export function App() {
                           type="button"
                           onClick={() => tryNavigate(LIBRARY_MOVIES_PATH)}
                           className={subBase + (moviesSubActive ? subActiveClass : subInactiveClass)}
-                          title="Movies"
+                          title={LIBRARY_SHELF_LABEL_MOVIES}
                         >
                           {subIcon("movie")}
-                          {subLabel("Movies")}
+                          {subLabel(LIBRARY_SHELF_LABEL_MOVIES)}
                         </button>
                         <button
                           type="button"
                           onClick={() => tryNavigate(LIBRARY_TV_PATH)}
                           className={subBase + (tvSubActive ? subActiveClass : subInactiveClass)}
-                          title="TV"
+                          title={LIBRARY_SHELF_LABEL_TV}
                         >
                           {subIcon("tv_gen")}
-                          {subLabel("TV")}
+                          {subLabel(LIBRARY_SHELF_LABEL_TV)}
                         </button>
                       </div>
                     ) : null}
@@ -3137,6 +3158,7 @@ export function App() {
 
                     {[
                       { icon: "video_library", label: "Collections", path: "/collections", beta: false },
+                      { icon: "image", label: "Posters", path: POSTERS_PATH, beta: false },
                       { icon: "calendar_month", label: "Calendar", path: "/calendar", beta: false },
                       { icon: "terminal", label: "Logs", path: "/logs", beta: false },
                       { icon: "settings", label: "Settings", path: "/settings", beta: false },
@@ -3332,9 +3354,14 @@ export function App() {
               <LibraryReconcileSidebarFooter
                 isStudioGlass={isStudioGlass}
                 compact={!sidebarExpanded}
-                yieldToTaskLive={taskHistory.some(
-                  (run) => String(run.status || "").toUpperCase() === "WORKING" && Boolean(run.live),
-                )}
+                yieldToTaskLive={taskHistory.some((run) => {
+                  if (String(run.status || "").toUpperCase() !== "WORKING") return false;
+                  if (run.live) return true;
+                  return (
+                    String(run.task_key || "").trim().toLowerCase() === "real_art_refresh" &&
+                    Boolean(run.real_art)
+                  );
+                })}
               />
               {sidebarExpanded ? (
                 <>
@@ -3581,7 +3608,7 @@ export function App() {
           <main
             ref={(el) => { contentScrollRef.current = el; }}
             className={`min-h-0 min-w-0 flex-1 ${
-              currentTab === "settings"
+              currentTab === "settings" || currentTab === "posters"
                 ? "flex flex-col overflow-hidden p-0"
                 : currentTab === "activity" && activitySubPage === "watchlist"
                   ? "flex flex-col overflow-hidden p-6"
@@ -10885,6 +10912,8 @@ function SecurityAccountControls(props: {
 function SettingsPanel(props: {
   payload: SettingsPayload | null;
   activeSection: string;
+  /** Top-level Posters page (not under Settings sidebar). */
+  posterArtStandalone?: boolean;
   values: FieldValueMap;
   hasUnsavedChanges: boolean;
   /** When message templates are dirty but invalid, top Save stays disabled. */
@@ -10977,7 +11006,8 @@ function SettingsPanel(props: {
 
   const payload = props.payload;
   const settingsApiSections = payload.sections ?? [];
-  const viewingVirtualSettings = VIRTUAL_SETTINGS_SECTIONS.has(props.activeSection);
+  const viewingVirtualSettings =
+    !props.posterArtStandalone && VIRTUAL_SETTINGS_SECTIONS.has(props.activeSection);
   if (!viewingVirtualSettings && settingsApiSections.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center gap-3 min-h-[40vh] px-6 text-center">
@@ -10992,8 +11022,19 @@ function SettingsPanel(props: {
   }
   const isVirtualActive = viewingVirtualSettings;
   const virtualActive = isVirtualActive ? { name: props.activeSection, fields: [] as SettingsField[] } : null;
-  const active =
-    virtualActive ?? settingsApiSections.find((s) => s.name === props.activeSection) ?? settingsApiSections[0];
+  const posterArtSection = settingsApiSections.find((s) => s.name === "Posters");
+  const active = props.posterArtStandalone
+    ? (posterArtSection ?? { name: "Posters", fields: [] as SettingsField[] })
+    : virtualActive ?? settingsApiSections.find((s) => s.name === props.activeSection) ?? settingsApiSections[0];
+  if (props.posterArtStandalone && !posterArtSection) {
+    return (
+      <div className="flex flex-col items-center justify-center gap-3 min-h-[40vh] px-6 text-center">
+        <p className="text-[16px] font-headline uppercase tracking-widest text-slate-400">
+          Posters settings were not returned from the API.
+        </p>
+      </div>
+    );
+  }
   const canUseAnySecondaryBehavior = canUseRadarrSecondaryBehavior || canUseSonarrSecondaryBehavior;
 
   async function runTest(field: SettingsField): Promise<{ ok: boolean; message: string } | undefined> {
@@ -11367,11 +11408,15 @@ function SettingsPanel(props: {
       {/* Pinned title/save bar — sibling scroll body below (not sticky inside padded main) */}
       <div className="flex shrink-0 items-center justify-between border-b border-[#424753]/30 bg-[#12161c] px-6 py-4">
         <div>
-          <div className="flex items-center gap-2 mb-1">
-            <div className="w-2 h-2 rounded-full" style={{ backgroundColor: accent.hex }} />
-            <span className="text-[12px] font-headline uppercase tracking-widest text-slate-400">Configuration</span>
-          </div>
-          <h1 className="text-[32px] font-black text-white tracking-tight font-headline">Settings</h1>
+          {!props.posterArtStandalone ? (
+            <div className="flex items-center gap-2 mb-1">
+              <div className="w-2 h-2 rounded-full" style={{ backgroundColor: accent.hex }} />
+              <span className="text-[12px] font-headline uppercase tracking-widest text-slate-400">Configuration</span>
+            </div>
+          ) : null}
+          <h1 className="text-[32px] font-black text-white tracking-tight font-headline">
+            {props.posterArtStandalone ? "Posters" : "Settings"}
+          </h1>
         </div>
         <div className="flex items-center gap-3">
           {props.hasUnsavedChanges && !isVirtualActive && (
@@ -11421,7 +11466,7 @@ function SettingsPanel(props: {
               style={accentFilledStyle(accent.hex)}
             >
               <span className="material-symbols-outlined" style={{ fontSize: 16 }}>save</span>
-              Save Settings
+              {props.posterArtStandalone ? "Save changes" : "Save settings"}
             </button>
           )}
         </div>
@@ -11431,11 +11476,19 @@ function SettingsPanel(props: {
       <div className="w-full min-w-0">
         {/* Active section fields */}
         <div className="w-full min-w-0">
-          <div className="bg-[#171c22] rounded-xl border border-[#424753]/40 overflow-hidden">
-            <div className="px-6 py-4 border-b border-[#424753]/30">
-              <h2 className="text-[18px] font-bold text-white font-headline">{active.name}</h2>
-            </div>
-            <div className="divide-y divide-[#424753]/20">
+          <div
+            className={
+              props.posterArtStandalone
+                ? "w-full min-w-0"
+                : "bg-[#171c22] rounded-xl border border-[#424753]/40 overflow-hidden"
+            }
+          >
+            {!props.posterArtStandalone ? (
+              <div className="px-6 py-4 border-b border-[#424753]/30">
+                <h2 className="text-[18px] font-bold text-white font-headline">{active.name}</h2>
+              </div>
+            ) : null}
+            <div className={props.posterArtStandalone ? "space-y-6" : "divide-y divide-[#424753]/20"}>
               {active.name === "Security" ? (
                 <SecurityAccountControls
                   authStatus={props.authStatus}
@@ -11802,8 +11855,8 @@ function SettingsPanel(props: {
                     embedded
                   />
                 </div>
-              ) : active.name === "Poster Art" ? (
-                <div className="px-6 py-5 space-y-6">
+              ) : active.name === "Posters" ? (
+                <div className={props.posterArtStandalone ? "space-y-6" : "px-6 py-5 space-y-6"}>
                   <SettingsDensityFrame
                     legend="Poster language"
                     intro={<PosterLanguageSettingsDescription spacing="settings" omitHeading />}
@@ -11816,6 +11869,18 @@ function SettingsPanel(props: {
                     })}
                   </SettingsDensityFrame>
                   <PosterArtOverlaysBlock values={props.values} accentHex={accent.hex} />
+                  <SettingsDensityFrame
+                    legend="Real library overlays"
+                    intro={
+                      <p>
+                        Apply Layout Studio <strong>Real</strong> profiles via Plex, Jellyfin, or Emby API upload (media
+                        folders on disk are not modified). Configure Real profiles in the layout designer above, then
+                        enable libraries below. Do not enable libraries already styled by Kometa or Posterizarr.
+                      </p>
+                    }
+                  >
+                    <RealLibraryOverlaysPanel accentHex={accent.hex} theme={props.themeMode} />
+                  </SettingsDensityFrame>
                 </div>
               ) : active.name === "Dummy Video" ? (
                 <div className="px-6 py-5 space-y-6">
@@ -15968,6 +16033,7 @@ function getActivitySubPage(pathname: string): ActivitySubPage {
 
 const COLLECTIONS_RECIPES_PATH = "/collections";
 const COLLECTIONS_ORDERING_PATH = "/collections/ordering";
+const POSTERS_PATH = "/posters";
 
 function getCollectionsSubPage(pathname: string): "recipes" | "ordering" {
   const p = pathname.replace(/\/$/, "") || "/";
@@ -15989,6 +16055,7 @@ function getTabFromPath(pathname: string): DashboardTab {
   if (pathname.startsWith("/library")) return "library";
   if (pathname.startsWith("/activity")) return "activity";
   if (pathname.startsWith("/collections")) return "collections";
+  if (pathname.startsWith("/posters") || pathname.startsWith("/poster-art")) return "posters";
   if (pathname.startsWith("/calendar")) return "calendar";
   if (pathname.startsWith("/errors") || pathname.startsWith("/logs")) return "logs";
   if (pathname.startsWith("/settings")) return "settings";

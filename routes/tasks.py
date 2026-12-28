@@ -47,6 +47,7 @@ TASK_LABELS = {
     "calendar_only": "Calendar sync",  # legacy task_key alias
     "placeholder_refresh": "Metadata & art refresh",
     "art_refresh": "Art refresh",
+    "real_art_refresh": "Real library overlays",
     "collections_sync": "Collections sync",
     "watchlist_sync": "Watchlist sync",
 }
@@ -113,6 +114,7 @@ def _serialize_run(row: ScheduledTaskRun) -> dict[str, Any]:
     if row.task_key == "placeholder_refresh":
         task_label = placeholder_refresh_task_label(summary)
     live = summary.get("live") if isinstance(summary.get("live"), dict) else None
+    real_art = summary.get("real_art") if isinstance(summary.get("real_art"), dict) else None
     return {
         "id": row.id,
         "task_key": row.task_key,
@@ -130,6 +132,7 @@ def _serialize_run(row: ScheduledTaskRun) -> dict[str, Any]:
         "details": details,
         "progress": progress,
         "live": live,
+        "real_art": real_art,
     }
 
 

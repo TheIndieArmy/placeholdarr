@@ -10,7 +10,12 @@ import {
   type LiveDetailSection,
   type TaskLiveProgressModel,
 } from "./TaskLiveProgress";
-import { detailSectionPhaseKey, hydratePhaseMetrics, taskLiveFromApi } from "./taskLiveProgress";
+import {
+  detailSectionPhaseKey,
+  hydratePhaseMetrics,
+  realArtLiveFallbackFromSummary,
+  taskLiveFromApi,
+} from "./taskLiveProgress";
 import { formatNextRunClock, formatTaskDuration, formatTaskTrigger, timeAgo, timeUntil } from "./formatActivityTime";
 import { TASK_KEYS_WITH_STOP_SUPPORT, TASK_STOP_CONFIRM_MESSAGE } from "./taskStopConfirm";
 
@@ -26,6 +31,7 @@ const HISTORY_TASK_LABELS: Record<string, string> = {
   watchlist_sync: "Watchlist sync",
   placeholder_refresh: "Placeholder refresh",
   art_refresh: "Art refresh",
+  real_art_refresh: "Real library overlays",
 };
 
 const HISTORY_TASK_FILTER_PREFERRED = [
@@ -36,6 +42,7 @@ const HISTORY_TASK_FILTER_PREFERRED = [
   "watchlist_sync",
   "placeholder_refresh",
   "art_refresh",
+  "real_art_refresh",
 ] as const;
 
 /** null = show all known tasks (default). */
@@ -335,9 +342,11 @@ export function TasksPanel(props: {
       const next = { ...prev };
       for (const run of filteredHistory) {
         const key = `task-run-${run.id}`;
-        const live = taskLiveFromApi(run.live);
+        const live =
+          taskLiveFromApi(run.live) ??
+          realArtLiveFallbackFromSummary(String(run.task_key || ""), run.real_art);
         const leftover = sectionsNotCoveredByLive(taskRunProgressSections(run.progress), live);
-        const hasProgress = leftover.length > 0 || Boolean(live);
+        const hasProgress = leftover.length > 0 || Boolean(live?.phases?.length);
         if (!hasProgress) continue;
         if (String(run.status).toUpperCase() === "WORKING" && next[key] === undefined) {
           next[key] = true;
@@ -594,7 +603,9 @@ export function TasksPanel(props: {
                 {filteredHistory.map((run) => {
                   const rowKey = `task-run-${run.id}`;
                   const sections = taskRunProgressSections(run.progress);
-                  const rawLive = taskLiveFromApi(run.live);
+                  const rawLive =
+                    taskLiveFromApi(run.live) ??
+                    realArtLiveFallbackFromSummary(String(run.task_key || ""), run.real_art);
                   const liveModel =
                     rawLive && rawLive.phases?.length
                       ? {
@@ -604,7 +615,8 @@ export function TasksPanel(props: {
                       : rawLive;
                   const leftoverSections = sectionsNotCoveredByLive(sections, liveModel);
                   const leftoverDetails = leftoverSections.map(legacySectionToLiveDetail);
-                  const hasProgress = leftoverDetails.length > 0 || Boolean(liveModel);
+                  const hasProgress =
+                    leftoverDetails.length > 0 || Boolean(liveModel?.phases?.length);
                   const isExpanded = !!historyExpanded[rowKey];
                   const isWorking = String(run.status || "").toUpperCase() === "WORKING";
                   const canStop =

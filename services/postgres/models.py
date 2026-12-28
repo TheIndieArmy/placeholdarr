@@ -394,6 +394,69 @@ class DashboardStatsSnapshot(Base):
         return f"<DashboardStatsSnapshot(id={self.id}, computed_at={self.computed_at!r})>"
 
 
+class RealMediaArtState(Base):
+    """Last-known API poster overlay state for a real-library media server item."""
+
+    __tablename__ = "real_media_art_state"
+    __table_args__ = (
+        Index("ix_real_media_art_state_fingerprint", "desired_fingerprint"),
+        Index(
+            "ux_real_media_art_state_server_item",
+            "server_type",
+            "section_id",
+            "server_item_id",
+            unique=True,
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    server_type = Column(String(16), nullable=False)
+    section_id = Column(String(64), nullable=False)
+    server_item_id = Column(String(64), nullable=False)
+    entity_type = Column(String(16), nullable=False)
+    entity_id = Column(Integer, nullable=False)
+    profile_key = Column(String(64), nullable=False)
+    layout_hash = Column(String(32), nullable=False, default="")
+    source_art_url = Column(String(2048), nullable=True)
+    desired_fingerprint = Column(String(64), nullable=False, default="")
+    uploaded_jpeg_sha256 = Column(String(64), nullable=True)
+    uploaded_thumb_token = Column(String(512), nullable=True)
+    original_backup_path = Column(String(1024), nullable=True)
+    status = Column(String(32), nullable=False, default="applied")
+    last_error = Column(String(1024), nullable=True)
+    updated_at = Column(DateTime(timezone=True), server_default=text("now()"), onupdate=func.now())
+
+
+class RealMediaMetadataCache(Base):
+    """Rolling external metadata for non-Arr real overlay compose (primarily TMDB)."""
+
+    __tablename__ = "real_media_metadata_cache"
+    __table_args__ = (
+        Index(
+            "ux_real_media_metadata_cache_key",
+            "media_type",
+            "provider",
+            "provider_id",
+            unique=True,
+        ),
+        Index("ix_real_media_metadata_cache_expires", "expires_at"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    media_type = Column(String(16), nullable=False)
+    provider = Column(String(16), nullable=False)
+    provider_id = Column(String(32), nullable=False)
+    tmdb_id = Column(Integer, nullable=True)
+    tvdb_id = Column(Integer, nullable=True)
+    imdb_id = Column(String(32), nullable=True)
+    poster_url = Column(String(2048), nullable=True)
+    localized_poster_url = Column(String(2048), nullable=True)
+    localized_poster_lang = Column(String(8), nullable=True)
+    metadata_json = Column(JSON, nullable=True)
+    fetched_at = Column(DateTime(timezone=True), server_default=text("now()"), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+
+
 # New Job table: simple durable queue for batch/import jobs
 class Job(Base):
     __tablename__ = 'job'

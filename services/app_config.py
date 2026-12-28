@@ -1349,7 +1349,7 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
         (
             "PLACEHOLDER_POSTER_GRAYSCALE",
             {
-                "section": "Poster Art",
+                "section": "Posters",
                 "label": "Grayscale",
                 "description": "",
                 "type": "bool",
@@ -1360,7 +1360,7 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
         (
             "PLACEHOLDER_POSTER_BADGE",
             {
-                "section": "Poster Art",
+                "section": "Posters",
                 "label": "Placeholdarr badge",
                 "description": "",
                 "type": "bool",
@@ -1371,7 +1371,7 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
         (
             "PLACEHOLDER_POSTER_BADGE_POSITION",
             {
-                "section": "Poster Art",
+                "section": "Posters",
                 "label": "Badge position",
                 "description": "",
                 "type": "choice",
@@ -1390,7 +1390,7 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
         (
             "PLACEHOLDER_POSTER_PLACEHOLDER_BANNER",
             {
-                "section": "Poster Art",
+                "section": "Posters",
                 "label": "PLACEHOLDER banner",
                 "description": "",
                 "type": "bool",
@@ -1401,7 +1401,7 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
         (
             "PLACEHOLDER_POSTER_COMING_SOON_BANNER",
             {
-                "section": "Poster Art",
+                "section": "Posters",
                 "label": "Coming Soon banner",
                 "description": "",
                 "type": "bool",
@@ -1412,7 +1412,7 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
         (
             "PLACEHOLDER_POSTER_BANNER_POSITION",
             {
-                "section": "Poster Art",
+                "section": "Posters",
                 "label": "Banner position",
                 "description": "",
                 "type": "choice",
@@ -1427,7 +1427,7 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
         (
             "ENABLE_PREFERRED_POSTER_LANGUAGE",
             {
-                "section": "Poster Art",
+                "section": "Posters",
                 "label": "Fetch from TMDB",
                 "description": "",
                 "type": "bool",
@@ -1438,7 +1438,7 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
         (
             "PREFER_ORIGINAL_POSTER_LANGUAGE",
             {
-                "section": "Poster Art",
+                "section": "Posters",
                 "label": "Original language first",
                 "description": "",
                 "type": "bool",
@@ -1451,7 +1451,7 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
         (
             "PREFERRED_POSTER_LANGUAGE",
             {
-                "section": "Poster Art",
+                "section": "Posters",
                 "label": "Language",
                 "description": "",
                 "type": "choice",

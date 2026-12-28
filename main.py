@@ -641,6 +641,9 @@ app.include_router(messages_router)
 from routes.poster_layouts import router as poster_layouts_router
 app.include_router(poster_layouts_router)
 
+from routes.real_art import router as real_art_router
+app.include_router(real_art_router)
+
 from routes.whats_new import router as whats_new_router
 app.include_router(whats_new_router)
 

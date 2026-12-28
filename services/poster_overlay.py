@@ -269,6 +269,17 @@ def download_poster_bytes(url: str, *, timeout: float = 20.0) -> bytes | None:
     normalized = normalize_poster_url(url)
     if not normalized:
         return None
+    if normalized.startswith("file://"):
+        try:
+            from pathlib import Path
+            from urllib.parse import unquote, urlparse
+
+            parsed = urlparse(normalized)
+            path = unquote(parsed.path)
+            return Path(path).read_bytes()
+        except OSError as exc:
+            logger.warning(f"Poster read failed path={normalized!r}: {exc}", extra={"emoji_type": "warning"})
+            return None
     try:
         resp = requests.get(normalized, timeout=timeout)
         resp.raise_for_status()
@@ -2111,6 +2122,40 @@ def save_raw_poster_from_url(
     if img is None:
         return False
     return save_jpeg(img, path, quality=quality)
+
+
+def composite_poster_to_jpeg_bytes(
+    url: str | None,
+    mode: str,
+    *,
+    landscape: bool = False,
+    overlay_text: str | None = None,
+    layout_labels: list | None = None,
+    layout_tokens: dict | None = None,
+    layout_cols: int | None = None,
+    layout_rows: int | None = None,
+    grayscale: bool | None = None,
+    quality: int = 88,
+) -> bytes | None:
+    """Compose overlay art in memory and return JPEG bytes (API upload path)."""
+    img = composite_poster_from_url(
+        url,
+        mode,
+        landscape=landscape,
+        overlay_text=overlay_text,
+        layout_labels=layout_labels,
+        layout_tokens=layout_tokens,
+        layout_cols=layout_cols,
+        layout_rows=layout_rows,
+        grayscale=grayscale,
+    )
+    if img is None:
+        return None
+    import io
+
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=True)
+    return buf.getvalue()
 
 
 def composite_poster_from_url(

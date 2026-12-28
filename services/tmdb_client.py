@@ -1025,3 +1025,85 @@ def fetch_tv_season_images(
     data = _request(f"/tv/{tid}/season/{sn}/images", params)
     _cache_set(cache_key, data)
     return data
+
+
+def find_tmdb_id_for_external(
+    external_id: str | int,
+    external_source: str,
+    media_type: str,
+) -> int | None:
+    """Map TVDB/IMDb ids to TMDB via /find (movie or tv)."""
+    src = str(external_source or "").strip().lower()
+    if src not in {"tvdb_id", "imdb_id"}:
+        return None
+    eid = str(external_id or "").strip()
+    if not eid:
+        return None
+    cache_key = f"find:{src}:{eid}:{media_type}"
+    cached = _cache_get(cache_key, _CACHE_TTL_SECONDS)
+    if cached is not None:
+        return cached if cached else None
+    try:
+        data = _request(f"/find/{eid}", {"external_source": src})
+    except TmdbError:
+        _cache_set(cache_key, 0)
+        return None
+    kind = "movie" if media_type == "movie" else "tv"
+    results = data.get(f"{kind}_results") or []
+    tmdb_id = None
+    if results and isinstance(results[0], dict) and results[0].get("id"):
+        tmdb_id = int(results[0]["id"])
+    _cache_set(cache_key, tmdb_id or 0)
+    return tmdb_id
+
+
+def fetch_real_overlay_item_details(media_type: str, tmdb_id: int) -> dict[str, Any]:
+    """Poster paths plus overlay metadata for non-Arr compose."""
+    kind = "movie" if media_type == "movie" else "tv"
+    tid = int(tmdb_id)
+    cache_key = f"real_overlay_details:{kind}:{tid}"
+    cached = _cache_get(cache_key, _META_CACHE_TTL_SECONDS)
+    if cached is not None:
+        return cached
+    append = "release_dates,content_ratings" if kind == "movie" else "content_ratings"
+    data = _request(f"/{kind}/{tid}", {"append_to_response": append})
+    out: dict[str, Any] = {
+        "tmdb_id": tid,
+        "title": data.get("title") if kind == "movie" else data.get("name"),
+        "year": None,
+        "poster_path": data.get("poster_path"),
+        "genres": [str(g.get("name") or "") for g in (data.get("genres") or []) if g.get("name")],
+        "runtime_minutes": data.get("runtime") if kind == "movie" else None,
+        "status": data.get("status") if kind == "tv" else "",
+        "premiere_date": data.get("release_date") if kind == "movie" else data.get("first_air_date"),
+        "vote_average": data.get("vote_average"),
+        "certification": "",
+    }
+    date_raw = out.get("premiere_date") or ""
+    if len(str(date_raw)) >= 4 and str(date_raw)[:4].isdigit():
+        out["year"] = int(str(date_raw)[:4])
+    if kind == "movie":
+        rd = data.get("release_dates") or {}
+        for block in rd.get("results") or []:
+            if str(block.get("iso_3166_1") or "").upper() != "US":
+                continue
+            for rel in block.get("release_dates") or []:
+                cert = rel.get("certification")
+                if cert:
+                    out["certification"] = str(cert).strip()
+                    break
+    else:
+        cr = data.get("content_ratings") or {}
+        for block in cr.get("results") or []:
+            if str(block.get("iso_3166_1") or "").upper() != "US":
+                continue
+            rating = block.get("rating")
+            if rating:
+                out["certification"] = str(rating).strip()
+                break
+    if kind == "tv" and data.get("episode_run_time"):
+        runtimes = [int(x) for x in data.get("episode_run_time") or [] if x]
+        if runtimes:
+            out["runtime_minutes"] = runtimes[0]
+    _cache_set(cache_key, out)
+    return out

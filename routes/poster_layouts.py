@@ -69,9 +69,24 @@ async def put_poster_layouts(request: Request):
         saved = save_layout_doc(normalized)
         changed_keys = changed_profile_keys(prior, saved)
         changed = bool(changed_keys) or layout_fingerprint(saved) != prior_fp
-        layout_art = layout_art_targets_from_changed_profiles(changed_keys, doc=saved)
+        layout_art = layout_art_targets_from_changed_profiles(
+            changed_keys, doc=saved, availability="placeholder"
+        )
+        real_layout_art = layout_art_targets_from_changed_profiles(
+            changed_keys, doc=saved, availability="real"
+        )
 
         backfill: dict[str, Any] = {"ok": True, "enqueued": False, "scope": apply_scope}
+        real_backfill: dict[str, Any] = {"ok": True, "enqueued": False}
+        if changed and real_layout_art.get("kinds"):
+            from services.source_of_truth.real_art_reconciler import execute_real_art_apply_scope
+
+            real_out = execute_real_art_apply_scope(
+                apply_scope=apply_scope,
+                layout_art=real_layout_art,
+                source="settings_save:poster_layouts",
+            )
+            real_backfill = dict(real_out)
         if changed and layout_art.get("kinds"):
             from services.source_of_truth.placeholder_refresh import (
                 execute_placeholder_refresh_apply_scope,
@@ -107,6 +122,7 @@ async def put_poster_layouts(request: Request):
             "changed_profiles": changed_keys,
             "apply_scope": apply_scope,
             "backfill": backfill,
+            "real_backfill": real_backfill,
             **serialize_layout_catalog(),
         }
 

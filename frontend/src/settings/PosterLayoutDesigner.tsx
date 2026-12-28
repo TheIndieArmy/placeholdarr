@@ -18,6 +18,16 @@ import {
   normalizeDateFormat,
   type DateFormatOption,
 } from "../dateFormats";
+import {
+  EPISODE_FORMAT_OPTIONS,
+  LAYOUT_EPISODE_TOKENS,
+  LAYOUT_SEASON_TOKENS,
+  SEASON_FORMAT_OPTIONS,
+  formatEpisodeToken,
+  formatSeasonToken,
+  normalizeEpisodeFormat,
+  normalizeSeasonFormat,
+} from "../seasonEpisodeFormats";
 import { UI_SECTION_FRAME_CLASS } from "../uiSectionFrame";
 import {
   buildLayoutExportPayload,
@@ -113,6 +123,8 @@ export type PosterLayoutCatalog = {
   custom_text_max_length?: number;
   custom_date_tokens?: string[];
   custom_date_formats?: Array<{ id: string; label: string; example: string }>;
+  custom_season_formats?: Array<{ id: string; label: string; example: string }>;
+  custom_episode_formats?: Array<{ id: string; label: string; example: string }>;
   rating_art_layouts?: Array<"left" | "right" | "above" | "below" | "fill">;
   size_scale_min?: number;
   size_scale_max?: number;
@@ -404,6 +416,7 @@ const POSTER_TEXT_TOKEN_META: Record<string, Omit<PosterTextTokenMeta, "name">> 
   SeriesStatus: { label: "Series status", group: "TV" },
   SeriesPremiereDate: { label: "Series premiere date", group: "TV" },
   AirDate: { label: "Air date", group: "TV" },
+  Season: { label: "Season (Season N)", group: "TV" },
   SXXEYY: { label: "Season/Episode (SxxEyy)", group: "TV" },
 };
 const POSTER_TEXT_TOKEN_GROUP_ORDER = ["Media", "Movie", "TV"];
@@ -508,6 +521,16 @@ function copyDestinations(kind: MediaKind, availability: Availability, variant: 
   return out;
 }
 
+/** Placeholder → Real Released (any media kind; incompatible labels dropped on paste). */
+function realReleasedCopyDestinations(): CopyDest[] {
+  return MEDIA_TABS.map((media) => ({
+    key: profileKey(media.kind, "real", "default"),
+    kind: media.kind,
+    variant: "default",
+    label: `Real · Released (${media.label})`,
+  }));
+}
+
 /** Quick-fill templates for Custom chips (recreate the old smart Coming Soon chip). */
 type CustomTextPreset = {
   id: string;
@@ -568,6 +591,18 @@ const CUSTOM_TEXT_PRESETS: CustomTextPreset[] = [
     id: "sxxeyy",
     label: "Title and episode code",
     template: "{Title} {Sep} {SXXEYY}",
+    kinds: ["tv", "episode"],
+  },
+  {
+    id: "season-name",
+    label: "Title and season name",
+    template: "{Title} {Sep} {Season:name}",
+    kinds: ["tv", "episode"],
+  },
+  {
+    id: "season-short",
+    label: "Season code (S01)",
+    template: "{Season:short}",
     kinds: ["tv", "episode"],
   },
   {
@@ -870,6 +905,32 @@ function templateHasDateToken(template: string): boolean {
   return customDateTokenRe().test(String(template || ""));
 }
 
+function seasonTokenRe(): RegExp {
+  return /\{Season(?::([A-Za-z0-9_-]+))?\}/g;
+}
+
+function episodeTokenRe(): RegExp {
+  return /\{(SXXEYY|Episode)(?::([A-Za-z0-9_-]+))?\}/g;
+}
+
+function templateFormatPickerKind(template: string): "date" | "season" | "episode" | null {
+  const text = String(template || "");
+  if (customDateTokenRe().test(text)) return "date";
+  if (seasonTokenRe().test(text)) return "season";
+  if (episodeTokenRe().test(text)) return "episode";
+  return null;
+}
+
+function applySeasonFormatToTemplate(template: string, formatId: string): string {
+  const fmt = normalizeSeasonFormat(formatId);
+  return String(template || "").replace(seasonTokenRe(), "{Season:" + fmt + "}");
+}
+
+function applyEpisodeFormatToTemplate(template: string, formatId: string): string {
+  const fmt = normalizeEpisodeFormat(formatId);
+  return String(template || "").replace(episodeTokenRe(), (_m, name: string) => `{${name}:${fmt}}`);
+}
+
 /** Rewrite date tokens in a preset/template to include the chosen format id. */
 function applyDateFormatToTemplate(template: string, formatId: string): string {
   const fmt = normalizeDateFormat(formatId);
@@ -901,6 +962,12 @@ function renderCustomChipText(template: string, tokenMap: Record<string, string>
       if (CUSTOM_DATE_TOKENS.has(name) || STATUS_AND_LAYOUT_DATE_TOKENS.has(name)) {
         return formatDateToken(raw, fmt);
       }
+      if (LAYOUT_SEASON_TOKENS.has(name)) {
+        return formatSeasonToken(tokenMap, fmt);
+      }
+      if (LAYOUT_EPISODE_TOKENS.has(name)) {
+        return formatEpisodeToken(tokenMap, fmt);
+      }
       return raw;
     },
   );
@@ -923,7 +990,10 @@ function renderCustomChipText(template: string, tokenMap: Record<string, string>
     .trim();
 }
 
-type DateFormatPickerState = { mode: "preset"; preset: CustomTextPreset };
+type TokenFormatPickerState = {
+  mode: "date" | "season" | "episode";
+  preset: CustomTextPreset;
+};
 
 function PosterTextTokensModal(props: {
   open: boolean;
@@ -1780,7 +1850,7 @@ export default function PosterLayoutDesigner(props: Props) {
   /** Single destination, or all other profiles for this availability. */
   const [copyConfirmTarget, setCopyConfirmTarget] = useState<CopyDest | "all" | null>(null);
   const [importConfirmPayload, setImportConfirmPayload] = useState<LayoutSharePayload | null>(null);
-  const [dateFormatPicker, setDateFormatPicker] = useState<DateFormatPickerState | null>(null);
+  const [tokenFormatPicker, setTokenFormatPicker] = useState<TokenFormatPickerState | null>(null);
   const [textTokensOpen, setTextTokensOpen] = useState(false);
   const copyMenuRef = useRef<HTMLDivElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
@@ -1854,6 +1924,12 @@ export default function PosterLayoutDesigner(props: Props) {
   }, [activeKey, catalog?.sample_tokens, previewArtTokens, ratingSourcesForKind]);
 
   const whenUsed = variantWhenUsed(kind);
+
+  useEffect(() => {
+    if (availability === "real" && variant === "coming_soon") {
+      setVariant("default");
+    }
+  }, [availability, variant]);
   const copyDests = useMemo(
     () => copyDestinations(kind, availability, variant),
     [kind, availability, variant],
@@ -2565,7 +2641,11 @@ export default function PosterLayoutDesigner(props: Props) {
       if (parsed) {
         setKind(parsed.kind);
         setAvailability(parsed.availability);
-        setVariant(parsed.variant);
+        setVariant(
+          parsed.availability === "real" && parsed.variant === "coming_soon"
+            ? "default"
+            : parsed.variant,
+        );
       }
     }
     setSelectedId(null);
@@ -2649,16 +2729,24 @@ export default function PosterLayoutDesigner(props: Props) {
       if (!prev) return prev;
       return { ...prev, [dest.key]: profile };
     });
-    setKind(dest.kind);
-    setVariant(dest.variant);
+    const parsed = parseLayoutProfileKey(dest.key);
+    if (parsed) {
+      setKind(parsed.kind);
+      setAvailability(parsed.availability);
+      setVariant(parsed.variant);
+    } else {
+      setKind(dest.kind);
+      setVariant(dest.variant);
+    }
     setSelectedId(null);
     setCopyMenuOpen(false);
     setCopyConfirmTarget(null);
     setSaveError(null);
+    const destLabel = dest.label || `${variantLabel(dest.variant)} (${mediaKindLabel(dest.kind)})`;
     setSaveMsg(
       dropped > 0
-        ? `Copied layout to ${mediaKindLabel(dest.kind)} · ${variantLabel(dest.variant)} (${dropped} incompatible label${dropped === 1 ? "" : "s"} dropped). Save to keep.`
-        : `Copied layout to ${mediaKindLabel(dest.kind)} · ${variantLabel(dest.variant)}. Save to keep.`,
+        ? `Copied layout to ${destLabel} (${dropped} incompatible label${dropped === 1 ? "" : "s"} dropped). Save to keep.`
+        : `Copied layout to ${destLabel}. Save to keep.`,
     );
   }
 
@@ -2712,18 +2800,34 @@ export default function PosterLayoutDesigner(props: Props) {
     if (copyConfirmTarget) applyCopyToDest(copyConfirmTarget);
   }
 
-  function applyDateFormatChoice(formatId: string) {
-    if (!dateFormatPicker || !selected) return;
+  function applyTokenFormatChoice(formatId: string) {
+    if (!tokenFormatPicker || !selected) return;
     const maxLen = catalog?.custom_text_max_length || CUSTOM_TEXT_MAX_LEN;
-    const fmt = normalizeDateFormat(formatId);
-    const next = applyDateFormatToTemplate(dateFormatPicker.preset.template, fmt).slice(0, maxLen);
-    patchSelected({ custom_text: next });
-    setDateFormatPicker(null);
+    let next = String(tokenFormatPicker.preset.template || "");
+    if (tokenFormatPicker.mode === "date") {
+      next = applyDateFormatToTemplate(next, normalizeDateFormat(formatId));
+    } else if (tokenFormatPicker.mode === "season") {
+      next = applySeasonFormatToTemplate(next, formatId);
+    } else {
+      next = applyEpisodeFormatToTemplate(next, formatId);
+    }
+    patchSelected({ custom_text: next.slice(0, maxLen) });
+    setTokenFormatPicker(null);
   }
 
   const dateFormatOptions: DateFormatOption[] = catalog?.custom_date_formats?.length
     ? catalog.custom_date_formats
     : DATE_FORMAT_OPTIONS;
+  const seasonFormatOptions =
+    catalog?.custom_season_formats?.length ? catalog.custom_season_formats : SEASON_FORMAT_OPTIONS;
+  const episodeFormatOptions =
+    catalog?.custom_episode_formats?.length ? catalog.custom_episode_formats : EPISODE_FORMAT_OPTIONS;
+  const tokenFormatOptions =
+    tokenFormatPicker?.mode === "season"
+      ? seasonFormatOptions
+      : tokenFormatPicker?.mode === "episode"
+        ? episodeFormatOptions
+        : dateFormatOptions;
   const dateTokenNames = catalog?.custom_date_tokens?.length
     ? new Set(catalog.custom_date_tokens)
     : CUSTOM_DATE_TOKENS;
@@ -2738,7 +2842,8 @@ export default function PosterLayoutDesigner(props: Props) {
   return (
     <div className="space-y-4 min-w-0 overflow-x-clip">
       <p className="ui-field-description leading-relaxed">
-        Design placeholder posters for Movie, TV, and Episode. Each has Released and Coming Soon layouts.
+        Design placeholder and real Plex overlays. Placeholders use Released and Coming Soon; Real libraries use
+        Released only.
       </p>
 
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -2766,7 +2871,7 @@ export default function PosterLayoutDesigner(props: Props) {
           ))}
           <span className="self-center text-slate-600 px-1">·</span>
           {AVAILABILITY_TABS.map((tab) => {
-            const realSoon = tab.availability === "real";
+            const realSoon = tab.availability === "real" && kind === "episode";
             const active = availability === tab.availability;
             return (
               <button
@@ -2775,12 +2880,16 @@ export default function PosterLayoutDesigner(props: Props) {
                 disabled={realSoon}
                 title={
                   realSoon
-                    ? "Coming soon: overlays for real posters"
+                    ? "Episode real posters are not overlaid in Phase 1"
                     : undefined
                 }
                 onClick={() => {
                   if (realSoon) return;
-                  setAvailability(tab.availability);
+                  const nextAvailability = tab.availability;
+                  setAvailability(nextAvailability);
+                  if (nextAvailability === "real" && variant === "coming_soon") {
+                    setVariant("default");
+                  }
                   setSelectedId(null);
                   setCopyMenuOpen(false);
                 }}
@@ -2802,28 +2911,43 @@ export default function PosterLayoutDesigner(props: Props) {
             );
           })}
           <span className="self-center text-slate-600 px-1">·</span>
-          {VARIANT_TABS.map((tab) => (
-            <button
-              key={tab.variant}
-              type="button"
-              title={tab.variant === "coming_soon" ? whenUsed.comingSoon : whenUsed.released}
-              onClick={() => {
-                setVariant(tab.variant);
-                setSelectedId(null);
-                setCopyMenuOpen(false);
-              }}
-              className={`px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border ${
-                variant === tab.variant ? "" : "border-[#424753]/40 text-slate-400 hover:text-slate-200"
-              }`}
-              style={
-                variant === tab.variant
-                  ? { borderColor: props.accentHex, color: props.accentHex, backgroundColor: `${props.accentHex}14` }
-                  : undefined
-              }
-            >
-              {tab.label}
-            </button>
-          ))}
+          {VARIANT_TABS.map((tab) => {
+            const comingSoonDisabled = availability === "real" && tab.variant === "coming_soon";
+            return (
+              <button
+                key={tab.variant}
+                type="button"
+                disabled={comingSoonDisabled}
+                title={
+                  comingSoonDisabled
+                    ? "Real library overlays use Released only"
+                    : tab.variant === "coming_soon"
+                      ? whenUsed.comingSoon
+                      : whenUsed.released
+                }
+                onClick={() => {
+                  if (comingSoonDisabled) return;
+                  setVariant(tab.variant);
+                  setSelectedId(null);
+                  setCopyMenuOpen(false);
+                }}
+                className={`px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border ${
+                  comingSoonDisabled
+                    ? "cursor-not-allowed border-[#424753]/25 text-slate-600 opacity-55"
+                    : variant === tab.variant
+                      ? ""
+                      : "border-[#424753]/40 text-slate-400 hover:text-slate-200"
+                }`}
+                style={
+                  !comingSoonDisabled && variant === tab.variant
+                    ? { borderColor: props.accentHex, color: props.accentHex, backgroundColor: `${props.accentHex}14` }
+                    : undefined
+                }
+              >
+                {tab.label}
+              </button>
+            );
+          })}
         </div>
         <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
           <div className="relative" ref={exportMenuRef}>
@@ -2911,13 +3035,26 @@ export default function PosterLayoutDesigner(props: Props) {
                     {dest.label}
                   </button>
                 ))}
+                <div className="my-1 border-t border-[#424753]/30" />
+                {realReleasedCopyDestinations().map((dest) => (
+                  <button
+                    key={dest.key}
+                    type="button"
+                    onClick={() => requestCopyToDest(dest)}
+                    className="block w-full px-3 py-1.5 text-left text-[13px] text-slate-200 hover:bg-white/5 hover:text-slate-100"
+                  >
+                    {dest.label}
+                  </button>
+                ))}
               </div>
             ) : null}
           </div>
         </div>
       </div>
 
-      <p className="text-center text-[13px] leading-snug text-amber-200/90 -mt-1">{whenUsed.note}</p>
+      {availability === "placeholder" ? (
+        <p className="text-center text-[13px] leading-snug text-amber-200/90 -mt-1">{whenUsed.note}</p>
+      ) : null}
 
       <div className={`flex flex-col gap-4 min-w-0 ${props.compact ? "" : "xl:flex-row-reverse xl:items-start"}`}>
         <div className="w-full max-w-md shrink-0 space-y-3 xl:w-[17rem]">
@@ -3374,7 +3511,9 @@ export default function PosterLayoutDesigner(props: Props) {
                             <div className="text-[12px] text-slate-400">Presets</div>
                             <div className="flex flex-wrap gap-1.5">
                               {CUSTOM_TEXT_PRESETS.filter(
-                                (preset) => !preset.kinds || preset.kinds.includes(kind),
+                                (preset) =>
+                                  (!preset.kinds || preset.kinds.includes(kind)) &&
+                                  !(availability === "real" && preset.id === "smart-cs"),
                               ).map((preset) => {
                                 const active = presetMatchesCustomText(
                                   preset.template,
@@ -3386,8 +3525,9 @@ export default function PosterLayoutDesigner(props: Props) {
                                     type="button"
                                     title={preset.template}
                                     onClick={() => {
-                                      if (templateHasDateToken(preset.template)) {
-                                        setDateFormatPicker({ mode: "preset", preset });
+                                      const pickerKind = templateFormatPickerKind(preset.template);
+                                      if (pickerKind) {
+                                        setTokenFormatPicker({ mode: pickerKind, preset });
                                         return;
                                       }
                                       patchSelected({
@@ -3784,28 +3924,41 @@ export default function PosterLayoutDesigner(props: Props) {
         />
       ) : null}
 
-      {dateFormatPicker ? (
+      {tokenFormatPicker ? (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm px-4"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setDateFormatPicker(null);
+            if (e.target === e.currentTarget) setTokenFormatPicker(null);
           }}
         >
           <div className="w-full max-w-md rounded-2xl border border-[#424753]/40 bg-[#171c22] overflow-hidden">
             <div className="px-5 py-4 border-b border-[#424753]/30">
-              <h3 className="text-[18px] font-bold text-white font-headline">Date format</h3>
+              <h3 className="text-[18px] font-bold text-white font-headline">
+                {tokenFormatPicker.mode === "date"
+                  ? "Date format"
+                  : tokenFormatPicker.mode === "season"
+                    ? "Season format"
+                    : "Episode format"}
+              </h3>
               <p className="ui-field-description mt-1">
-                Choose how dates appear in the &quot;{dateFormatPicker.preset.label}&quot; preset. The token is
+                Choose how the token appears in the &quot;{tokenFormatPicker.preset.label}&quot; preset. The token is
                 written with your choice (for example{" "}
-                <span className="font-mono text-slate-300">{"{TheatricalDate:short}"}</span>).
+                <span className="font-mono text-slate-300">
+                  {tokenFormatPicker.mode === "date"
+                    ? "{TheatricalDate:short}"
+                    : tokenFormatPicker.mode === "season"
+                      ? "{Season:name}"
+                      : "{SXXEYY:short}"}
+                </span>
+                ).
               </p>
             </div>
             <div className="px-5 py-4 space-y-2">
-              {dateFormatOptions.map((opt) => (
+              {tokenFormatOptions.map((opt) => (
                 <button
                   key={opt.id}
                   type="button"
-                  onClick={() => applyDateFormatChoice(opt.id)}
+                  onClick={() => applyTokenFormatChoice(opt.id)}
                   className="flex w-full items-center justify-between gap-3 rounded-lg border border-[#424753]/55 px-3 py-2.5 text-left hover:border-[#424753] hover:bg-white/[0.03]"
                 >
                   <span className="text-[13px] font-headline uppercase tracking-wider text-slate-200">
@@ -3818,7 +3971,7 @@ export default function PosterLayoutDesigner(props: Props) {
             <div className="px-5 py-3 border-t border-[#424753]/30 flex justify-end">
               <button
                 type="button"
-                onClick={() => setDateFormatPicker(null)}
+                onClick={() => setTokenFormatPicker(null)}
                 className="text-[14px] font-headline uppercase tracking-wider text-slate-400 hover:text-slate-200"
               >
                 Cancel
