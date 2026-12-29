@@ -56,7 +56,8 @@ def refresh_poster_art_on_server(server_type: str, item_id: str) -> str:
         if st == "jellyfin":
             from services.media_servers.jellyfin import refresh_jellyfin_item_metadata
 
-            ok = refresh_jellyfin_item_metadata(iid, refresh_images=True)
+            # Do not refresh images from remote metadata; that replaces API-uploaded overlays.
+            ok = refresh_jellyfin_item_metadata(iid, refresh_images=False)
             logger.info(
                 f"Real art poster player refresh server=jellyfin item={iid} ok={int(ok)}",
                 extra={"emoji_type": "refresh"},
@@ -65,7 +66,7 @@ def refresh_poster_art_on_server(server_type: str, item_id: str) -> str:
         if st == "emby":
             from services.media_servers.emby import refresh_emby_item_metadata
 
-            ok = refresh_emby_item_metadata(iid, refresh_images=True)
+            ok = refresh_emby_item_metadata(iid, refresh_images=False)
             logger.info(
                 f"Real art poster player refresh server=emby item={iid} ok={int(ok)}",
                 extra={"emoji_type": "refresh"},
@@ -196,23 +197,50 @@ def upload_poster_jpeg(server_type: str, item_id: str, jpeg_bytes: bytes) -> boo
     else:
         ok = upload_plex_poster_jpeg(item_id, jpeg_bytes)
     if ok:
-        refresh_poster_art_on_server(st, item_id)
+        refresh_result = refresh_poster_art_on_server(st, item_id)
+        if refresh_result not in {"ok", "skipped", "skipped_no_item_id"}:
+            logger.warning(
+                f"Real art poster uploaded but player refresh weak server={st} item={item_id} "
+                f"result={refresh_result}",
+                extra={"emoji_type": "warning"},
+            )
     return ok
 
 
-def revert_poster(server_type: str, item_id: str, *, clean_jpeg: bytes | None = None) -> bool:
+def revert_poster(
+    server_type: str,
+    item_id: str,
+    *,
+    clean_jpeg: bytes | None = None,
+    catalog_poster_url: str | None = None,
+) -> bool:
     st = normalize_server_type(server_type)
+    catalog = str(catalog_poster_url or "").strip()
+    if catalog and not catalog.startswith("http"):
+        catalog = None
     ok = False
     if st == "jellyfin":
-        ok = bool(revert_jellyfin_poster(item_id, clean_jpeg=clean_jpeg))
+        ok = bool(
+            revert_jellyfin_poster(
+                item_id,
+                clean_jpeg=clean_jpeg,
+                catalog_poster_url=catalog,
+            )
+        )
     elif st == "emby":
-        ok = bool(revert_emby_poster(item_id, clean_jpeg=clean_jpeg))
+        ok = bool(
+            revert_emby_poster(
+                item_id,
+                clean_jpeg=clean_jpeg,
+                catalog_poster_url=catalog,
+            )
+        )
     elif clean_jpeg:
         ok = upload_plex_poster_jpeg(item_id, clean_jpeg, lock_poster=False)
         if ok:
             unlock_plex_poster(item_id)
     else:
-        ok = unlock_plex_poster(item_id)
+        ok = False
     if ok:
         refresh_poster_art_on_server(st, item_id)
     return ok

@@ -1706,6 +1706,8 @@ def publish_real_art_live(
     skipped: int = 0,
     failed: int = 0,
     reverted: int = 0,
+    active_batch: dict[str, Any] | None = None,
+    replace_active_units: bool = False,
 ) -> dict[str, Any] | None:
     """Live progress for real-library overlay refresh (scan then upload batches)."""
     phase_key = str(phase or "scanning").strip().lower()
@@ -1779,6 +1781,14 @@ def publish_real_art_live(
         unit_label = "batches" if phase_key != "scanning" else "titles"
         stage_label = upload_label if phase_key in {"uploading", "done", "reverting"} else "Scanning"
         phases_out = [scanning_phase, uploading_phase]
+    units_payload: list[dict[str, Any]] | None = None
+    replace_units = bool(replace_active_units)
+    if active_batch is not None:
+        units_payload = [active_batch]
+        replace_units = False
+    elif replace_active_units:
+        units_payload = []
+
     return publish_task_live_progress(
         int(task_run_id),
         kind="real_art_refresh",
@@ -1790,5 +1800,6 @@ def publish_real_art_live(
         stage_label=stage_label,
         phases=phases_out,
         replace_phases=True,
-        replace_active_units=True,
+        active_units=units_payload,
+        replace_active_units=replace_units,
     )

@@ -9,6 +9,7 @@ from typing import Any
 from services.media_info_tokens import attach_real_media_tokens, media_info_from_stream_dict
 from services.poster_overlay import COMPOSE_MODE, composite_poster_to_jpeg_bytes
 from services.poster_layouts import (
+    _attach_rating_tokens,
     _format_runtime_minutes,
     _genres_short,
     ensure_layouts_persisted,
@@ -46,6 +47,41 @@ def jpeg_sha256(data: bytes | None) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _ratings_payload_for_server_item(
+    *,
+    server_item: Any | None,
+    parent_show_item: Any | None,
+    metadata_json: dict[str, Any] | None,
+) -> dict[str, dict[str, float]]:
+    """Build Arr-like ratings JSON for ``_attach_rating_tokens`` (JF/Emby/Plex server path)."""
+    merged: dict[str, float] = {}
+    for part in (parent_show_item, server_item):
+        if part is None:
+            continue
+        for src, val in (getattr(part, "ratings", None) or {}).items():
+            try:
+                merged[str(src).lower()] = float(val)
+            except (TypeError, ValueError):
+                continue
+    meta = dict(metadata_json or {})
+    ext = meta.get("external_ratings")
+    if isinstance(ext, dict):
+        for src, val in ext.items():
+            try:
+                score = float(val)
+            except (TypeError, ValueError):
+                continue
+            if score > 0:
+                merged.setdefault(str(src).lower(), score)
+    try:
+        vote_avg = float(meta.get("vote_average") or 0)
+    except (TypeError, ValueError):
+        vote_avg = 0.0
+    if vote_avg > 0:
+        merged.setdefault("tmdb", vote_avg)
+    return {src: {"value": score} for src, score in merged.items() if score}
+
+
 def resolve_real_profile(*, entity_type: str) -> str:
     """Real Plex overlays always use the Released layout profile."""
     kind = str(entity_type or "movie").strip().lower()
@@ -80,7 +116,7 @@ def compose_real_poster_jpeg_for_server_item(
     metadata_json: dict[str, Any] | None = None,
     render_jpeg: bool = True,
 ) -> tuple[bytes | None, str, str, dict[str, str], str]:
-    """Overlay clean catalog or archived server art with Plex/JF/Emby metadata."""
+    """Overlay current media-server poster (or archived snapshot) with library metadata."""
     ensure_layouts_persisted()
     kind = str(entity_type or "movie").strip().lower()
     if kind in {"series", "show"}:
@@ -170,23 +206,13 @@ def compose_real_poster_jpeg_for_server_item(
                 edition=str(getattr(stream_info, "edition", "") or ""),
             )
         )
-    vote = meta.get("vote_average")
-    if vote:
-        tokens["Rating:tmdb"] = _format_simple_rating(float(vote))
-        tokens["Rating"] = tokens["Rating:tmdb"]
-        tokens["RatingSource"] = "tmdb"
-    combined_ratings: dict[str, Any] = {}
-    if parent is not None:
-        combined_ratings.update(getattr(parent, "ratings", None) or {})
-    if server_item is not None:
-        combined_ratings.update(getattr(server_item, "ratings", None) or {})
-    for src, val in combined_ratings.items():
-        text = _format_simple_rating(val)
-        if text:
-            tokens[f"Rating:{src}"] = text
-            if not tokens.get("Rating"):
-                tokens["Rating"] = text
-                tokens["RatingSource"] = str(src)
+    ratings_payload = _ratings_payload_for_server_item(
+        server_item=server_item,
+        parent_show_item=parent,
+        metadata_json=meta,
+    )
+    if ratings_payload:
+        _attach_rating_tokens(tokens, ratings_payload)
     tokens = attach_real_media_tokens(tokens, entity_type=kind if kind in {"movie", "series", "season"} else "series")
     tokens["PLACEHOLDER"] = ""
     src = str(source_url or "").strip()

@@ -270,6 +270,43 @@ def rating_sources_for_media(media_kind: str | None) -> tuple[str, ...]:
         return _TV_RATING_SOURCES
     return _RATING_SOURCES
 
+
+def rating_sources_required_for_labels(labels: Any, *, media_kind: str) -> frozenset[str]:
+    """Rating providers referenced by Rating layout labels (arted or explicit source)."""
+    needed: set[str] = set()
+    if not isinstance(labels, list):
+        return frozenset()
+    for raw in labels:
+        if not isinstance(raw, dict):
+            continue
+        token = str(raw.get("token") or "").strip()
+        if token != "Rating":
+            continue
+        style = str(raw.get("style") or "chip").strip().lower()
+        arted = bool(raw.get("arted")) and style != "banner"
+        source = _rating_source_for_label(
+            token=token,
+            arted=arted,
+            raw=raw.get("rating_source"),
+            media_kind=media_kind,
+        )
+        if arted:
+            needed.add(source if source != "auto" else "imdb")
+        elif source != "auto":
+            needed.add(source)
+    return frozenset(needed)
+
+
+def rating_sources_required_for_profile(profile_key: str) -> frozenset[str]:
+    """Providers to resolve for a real/placeholder overlay profile at compose time."""
+    pk = str(profile_key or "").strip()
+    if not pk:
+        return frozenset()
+    media_kind, _avail, _variant = parse_profile_key(pk)
+    kind = "movie" if media_kind == "movie" else "tv"
+    profile = get_profile(pk)
+    return rating_sources_required_for_labels(profile.get("labels"), media_kind=kind)
+
 _SERIES_STATUS_LABELS = {
     "continuing": "Airing",
     "airing": "Airing",

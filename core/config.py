@@ -279,6 +279,8 @@ class Settings(BaseSettings):
     TMDB_API_KEY: Optional[str] = None
     # Trakt API Client ID (public list access only; no OAuth/account linking).
     TRAKT_CLIENT_ID: Optional[str] = None
+    # OMDb API key for non-Arr real overlay ratings (IMDb, Rotten Tomatoes, Metacritic).
+    OMDB_API_KEY: Optional[str] = None
     # Optional outbound Tautulli API for Collections "most played" sources.
     TAUTULLI_URL: Optional[str] = None
     TAUTULLI_API_KEY: Optional[str] = None

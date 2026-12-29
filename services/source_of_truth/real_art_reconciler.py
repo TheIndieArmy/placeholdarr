@@ -27,8 +27,9 @@ from services.real_art_metadata_cache import (
     resolve_non_arr_source_art,
     season_poster_url_from_tmdb,
 )
-from services.real_art_original_backup import backup_file_url
-from services.poster_layouts import profile_layout_fingerprint
+from services.real_art_original_backup import backup_file_url, backup_matches_overlay_sha
+from services.poster_layouts import parse_profile_key, pick_profile_key, profile_layout_fingerprint
+from services.real_art_ratings import ensure_metadata_ratings_for_profile
 from services.postgres.db import get_session
 from services.postgres.models import Episode, Job, Movie, RealMediaArtState, Season, Series
 from services.real_art_compose import (
@@ -71,6 +72,53 @@ def _section_id_key(section_id: int | str) -> str:
     if text.isdigit():
         return str(int(text))
     return text
+
+
+class _StreamBatchTracker:
+    __slots__ = ("next_index", "jobs")
+
+    def __init__(self) -> None:
+        self.next_index = 0
+        self.jobs: list[Job] = []
+
+
+def _finalize_stream_batch_tracker(tracker: _StreamBatchTracker | None) -> None:
+    if tracker is None or not tracker.jobs:
+        return
+    from sqlalchemy.orm.attributes import flag_modified
+
+    total = int(tracker.next_index)
+    for job in tracker.jobs:
+        pl = dict(job.payload or {})
+        pl["batch_total"] = total
+        job.payload = pl
+        flag_modified(job, "payload")
+
+
+def _metadata_json_for_server_compose(
+    session,
+    *,
+    item: Any,
+    meta_row: Any,
+    entity_type: str,
+    profile_key: str | None = None,
+    metadata_json: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    meta_json = dict(metadata_json or {})
+    if meta_row and isinstance(meta_row.metadata_json, dict):
+        for key, val in meta_row.metadata_json.items():
+            meta_json.setdefault(key, val)
+    pk = str(profile_key or "").strip() or resolve_real_profile(entity_type=entity_type)
+    _media, avail, _variant = parse_profile_key(pk)
+    if avail == "real":
+        pk = pick_profile_key(_media, coming_soon=False, availability="real")
+    return ensure_metadata_ratings_for_profile(
+        session,
+        item,
+        meta_row,
+        profile_key=pk,
+        metadata_json=meta_json,
+    )
 
 
 def _target_dict(
@@ -171,7 +219,6 @@ def _mark_overlay_state_retry_after_partial_revert(
     if row is None:
         return
     row.desired_fingerprint = ""
-    row.uploaded_jpeg_sha256 = None
     row.uploaded_thumb_token = None
     row.last_error = str(last_error or "")[:1024] or None
     row.status = "needs_retry"
@@ -194,6 +241,8 @@ def _record_apply_failure(
     row = _lookup_state(session, server_type=server_type, section_id=section_id, rating_key=rating_key)
     pk = str(profile_key or (row.profile_key if row else "") or resolve_real_profile(entity_type=entity_type))
     fp = str(desired_fingerprint or (row.desired_fingerprint if row else "") or "")
+    prior_sha = str(row.uploaded_jpeg_sha256 or "").strip() or None if row else None
+    prior_backup = str(row.original_backup_path or "").strip() or None if row else None
     _upsert_state(
         session,
         server_type=server_type,
@@ -205,11 +254,11 @@ def _record_apply_failure(
         layout_hash=profile_layout_fingerprint(pk),
         source_art_url=str(row.source_art_url or "") if row else "",
         desired_fingerprint=fp,
-        uploaded_jpeg_sha256=None,
+        uploaded_jpeg_sha256=prior_sha,
         uploaded_thumb_token=None,
         status="failed",
         last_error=last_error,
-        original_backup_path=None,
+        original_backup_path=prior_backup,
     )
 
 
@@ -234,11 +283,55 @@ def _guid_keys_by_rating_key(
     return out
 
 
+def _publish_real_art_batch_live(
+    task_run_id: int,
+    *,
+    batch_index: int,
+    done: int,
+    total: int,
+    status: str,
+    label: str | None = None,
+    phase: str | None = None,
+) -> None:
+    try:
+        from services.task_live_progress import publish_real_art_live
+        from services.task_run_history import mutate_task_run_summary
+
+        snap: dict[str, Any] = {}
+
+        def _read(summary: dict[str, Any]) -> dict[str, Any]:
+            nonlocal snap
+            snap = dict(summary)
+            return summary
+
+        mutate_task_run_summary(int(task_run_id), _read)
+        ra = snap.get("real_art") if isinstance(snap.get("real_art"), dict) else {}
+        reverting = str(ra.get("mode") or "").strip().lower() == "revert"
+        phase_out = str(phase or "").strip().lower() or ("reverting" if reverting else "uploading")
+        batch: dict[str, Any] = {
+            "index": int(batch_index),
+            "done": max(0, int(done)),
+            "total": max(0, int(total)),
+            "status": str(status or "working").strip().lower(),
+        }
+        if label:
+            batch["label"] = str(label).strip()
+        publish_real_art_live(
+            int(task_run_id),
+            **_real_art_live_publish_kwargs(ra, phase=phase_out),
+            active_batch=batch,
+        )
+    except Exception as exc:
+        logger.debug(f"Real art batch live publish skipped: {exc}", extra={"emoji_type": "debug"})
+
+
 def _publish_real_art_live_from_task_summary(
     session,
     task_run_id: int,
     *,
     phase: str | None = None,
+    active_batch: dict[str, Any] | None = None,
+    replace_active_units: bool = False,
 ) -> None:
     from services.task_live_progress import publish_real_art_live
     from services.task_run_history import mutate_task_run_summary
@@ -261,15 +354,9 @@ def _publish_real_art_live_from_task_summary(
     try:
         publish_real_art_live(
             int(task_run_id),
-            phase=phase_out,
-            queued=int(ra.get("queued") or 0),
-            batches_done=int(ra.get("batches_done") or 0),
-            batches_total=int(ra.get("batches_total") or ra.get("jobs_created") or 0),
-            applied=int(ra.get("applied") or 0),
-            skipped=int(ra.get("skipped") or 0),
-            failed=int(ra.get("failed") or 0),
-            reverted=int(ra.get("reverted") or 0),
-            **({} if reverting else _real_art_scan_live_fields(ra)),
+            **_real_art_live_publish_kwargs(ra, phase=phase_out),
+            active_batch=active_batch,
+            replace_active_units=replace_active_units,
         )
     except Exception as exc:
         logger.warning(f"Real art live publish failed task_run_id={task_run_id}: {exc}")
@@ -336,11 +423,28 @@ def _real_art_scan_live_fields(ra: dict[str, Any]) -> dict[str, int]:
     scanned = int(ra.get("scanned") or 0)
     return {
         "scanned": scanned,
-        "queued": int(ra.get("queued") or 0),
         "scan_total": int(ra.get("scan_total") or 0) or scanned,
         "scan_unchanged": int(ra.get("unchanged") or 0),
         "scan_skipped": int(ra.get("skipped_other") or 0),
     }
+
+
+def _real_art_live_publish_kwargs(ra: dict[str, Any], *, phase: str) -> dict[str, Any]:
+    """Keyword args for ``publish_real_art_live`` from a ``summary.real_art`` block."""
+    reverting = str(ra.get("mode") or "").strip().lower() == "revert"
+    kwargs: dict[str, Any] = {
+        "phase": phase,
+        "queued": int(ra.get("queued") or 0),
+        "batches_done": int(ra.get("batches_done") or 0),
+        "batches_total": int(ra.get("batches_total") or ra.get("jobs_created") or 0),
+        "applied": int(ra.get("applied") or 0),
+        "skipped": int(ra.get("skipped") or 0),
+        "failed": int(ra.get("failed") or 0),
+        "reverted": int(ra.get("reverted") or 0),
+    }
+    if not reverting:
+        kwargs.update(_real_art_scan_live_fields(ra))
+    return kwargs
 
 
 def _publish_real_art_scan_live(task_run_id: int | None, collect_stats: dict[str, int] | None) -> None:
@@ -567,16 +671,23 @@ def _decide_server_library_target(
     if block:
         return None, block
     prior_backup = str(state.original_backup_path or "") if state else ""
+    overlay_sha = str(state.uploaded_jpeg_sha256 or "").strip() if state else ""
     source_url, backup_path = resolve_non_arr_source_art(
         session,
         item,
         existing_backup_path=prior_backup or None,
         archive_poster=not fingerprint_only,
+        overlay_sha256=overlay_sha or None,
     )
     if not source_url:
         return None, "no_poster_art_source"
     meta_row = get_or_fetch_metadata_row(session, item, fetch_if_missing=not fingerprint_only)
-    meta_json = meta_row.metadata_json if meta_row and isinstance(meta_row.metadata_json, dict) else {}
+    meta_json = _metadata_json_for_server_compose(
+        session,
+        item=item,
+        meta_row=meta_row,
+        entity_type=entity_type,
+    )
     jpeg, pk, src, _tok, fp = compose_real_poster_jpeg_for_server_item(
         entity_type=entity_type,
         source_url=source_url,
@@ -651,6 +762,7 @@ def _collect_season_targets_for_series(
     stream_batches: bool = False,
     queued_total: list[int] | None = None,
     collect_stats: dict[str, int] | None = None,
+    stream_batch_tracker: _StreamBatchTracker | None = None,
 ) -> None:
     pending_batch = pending_batch if pending_batch is not None else []
     jobs_created = jobs_created if jobs_created is not None else [0]
@@ -771,6 +883,7 @@ def _collect_season_targets_for_series(
                 source=source,
                 jobs_created=jobs_created,
                 queued_total=queued_total,
+                stream_batch_tracker=stream_batch_tracker,
             )
             queued_rks.add(srk)
             break
@@ -797,6 +910,7 @@ def _collect_server_season_targets_for_show(
     stream_batches: bool = False,
     queued_total: list[int] | None = None,
     collect_stats: dict[str, int] | None = None,
+    stream_batch_tracker: _StreamBatchTracker | None = None,
 ) -> None:
     pending_batch = pending_batch if pending_batch is not None else []
     jobs_created = jobs_created if jobs_created is not None else [0]
@@ -863,6 +977,7 @@ def _collect_server_season_targets_for_show(
                 source=source,
                 jobs_created=jobs_created,
                 queued_total=queued_total,
+                stream_batch_tracker=stream_batch_tracker,
             )
             queued_rks.add(srk)
 
@@ -900,24 +1015,28 @@ def _decide_server_season_target(
     block = _poster_change_block_reason(state, item.thumb_token, poster_locked=item.poster_locked)
     if block:
         return None, block
-    source_url = season_poster_url_from_tmdb(int(tmdb_id), season_number) if tmdb_id else None
     backup_path = str(state.original_backup_path or "") if state else None
-    if not source_url:
-        source_url, backup_path = resolve_non_arr_source_art(
-            session,
-            item,
-            existing_backup_path=backup_path or None,
-            archive_poster=not fingerprint_only,
-        )
+    overlay_sha = str(state.uploaded_jpeg_sha256 or "").strip() if state else ""
+    source_url, backup_path = resolve_non_arr_source_art(
+        session,
+        item,
+        existing_backup_path=backup_path or None,
+        archive_poster=not fingerprint_only,
+        overlay_sha256=overlay_sha or None,
+    )
     if not source_url:
         return None, "no_poster_art_source"
-    meta_json = dict(show_meta_json or {})
-    if not meta_json and show_guid_keys:
-        meta_row = get_or_fetch_metadata_row(
-            session, show_item or item, fetch_if_missing=not fingerprint_only
-        )
-        if meta_row and isinstance(meta_row.metadata_json, dict):
-            meta_json = meta_row.metadata_json
+    meta_row = get_or_fetch_metadata_row(
+        session, show_item or item, fetch_if_missing=not fingerprint_only
+    )
+    enrich_item = show_item if show_item is not None else item
+    meta_json = _metadata_json_for_server_compose(
+        session,
+        item=enrich_item,
+        meta_row=meta_row,
+        entity_type="season",
+        metadata_json=dict(show_meta_json or {}),
+    )
     jpeg, pk, src, _tok, fp = compose_real_poster_jpeg_for_server_item(
         entity_type="season",
         source_url=source_url,
@@ -968,6 +1087,7 @@ def _flush_real_art_target_batch(
     source: str,
     jobs_created: list[int],
     queued_total: list[int] | None = None,
+    stream_batch_tracker: _StreamBatchTracker | None = None,
 ) -> None:
     if not batch:
         return
@@ -985,6 +1105,9 @@ def _flush_real_art_target_batch(
     }
     if task_run_id is not None:
         payload["task_run_id"] = int(task_run_id)
+    if stream_batch_tracker is not None:
+        payload["batch_index"] = int(stream_batch_tracker.next_index)
+        stream_batch_tracker.next_index += 1
     job = Job(
         job_type=REAL_ART_REFRESH_JOB_TYPE,
         payload=payload,
@@ -993,6 +1116,8 @@ def _flush_real_art_target_batch(
         group_id=f"real_art:{uuid.uuid4().hex[:12]}",
     )
     session.add(job)
+    if stream_batch_tracker is not None:
+        stream_batch_tracker.jobs.append(job)
     jobs_created[0] += 1
     if queued_total is not None:
         queued_total[0] += chunk_len
@@ -1011,6 +1136,7 @@ def _append_real_art_target(
     source: str,
     jobs_created: list[int],
     queued_total: list[int] | None = None,
+    stream_batch_tracker: _StreamBatchTracker | None = None,
 ) -> None:
     if not target:
         return
@@ -1025,6 +1151,7 @@ def _append_real_art_target(
                 source=source,
                 jobs_created=jobs_created,
                 queued_total=queued_total,
+                stream_batch_tracker=stream_batch_tracker,
             )
     else:
         targets.append(target)
@@ -1053,6 +1180,7 @@ def _collect_full_library_section(
     collect_stats: dict[str, int] | None = None,
     movie_ids: list[int] | None = None,
     series_ids: list[int] | None = None,
+    stream_batch_tracker: _StreamBatchTracker | None = None,
 ) -> None:
     pending_batch = pending_batch if pending_batch is not None else []
     jobs_created = jobs_created if jobs_created is not None else [0]
@@ -1134,6 +1262,7 @@ def _collect_full_library_section(
                 source=source,
                 jobs_created=jobs_created,
                 queued_total=queued_total,
+                stream_batch_tracker=stream_batch_tracker,
             )
             queued_rks.add(rk)
         if collect_stats is not None and scan_i % 25 == 0:
@@ -1158,6 +1287,7 @@ def _collect_full_library_section(
                 queued_total=queued_total,
                 stream_batches=stream_batches,
                 collect_stats=collect_stats,
+                stream_batch_tracker=stream_batch_tracker,
             )
         elif stype == "show" and arr_row is None:
             _collect_server_season_targets_for_show(
@@ -1180,6 +1310,7 @@ def _collect_full_library_section(
                 queued_total=queued_total,
                 stream_batches=stream_batches,
                 collect_stats=collect_stats,
+                stream_batch_tracker=stream_batch_tracker,
             )
     _publish_real_art_scan_live(task_run_id, collect_stats)
     logger.info(
@@ -1235,6 +1366,7 @@ def collect_real_art_targets(
         jobs_created = [0]
     scope = real_overlay_scope()
     stream_batches = bool(stream_batches or on_batch is not None)
+    stream_batch_tracker = _StreamBatchTracker() if stream_batches else None
 
     for lib in libraries:
         server_type = str(lib.get("server_type") or "plex")
@@ -1270,6 +1402,7 @@ def collect_real_art_targets(
                 collect_stats=collect_stats,
                 movie_ids=movie_ids,
                 series_ids=series_ids,
+                stream_batch_tracker=stream_batch_tracker,
             )
             continue
         queued_rks: set[str] = set()
@@ -1352,6 +1485,7 @@ def collect_real_art_targets(
                         source=source,
                         jobs_created=jobs_created,
                         queued_total=queued_total,
+                        stream_batch_tracker=stream_batch_tracker,
                     )
                     queued_rks.add(rk)
         if stype == "show" and "tv" in kinds:
@@ -1415,6 +1549,7 @@ def collect_real_art_targets(
                         source=source,
                         jobs_created=jobs_created,
                         queued_total=queued_total,
+                        stream_batch_tracker=stream_batch_tracker,
                     )
                     queued_rks.add(rk)
                 _collect_season_targets_for_series(
@@ -1436,6 +1571,7 @@ def collect_real_art_targets(
                     queued_total=queued_total,
                     stream_batches=stream_batches,
                     collect_stats=collect_stats,
+                    stream_batch_tracker=stream_batch_tracker,
                 )
         for guid_key, meta in index.items():
             rk = str(meta.get("rating_key") or "")
@@ -1476,7 +1612,9 @@ def collect_real_art_targets(
             source=source,
             jobs_created=jobs_created,
             queued_total=queued_total,
+            stream_batch_tracker=stream_batch_tracker,
         )
+    _finalize_stream_batch_tracker(stream_batch_tracker)
     return targets
 
 
@@ -1538,12 +1676,15 @@ def enqueue_real_art_refresh(
         if not targets:
             return {"ok": True, "enqueued": False, "reason": "nothing_to_do", "target_count": 0}
         jobs_created = 0
-        for i in range(0, len(targets), _REAL_ART_BATCH_SIZE):
+        batch_total = (len(targets) + _REAL_ART_BATCH_SIZE - 1) // _REAL_ART_BATCH_SIZE
+        for batch_index, i in enumerate(range(0, len(targets), _REAL_ART_BATCH_SIZE)):
             chunk = targets[i : i + _REAL_ART_BATCH_SIZE]
             batch_payload: dict[str, Any] = {
                 "targets": chunk,
                 "mode": "apply",
                 "source": str(source),
+                "batch_index": int(batch_index),
+                "batch_total": int(batch_total),
             }
             if task_run_id is not None:
                 batch_payload["task_run_id"] = int(task_run_id)
@@ -1640,7 +1781,8 @@ def enqueue_real_art_revert(
                 }
             )
         jobs_created = 0
-        for i in range(0, len(targets), _REAL_ART_BATCH_SIZE):
+        batch_total = (len(targets) + _REAL_ART_BATCH_SIZE - 1) // _REAL_ART_BATCH_SIZE
+        for batch_index, i in enumerate(range(0, len(targets), _REAL_ART_BATCH_SIZE)):
             chunk = targets[i : i + _REAL_ART_BATCH_SIZE]
             payload: dict[str, Any] = {
                 "targets": chunk,
@@ -1648,6 +1790,8 @@ def enqueue_real_art_revert(
                 "section_id": sid_out,
                 "server_type": st,
                 "source": str(source),
+                "batch_index": int(batch_index),
+                "batch_total": int(batch_total),
             }
             if task_run_id is not None:
                 payload["task_run_id"] = int(task_run_id)
@@ -1727,6 +1871,7 @@ def _apply_target(session, target: dict[str, Any]) -> str:
     et = str(target.get("entity_type") or "")
     source_mode = str(target.get("source_mode") or "arr").strip().lower()
     item = None
+    server_backup_path: str | None = None
     if source_mode == "server":
         guid_keys = list(target.get("guid_keys") or [])
         item = fetch_server_library_item(
@@ -1748,11 +1893,44 @@ def _apply_target(session, target: dict[str, Any]) -> str:
             )
         meta_json: dict[str, Any] = {}
         meta_source_item = parent_show_item or item
+        meta_row = None
+        pk_ratings = str(target.get("profile_key") or "").strip()
+        if pk_ratings:
+            _m_kind, _m_avail, _m_var = parse_profile_key(pk_ratings)
+            if _m_avail == "real":
+                pk_ratings = pick_profile_key(_m_kind, coming_soon=False, availability="real")
+        else:
+            pk_ratings = resolve_real_profile(entity_type=et)
         if meta_source_item is not None:
             meta_row = get_or_fetch_metadata_row(session, meta_source_item)
-            if meta_row and isinstance(meta_row.metadata_json, dict):
-                meta_json = meta_row.metadata_json
+            base_meta = meta_row.metadata_json if meta_row and isinstance(meta_row.metadata_json, dict) else {}
+            meta_json = ensure_metadata_ratings_for_profile(
+                session,
+                meta_source_item,
+                meta_row,
+                profile_key=pk_ratings,
+                metadata_json=base_meta,
+            )
+        pre_state = _lookup_state(session, server_type=server_type, section_id=sid, rating_key=rk)
+        backup_path_pre = (
+            str(pre_state.original_backup_path or "").strip()
+            if pre_state and str(pre_state.original_backup_path or "").strip()
+            else str(target.get("original_backup_path") or "").strip()
+        ) or None
+        overlay_sha_pre = (
+            str(pre_state.uploaded_jpeg_sha256 or "").strip() if pre_state else ""
+        )
         src = str(target.get("source_art_url") or "")
+        if item is not None:
+            src, server_backup_path = resolve_non_arr_source_art(
+                session,
+                item,
+                existing_backup_path=backup_path_pre,
+                archive_poster=True,
+                overlay_sha256=overlay_sha_pre or None,
+            )
+        if not src:
+            src = str(target.get("source_art_url") or "")
         sn_val = target.get("season_number")
         jpeg, pk, source_url, _tokens, fp = compose_real_poster_jpeg_for_server_item(
             entity_type=et,
@@ -1793,17 +1971,12 @@ def _apply_target(session, target: dict[str, Any]) -> str:
     state = _lookup_state(session, server_type=server_type, section_id=sid, rating_key=rk)
     if state and state.desired_fingerprint == fp and state.uploaded_jpeg_sha256 == digest:
         return "unchanged"
-    backup_path: str | None = None
-    if state and str(state.original_backup_path or "").strip():
-        backup_path = str(state.original_backup_path).strip()
-    elif str(target.get("original_backup_path") or "").strip():
-        backup_path = str(target.get("original_backup_path")).strip()
-    if source_mode == "server" and item is not None:
-        _, backup_path = resolve_non_arr_source_art(
-            session,
-            item,
-            existing_backup_path=backup_path,
-        )
+    backup_path: str | None = server_backup_path if source_mode == "server" else None
+    if backup_path is None:
+        if state and str(state.original_backup_path or "").strip():
+            backup_path = str(state.original_backup_path).strip()
+        elif str(target.get("original_backup_path") or "").strip():
+            backup_path = str(target.get("original_backup_path")).strip()
     prev_thumb: str | None = None
     if state and str(state.uploaded_thumb_token or "").strip():
         prev_thumb = str(state.uploaded_thumb_token).strip()
@@ -1854,23 +2027,57 @@ def _revert_target(session, target: dict[str, Any]) -> str:
     title = str(target.get("title") or rk or "")
     source_mode = str(target.get("source_mode") or "arr").strip().lower()
     clean_source = ""
+    jpeg: bytes | None = None
+    catalog_poster_url: str | None = None
     if source_mode == "server":
         state = _lookup_state(session, server_type=server_type, section_id=sid, rating_key=rk)
         backup_path = (
             str(target.get("original_backup_path") or "").strip()
             or (str(state.original_backup_path or "").strip() if state else "")
         )
-        clean_url = backup_file_url(backup_path or None)
-        clean_source = f"server backup={bool(backup_path)} url={(clean_url or '')[:160]}"
-        if not clean_url:
+        overlay_sha = str(state.uploaded_jpeg_sha256 or "").strip() if state else ""
+        revert_candidates: list[tuple[str, str]] = []
+        if backup_path and not backup_matches_overlay_sha(backup_path, overlay_sha):
+            backup_url = backup_file_url(backup_path or None)
+            if backup_url:
+                revert_candidates.append(("revert archived snapshot", backup_url))
+        if state:
+            stored = str(state.source_art_url or "").strip()
+            if stored.startswith("file://"):
+                revert_candidates.append(("revert stored snapshot", stored))
+        guid_keys = list(target.get("guid_keys") or [])
+        item = fetch_server_library_item(
+            server_type,
+            section_id=sid,
+            item_id=rk,
+            entity_type=str(target.get("entity_type") or "movie"),
+            guid_keys=guid_keys,
+        )
+        if item:
+            row = get_or_fetch_metadata_row(session, item, fetch_if_missing=False)
+            if row:
+                cat = str(row.localized_poster_url or row.poster_url or "").strip()
+                if cat.startswith("http"):
+                    catalog_poster_url = cat
+                    revert_candidates.append(("revert catalog emergency", cat))
+        for label, url in revert_candidates:
+            candidate, _url = compose_clean_catalog_jpeg(source_url=url)
+            if candidate and overlay_sha and jpeg_sha256(candidate) == overlay_sha:
+                logger.warning(
+                    f"Real art revert: candidate matched overlay hash; skip rating_key={rk}",
+                    extra={"emoji_type": "warning"},
+                )
+                continue
+            if candidate:
+                jpeg = candidate
+                clean_source = label
+                break
+        if not jpeg and not revert_candidates:
+            clean_source = f"revert no clean source backup={bool(backup_path)}"
             logger.warning(
-                f"Real art revert has no archived server backup; unlock-only rating_key={rk} "
-                f"section={sid}",
+                f"Real art revert: no archived snapshot rating_key={rk} section={sid}",
                 extra={"emoji_type": "warning"},
             )
-            jpeg = None
-        else:
-            jpeg, _url = compose_clean_catalog_jpeg(source_url=clean_url)
     else:
         movie, series, season = _load_entity(session, target)
         clean_source = f"arr entity_type={target.get('entity_type')} entity_id={target.get('entity_id')}"
@@ -1880,32 +2087,30 @@ def _revert_target(session, target: dict[str, Any]) -> str:
         f'"{title}" mode={source_mode} {clean_source} clean_jpeg_bytes={len(jpeg) if jpeg else 0}',
         extra={"emoji_type": "refresh"},
     )
-    if not jpeg:
-        unlock_ok = revert_poster(server_type, rk, clean_jpeg=None)
-        logger.warning(
-            f"Real art revert unlock-only server={server_type} rating_key={rk} unlock_ok={int(unlock_ok)}",
-            extra={"emoji_type": "warning"},
+    reverted_ok = False
+    if jpeg:
+        reverted_ok = revert_poster(server_type, rk, clean_jpeg=jpeg, catalog_poster_url=None)
+    elif catalog_poster_url and source_mode == "server":
+        reverted_ok = revert_poster(
+            server_type,
+            rk,
+            clean_jpeg=None,
+            catalog_poster_url=catalog_poster_url,
         )
-        _mark_overlay_state_retry_after_partial_revert(
-            session,
-            server_type=server_type,
-            section_id=sid,
-            rating_key=rk,
-            last_error="unlock_only:clean_jpeg_unavailable",
-        )
-        return "unlock_only"
-    if revert_poster(server_type, rk, clean_jpeg=jpeg):
+        if reverted_ok:
+            clean_source = f"{clean_source} via provider emergency"
+    if reverted_ok:
         row = _lookup_state(session, server_type=server_type, section_id=sid, rating_key=rk)
         if row:
             row.status = "reverted"
-            row.uploaded_jpeg_sha256 = None
             row.uploaded_thumb_token = None
             row.desired_fingerprint = ""
             row.last_error = None
             row.updated_at = func.now()
             session.add(row)
         logger.info(
-            f"Real art revert ok server={server_type} rating_key={rk} bytes={len(jpeg)}",
+            f"Real art revert ok server={server_type} rating_key={rk} "
+            f"bytes={len(jpeg) if jpeg else 0}",
             extra={"emoji_type": "refresh"},
         )
         return "reverted"
@@ -1939,6 +2144,29 @@ def process_real_art_job(session, job: Job) -> dict[str, Any]:
     tid = int(task_run_id) if task_run_id is not None else None
     total = len(targets)
     try:
+        batch_index = int(payload.get("batch_index") or 0)
+    except (TypeError, ValueError):
+        batch_index = 0
+    try:
+        batch_total = int(payload.get("batch_total") or 0)
+    except (TypeError, ValueError):
+        batch_total = 0
+    batch_label = (
+        f"Batch {batch_index + 1} of {batch_total}"
+        if batch_total > 0
+        else f"Batch {batch_index + 1}"
+    )
+    if tid is not None and total > 0:
+        _publish_real_art_batch_live(
+            tid,
+            batch_index=batch_index,
+            done=0,
+            total=total,
+            status="working",
+            label=batch_label,
+            phase="reverting" if mode == "revert" else "uploading",
+        )
+    try:
         with task_run_cancel_scope(tid):
             _process_real_art_targets_loop(
                 session,
@@ -1948,6 +2176,8 @@ def process_real_art_job(session, job: Job) -> dict[str, Any]:
                 task_run_id=task_run_id,
                 tid=tid,
                 total=total,
+                batch_index=batch_index,
+                batch_label=batch_label,
             )
     except TaskRunCancelled:
         session.commit()
@@ -1957,35 +2187,20 @@ def process_real_art_job(session, job: Job) -> dict[str, Any]:
             except Exception:
                 pass
         return _finish_real_art_task_cancelled(session, tid)
+    if tid is not None and total > 0:
+        batch_status = "done"
+        _publish_real_art_batch_live(
+            tid,
+            batch_index=batch_index,
+            done=total,
+            total=total,
+            status=batch_status,
+            label=batch_label,
+        )
     if task_run_id is not None:
         try:
             _accumulate_real_art_batch_stats(session, int(task_run_id), stats)
-            from services.task_run_history import mutate_task_run_summary
-            from services.task_live_progress import publish_real_art_live
-
-            snap: dict[str, Any] = {}
-
-            def _read(summary: dict[str, Any]) -> dict[str, Any]:
-                nonlocal snap
-                snap = dict(summary)
-                return summary
-
-            mutate_task_run_summary(int(task_run_id), _read)
-            ra = snap.get("real_art") if isinstance(snap.get("real_art"), dict) else {}
-            phase = "reverting" if str(ra.get("mode") or "") == "revert" else "uploading"
-            reverting = str(ra.get("mode") or "").strip().lower() == "revert"
-            publish_real_art_live(
-                int(task_run_id),
-                phase=phase,
-                queued=int(ra.get("queued") or 0),
-                batches_done=int(ra.get("batches_done") or 0),
-                batches_total=int(ra.get("batches_total") or ra.get("jobs_created") or 0),
-                applied=int(ra.get("applied") or 0),
-                skipped=int(ra.get("skipped") or 0),
-                failed=int(ra.get("failed") or 0),
-                reverted=int(ra.get("reverted") or 0),
-                **({} if reverting else _real_art_scan_live_fields(ra)),
-            )
+            _publish_real_art_live_from_task_summary(session, int(task_run_id))
         except Exception as exc:
             logger.warning(f"Real art job finish hook failed job_id={job.id}: {exc}")
     session.commit()
@@ -2006,6 +2221,8 @@ def _process_real_art_targets_loop(
     task_run_id: Any,
     tid: int | None,
     total: int,
+    batch_index: int = 0,
+    batch_label: str = "",
 ) -> None:
     from services.task_run_cancel import ensure_task_run_not_cancelled
 
@@ -2087,12 +2304,14 @@ def _process_real_art_targets_loop(
                 decision="fail",
                 reason=f"exception:{err}",
             )
-        if task_run_id is not None and (idx + 1) % 5 == 0:
-            reverting = str(mode or "").strip().lower() == "revert"
-            _publish_real_art_live_from_task_summary(
-                session,
-                int(task_run_id),
-                phase="reverting" if reverting else "uploading",
+        if tid is not None and (idx + 1) % 5 == 0:
+            _publish_real_art_batch_live(
+                tid,
+                batch_index=batch_index,
+                done=idx + 1,
+                total=total,
+                status="working",
+                label=batch_label or f"Batch {batch_index + 1}",
             )
         time.sleep(0.05)
 
@@ -2173,20 +2392,19 @@ def try_complete_real_art_task_run(
     try:
         from services.task_live_progress import publish_real_art_live
 
-        reverting = str(block.get("mode") or "").strip().lower() == "revert"
         batches_total = int(block.get("batches_total") or block.get("jobs_created") or 0)
         batches_done = int(block.get("batches_done") or 0) or batches_total
+        block_done = dict(block)
+        block_done["batches_done"] = batches_done
+        block_done["failed"] = failed
+        reverting = str(block.get("mode") or "").strip().lower() == "revert"
         publish_real_art_live(
             tid,
-            phase="reverting" if reverting else "done",
-            queued=int(block.get("queued") or 0),
-            batches_done=batches_done,
-            batches_total=batches_total,
-            applied=int(block.get("applied") or 0),
-            skipped=int(block.get("skipped") or 0),
-            failed=failed,
-            reverted=int(block.get("reverted") or 0),
-            **({} if reverting else _real_art_scan_live_fields(block)),
+            **_real_art_live_publish_kwargs(
+                block_done,
+                phase="reverting" if reverting else "done",
+            ),
+            replace_active_units=True,
         )
     except Exception as exc:
         logger.warning(f"Real art task complete live publish failed task_run_id={tid}: {exc}")

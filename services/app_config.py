@@ -413,10 +413,28 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
                 "section": "Optional APIs",
                 "label": "Trakt Client ID",
                 "description": (
-                    "Trakt API Client ID for Collections (public lists and charts). "
+                    "Trakt API Client ID for Collections (public lists and charts) and Trakt "
+                    "scores on real-library overlay Rating chips when your layout asks for Trakt. "
                     "Creating a Trakt API application currently requires Trakt VIP "
                     "(trakt.tv/oauth/applications). Paste the Client ID here once you have one. "
-                    "Optional; only needed for Trakt collection sources."
+                    "Optional."
+                ),
+                "type": "string",
+                "required": False,
+                "secret": True,
+                "restart_required": False,
+            },
+        ),
+        (
+            "OMDB_API_KEY",
+            {
+                "section": "Optional APIs",
+                "label": "OMDb API Key",
+                "description": (
+                    "OMDb API key for IMDb, Rotten Tomatoes, and Metacritic scores on real-library "
+                    "overlay Rating chips when your layout asks for those sources. Get a free key at "
+                    "omdbapi.com/apikey.aspx. Optional unless your real overlay profile uses those "
+                    "rating sources for server-only titles."
                 ),
                 "type": "string",
                 "required": False,

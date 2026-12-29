@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -14,8 +15,14 @@ from services.poster_language import (
     preferred_poster_language,
 )
 from services.postgres.models import RealMediaMetadataCache
-from services.real_art_original_backup import backup_file_url, ensure_original_poster_backup
+from services.real_art_original_backup import (
+    backup_file_url,
+    backup_matches_overlay_sha,
+    bytes_match_overlay_sha,
+    ensure_original_poster_backup,
+)
 from core.logger import logger
+from services.poster_overlay import download_poster_bytes
 from services.tmdb_client import (
     TmdbError,
     fetch_movie_images,
@@ -117,7 +124,7 @@ def get_or_fetch_metadata_row(
     fetch_if_missing: bool = True,
 ) -> RealMediaMetadataCache | None:
     key = _provider_key_for_item(item)
-    if key is None:
+    if not key:
         return None
     media_type, provider, provider_id = key
     now = datetime.now(timezone.utc)
@@ -179,29 +186,101 @@ def get_or_fetch_metadata_row(
     return row
 
 
+def _catalog_poster_fallback_url(row: RealMediaMetadataCache | None) -> str | None:
+    if not row:
+        return None
+    url = str(row.localized_poster_url or row.poster_url or "").strip()
+    return url if url.startswith("http") else None
+
+
+def _player_snapshot_differs_from_backup(
+    item: ServerLibraryItem,
+    backup_path: str | None,
+    overlay_sha256: str | None,
+) -> bool:
+    """True when the player shows new clean art and we should re-archive (not while overlay is live)."""
+    live_url = str(item.poster_fetch_url or "").strip()
+    path = str(backup_path or "").strip()
+    if not live_url:
+        return False
+    if not path or not os.path.isfile(path):
+        return True
+    live = download_poster_bytes(live_url)
+    if not live:
+        return False
+    if bytes_match_overlay_sha(live, overlay_sha256):
+        return False
+    try:
+        from pathlib import Path
+
+        archived = Path(path).read_bytes()
+    except OSError:
+        return True
+    from services.real_art_compose import jpeg_sha256
+
+    return jpeg_sha256(live) != jpeg_sha256(archived)
+
+
 def resolve_non_arr_source_art(
     session,
     item: ServerLibraryItem,
     *,
     existing_backup_path: str | None = None,
     archive_poster: bool = True,
+    overlay_sha256: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Return (compose_source_url, original_backup_path).
 
-    Always archive the server poster once when missing, even when compose uses TMDB art,
-    so revert can restore the pre-overlay Plex thumb.
+    Overlay base art is whatever is on the media server before upload, archived once.
+    TMDB catalog URLs are used only when no safe player or backup art is available.
     """
     row = get_or_fetch_metadata_row(session, item, fetch_if_missing=archive_poster)
     backup: str | None = str(existing_backup_path or "").strip() or None
-    if archive_poster:
+    live_url = str(item.poster_fetch_url or "").strip()
+    if archive_poster and live_url:
+        archive_existing = backup
+        if backup and _player_snapshot_differs_from_backup(item, backup, overlay_sha256):
+            try:
+                from pathlib import Path
+
+                Path(backup).unlink(missing_ok=True)
+            except OSError:
+                pass
+            archive_existing = None
+            backup = None
         backup = ensure_original_poster_backup(
             server_type=item.server_type,
             section_id=item.section_id,
             item_id=item.item_id,
-            poster_fetch_url=item.poster_fetch_url,
-            existing_path=backup,
+            poster_fetch_url=live_url,
+            existing_path=archive_existing,
+            overlay_sha256=overlay_sha256,
         )
-    if row and (row.localized_poster_url or row.poster_url):
-        return str(row.localized_poster_url or row.poster_url), backup
+
+    backup_ok = bool(backup) and not backup_matches_overlay_sha(backup, overlay_sha256)
+    if backup_ok:
+        file_url = backup_file_url(backup)
+        if file_url:
+            return file_url, backup
+
+    if live_url:
+        if overlay_sha256:
+            data = download_poster_bytes(live_url)
+            if data and not bytes_match_overlay_sha(data, overlay_sha256):
+                return live_url, backup
+        elif not backup_ok:
+            return live_url, backup
+
+    catalog = _catalog_poster_fallback_url(row)
+    if catalog:
+        logger.info(
+            f"Real art compose fallback to TMDB catalog item_id={item.item_id} "
+            f"(no clean player snapshot)",
+            extra={"emoji_type": "info"},
+        )
+        return catalog, backup
+
     file_url = backup_file_url(backup)
-    return file_url, backup
+    if file_url and backup and not backup_matches_overlay_sha(backup, overlay_sha256):
+        return file_url, backup
+    return None, backup

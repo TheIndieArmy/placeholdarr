@@ -467,7 +467,7 @@ def refresh_emby_item_metadata(item_id: str, *, refresh_images: bool = False) ->
     endpoint = _build_url(f"Items/{target}/Refresh")
     params = {
         "MetadataRefreshMode": "Default",
-        "ImageRefreshMode": "Full" if refresh_images else "Default",
+        "ImageRefreshMode": "FullRefresh" if refresh_images else "None",
         "ReplaceAllMetadata": "false",
         "ReplaceAllImages": "true" if refresh_images else "false",
     }

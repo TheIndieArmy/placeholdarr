@@ -324,13 +324,20 @@ export function TaskLiveProgress(props: {
   const stage = String(props.model.stage || "").toLowerCase();
   const determining = stage === "determining";
   const phases = props.model.phases ?? [];
-  const updatingPhase = phases.find((phase) => phase.key === "updating");
-  const updatingLive = !updatingPhase || updatingPhase.status === "working";
-  // Batch bars are ephemeral while Updating is live; hide them once Updating is done/skipped
-  // (and for older payloads that still stored finished batches).
-  const units = updatingLive
-    ? [...props.model.activeUnits].sort((a, b) => a.index - b.index)
-    : [];
+  const batchHostPhase = phases.find((phase) =>
+    ["updating", "uploading"].includes(String(phase.key || "").toLowerCase()),
+  );
+  const batchHostLive =
+    !batchHostPhase ||
+    batchHostPhase.status === "working" ||
+    batchHostPhase.status === "pending";
+  const scanPhase = phases.find((phase) => phase.key === "scanning");
+  const scanWorking = scanPhase?.status === "working";
+  // Batch bars are ephemeral while upload/updating is live; hide once that phase finishes.
+  const units =
+    batchHostLive && !scanWorking
+      ? [...props.model.activeUnits].sort((a, b) => a.index - b.index)
+      : [];
   const details = props.showFullDetails ? props.model.detailSections ?? [] : [];
   const unitLabel = props.model.unitLabel || "batches";
   const hasPhases = phases.length > 0;

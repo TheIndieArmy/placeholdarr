@@ -28,23 +28,74 @@ def ensure_original_poster_backup(
     item_id: str,
     poster_fetch_url: str,
     existing_path: str | None = None,
+    overlay_sha256: str | None = None,
 ) -> str | None:
-    """Download current server poster once; return absolute path or None."""
+    """Download current media-server Primary/thumb once; return absolute path or None."""
+    url = str(poster_fetch_url or "").strip()
     prior = str(existing_path or "").strip()
     if prior and os.path.isfile(prior):
-        return prior
-    url = str(poster_fetch_url or "").strip()
-    if not url:
-        return None
+        if backup_matches_overlay_sha(prior, overlay_sha256):
+            try:
+                Path(prior).unlink(missing_ok=True)
+            except OSError:
+                pass
+        else:
+            return prior
     dest = original_backup_path(server_type=server_type, section_id=section_id, item_id=item_id)
     if dest.is_file():
-        return str(dest)
+        if backup_matches_overlay_sha(str(dest), overlay_sha256):
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+        elif prior:
+            return str(dest)
+        elif url:
+            try:
+                from services.real_art_compose import jpeg_sha256
+
+                on_disk = dest.read_bytes()
+            except OSError:
+                on_disk = None
+            fresh = download_poster_bytes(url)
+            if fresh and on_disk and jpeg_sha256(fresh) == jpeg_sha256(on_disk):
+                return str(dest)
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+        elif not url:
+            return str(dest)
+    if not url:
+        return None
     data = download_poster_bytes(url)
     if not data:
+        return None
+    if bytes_match_overlay_sha(data, overlay_sha256):
         return None
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(data)
     return str(dest)
+
+
+def bytes_match_overlay_sha(data: bytes | None, overlay_sha256: str | None) -> bool:
+    from services.real_art_compose import jpeg_sha256
+
+    overlay = str(overlay_sha256 or "").strip()
+    if not overlay or not data:
+        return False
+    return jpeg_sha256(data) == overlay
+
+
+def backup_matches_overlay_sha(backup_path: str | None, overlay_sha256: str | None) -> bool:
+    """True when the archived file is the same bytes as the applied overlay (bad snapshot)."""
+    p = Path(str(backup_path or "").strip())
+    if not p.is_file():
+        return False
+    try:
+        return bytes_match_overlay_sha(p.read_bytes(), overlay_sha256)
+    except OSError:
+        return False
 
 
 def backup_file_url(path: str | None) -> str | None:

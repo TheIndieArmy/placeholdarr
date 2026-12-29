@@ -10,6 +10,7 @@ from services.media_servers.jellyfin import _build_url, _session, jellyfin_auth_
 from services.media_servers.jf_emby_real_art_common import (
     REAL_ART_ITEM_FIELDS,
     build_provider_index,
+    restore_primary_from_remote_catalog,
     server_library_item_from_json,
     thumb_token_from_item,
 )
@@ -193,31 +194,29 @@ def upload_jellyfin_poster_jpeg(item_id: str, jpeg_bytes: bytes) -> bool:
     return False
 
 
-def revert_jellyfin_poster(item_id: str, *, clean_jpeg: bytes | None = None) -> bool:
+def revert_jellyfin_poster(
+    item_id: str,
+    *,
+    clean_jpeg: bytes | None = None,
+    catalog_poster_url: str | None = None,
+) -> bool:
     if not _enabled():
         return False
     iid = str(item_id or "").strip()
     if not iid:
         return False
-    if clean_jpeg:
-        return upload_jellyfin_poster_jpeg(iid, clean_jpeg)
     sess = _session()
-    try:
-        del_resp = sess.delete(_build_url(f"Items/{iid}/Images/Primary"), timeout=30)
-        ok = del_resp.status_code in (200, 204, 404)
-        refresh = sess.post(
-            _build_url(f"Items/{iid}/Refresh"),
-            params={
-                "ImageRefreshMode": "Full",
-                "ReplaceAllImages": "true",
-            },
-            timeout=60,
-        )
-        ok = ok and refresh.status_code in (200, 204)
-        return ok
-    except Exception as exc:
-        logger.debug(f"Jellyfin poster revert failed item_id={iid}: {exc}", extra={"emoji_type": "debug"})
-        return False
+    if clean_jpeg and upload_jellyfin_poster_jpeg(iid, clean_jpeg):
+        return True
+    if catalog_poster_url and restore_primary_from_remote_catalog(
+        sess,
+        build_url=_build_url,
+        item_id=iid,
+        catalog_poster_url=catalog_poster_url,
+        upload_primary_jpeg=lambda data: upload_jellyfin_poster_jpeg(iid, data),
+    ):
+        return True
+    return False
 
 
 def list_jellyfin_season_items(series_item_id: str) -> list[dict[str, Any]]:

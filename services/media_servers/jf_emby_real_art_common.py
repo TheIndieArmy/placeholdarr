@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from services.media_servers.real_art_adapter import NormalizedStreamInfo, ServerLibraryItem
 
@@ -273,3 +274,115 @@ def server_library_item_from_json(
         stream_info=stream_info,
         season_number=season_number,
     )
+
+
+def _pick_remote_primary_image(
+    images: list[dict[str, Any]],
+    *,
+    catalog_poster_url: str | None = None,
+) -> dict[str, Any] | None:
+    catalog = str(catalog_poster_url or "").strip()
+    if catalog:
+        for img in images:
+            if not isinstance(img, dict):
+                continue
+            url = str(img.get("Url") or "")
+            if url and (url == catalog or catalog in url):
+                return img
+    portrait: list[dict[str, Any]] = []
+    for img in images:
+        if not isinstance(img, dict):
+            continue
+        try:
+            w = int(img.get("Width") or 0)
+            h = int(img.get("Height") or 0)
+        except (TypeError, ValueError):
+            w, h = 0, 0
+        if w > 0 and h > 0 and w > h:
+            continue
+        portrait.append(img)
+    pool = portrait or [i for i in images if isinstance(i, dict)]
+    if not pool:
+        return None
+
+    def _rank(img: dict[str, Any]) -> tuple[int, int]:
+        provider = str(img.get("ProviderName") or "").lower()
+        score = 0
+        if "movie" in provider or "tmdb" in provider or "themoviedb" in provider:
+            score += 3
+        if "tvdb" in provider:
+            score += 1
+        try:
+            votes = int(img.get("VoteCount") or 0)
+        except (TypeError, ValueError):
+            votes = 0
+        return score, votes
+
+    return max(pool, key=_rank)
+
+
+def restore_primary_from_remote_catalog(
+    session: Any,
+    *,
+    build_url: Callable[[str], str],
+    item_id: str,
+    catalog_poster_url: str | None = None,
+    upload_primary_jpeg: Callable[[bytes], bool] | None = None,
+) -> bool:
+    """Emergency revert: provider Primary via direct upload or RemoteImages/Download (no delete-first)."""
+    from core.logger import logger
+    from services.poster_overlay import download_poster_bytes
+
+    iid = str(item_id or "").strip()
+    if not iid:
+        return False
+    try:
+        resp = session.get(
+            build_url(f"Items/{iid}/RemoteImages"),
+            params={"Type": "Primary", "Limit": 40},
+            timeout=45,
+        )
+        if resp.status_code != 200:
+            return False
+        payload = resp.json() if resp.content else {}
+        images = payload.get("Images") if isinstance(payload, dict) else None
+        if not isinstance(images, list):
+            return False
+        picked = _pick_remote_primary_image(images, catalog_poster_url=catalog_poster_url)
+        if not picked:
+            return False
+        img_url = str(picked.get("Url") or "").strip()
+        if not img_url:
+            return False
+        provider = str(picked.get("ProviderName") or "").strip()
+        if upload_primary_jpeg:
+            data = download_poster_bytes(img_url)
+            if data and upload_primary_jpeg(data):
+                logger.info(
+                    f"Restored provider Primary via upload item_id={iid} provider={provider[:40]}",
+                    extra={"emoji_type": "refresh"},
+                )
+                return True
+        dl = session.post(
+            build_url(f"Items/{iid}/RemoteImages/Download"),
+            params={
+                "Type": "Primary",
+                "ImageUrl": img_url,
+                "ProviderName": provider,
+            },
+            timeout=90,
+        )
+        if dl.status_code not in (200, 204):
+            logger.warning(
+                f"Remote Primary download failed item_id={iid} status={dl.status_code}",
+                extra={"emoji_type": "warning"},
+            )
+            return False
+        logger.info(
+            f"Restored provider Primary via RemoteImages item_id={iid} provider={provider[:40]}",
+            extra={"emoji_type": "refresh"},
+        )
+        return True
+    except Exception as exc:
+        logger.debug(f"restore_primary_from_remote_catalog failed item_id={iid}: {exc}", extra={"emoji_type": "debug"})
+        return False
