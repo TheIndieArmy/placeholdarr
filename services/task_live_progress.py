@@ -1713,10 +1713,18 @@ def publish_real_art_live(
     phase_key = str(phase or "scanning").strip().lower()
     reverting = phase_key == "reverting"
     scan_status = "skipped" if reverting else "done" if phase_key in {"uploading", "done"} else "working"
-    upload_status = "pending" if phase_key == "scanning" else "working"
     batches_done_n = max(0, int(batches_done))
     batches_total_n = max(0, int(batches_total))
-    upload_complete = batches_total_n > 0 and batches_done_n >= batches_total_n
+    # Scan may stream upload jobs before any batch is claimed; hide them on the upload bar until scan ends.
+    show_upload_batches = phase_key not in {"scanning"}
+    upload_batches_done_n = batches_done_n if show_upload_batches else 0
+    upload_batches_total_n = batches_total_n if show_upload_batches else 0
+    upload_started = upload_batches_done_n > 0 or (
+        active_batch is not None
+        and str(active_batch.get("status") or "").strip().lower() == "working"
+    )
+    upload_status = "pending" if phase_key == "scanning" or not upload_started else "working"
+    upload_complete = upload_batches_total_n > 0 and upload_batches_done_n >= upload_batches_total_n
     if phase_key == "done" or (reverting and upload_complete) or (
         not reverting and upload_complete and phase_key != "scanning"
     ):
@@ -1738,7 +1746,10 @@ def publish_real_art_live(
         ],
     }
     upload_metrics: list[dict[str, Any]] = [
-        {"label": "Upload batches", "value": f"{batches_done_n} / {batches_total_n}"},
+        {
+            "label": "Upload batches",
+            "value": f"{upload_batches_done_n} / {upload_batches_total_n}",
+        },
     ]
     if reverting:
         upload_metrics.insert(0, {"label": "Poster targets", "value": max(0, int(queued))})
@@ -1759,15 +1770,15 @@ def publish_real_art_live(
     uploading_phase = {
         "key": "uploading",
         "label": upload_label,
-        "done": batches_done_n,
-        "total": batches_total_n,
+        "done": upload_batches_done_n,
+        "total": upload_batches_total_n,
         "status": upload_status,
         "metrics": upload_metrics,
     }
     stage = "updating" if phase_key in {"uploading", "done", "reverting"} else "determining"
     if reverting:
-        units_done = batches_done_n
-        units_total = max(batches_total_n, 1)
+        units_done = upload_batches_done_n
+        units_total = max(upload_batches_total_n, 1)
         unit_label = "batches"
         stage_label = upload_label
         phases_out = [uploading_phase]
@@ -1782,10 +1793,8 @@ def publish_real_art_live(
         stage_label = upload_label if phase_key in {"uploading", "done", "reverting"} else "Scanning"
         phases_out = [scanning_phase, uploading_phase]
     units_payload: list[dict[str, Any]] | None = None
-    replace_units = bool(replace_active_units)
     if active_batch is not None:
         units_payload = [active_batch]
-        replace_units = False
     elif replace_active_units:
         units_payload = []
 
@@ -1801,5 +1810,5 @@ def publish_real_art_live(
         phases=phases_out,
         replace_phases=True,
         active_units=units_payload,
-        replace_active_units=replace_units,
+        replace_active_units=replace_active_units,
     )

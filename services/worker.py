@@ -167,6 +167,17 @@ def _clear_claim_revoked(job_id: int, claim_token: str | None = None) -> None:
 
 
 # Job types that may pin many workers; claim skips when active CLAIMED count >= cap.
+_CLAIM_CAP_LOCK_NS = 0x50484D72  # 'PHMr' — namespace for per-job-type claim caps
+
+
+def _claim_concurrency_lock_key(job_type: str) -> int:
+    """Stable advisory-lock key per capped job type (transaction-scoped)."""
+    import zlib
+
+    tag = str(job_type or "").strip().lower()
+    return int(_CLAIM_CAP_LOCK_NS ^ (zlib.crc32(tag.encode("utf-8")) & 0xFFFFFFFF))
+
+
 _CLAIM_CONCURRENCY_CAPS: dict[str, int] = {
     "startup_sync_runner": 1,
     "full_sync": 1,
@@ -174,8 +185,9 @@ _CLAIM_CONCURRENCY_CAPS: dict[str, int] = {
     "media_refresh": 2,
     "nfo_refresh": 2,
     "placeholder_art_refresh": 2,
-    "real_art_refresh": 1,
-    "real_art_revert": 1,
+    # Match WORKER_COUNT (default 4): parallel upload/revert batches under the cap.
+    "real_art_refresh": 4,
+    "real_art_revert": 4,
     "real_art_collect": 1,
     "poster_language_resolve": 2,
     # Large series-add mats amplify episode FS; keep concurrency low and rely on coalesce.
@@ -560,6 +572,12 @@ def _claim_next_job() -> Optional[ClaimedJobDescriptor]:
                     else:
                         cap = _CLAIM_CONCURRENCY_CAPS.get(jtype)
                         if cap is not None and jtype not in _INTERACTIVE_JOB_TYPES:
+                            # Serialize cap checks so parallel workers cannot each
+                            # observe active=0 and claim more than ``cap`` rows.
+                            session.execute(
+                                text("SELECT pg_advisory_xact_lock(:k)"),
+                                {"k": _claim_concurrency_lock_key(jtype)},
+                            )
                             active = (
                                 session.query(func.count(Job.id))
                                 .filter(Job.job_type == jtype, Job.status == "CLAIMED")
