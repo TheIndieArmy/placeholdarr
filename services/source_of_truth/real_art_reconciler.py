@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -11,7 +12,6 @@ from sqlalchemy import func
 
 from core.logger import logger
 from services.real_art_server_ops import (
-    fetch_poster_locked,
     fetch_server_library_item,
     fetch_thumb_token,
     fetch_thumb_token_after_poster_change,
@@ -34,7 +34,6 @@ from services.postgres.db import get_session
 from services.postgres.models import Episode, Job, Movie, RealMediaArtState, Season, Series
 from services.real_art_compose import (
     compose_clean_catalog_jpeg,
-    compose_real_poster_jpeg,
     compose_real_poster_jpeg_for_server_item,
     jpeg_sha256,
     resolve_real_profile,
@@ -119,6 +118,129 @@ def _metadata_json_for_server_compose(
         profile_key=pk,
         metadata_json=meta_json,
     )
+
+
+@dataclass
+class _PlayerFirstComposeResult:
+    jpeg: bytes | None
+    profile_key: str
+    source_url: str
+    fingerprint: str
+    backup_path: str | None
+    item: Any
+    parent_show_item: Any
+    skip_reason: str | None
+
+
+def _compose_player_first_overlay(
+    session,
+    *,
+    server_type: str,
+    section_id: int | str,
+    rating_key: str,
+    entity_type: str,
+    guid_keys: list[str],
+    title: str = "",
+    profile_key: str | None = None,
+    fingerprint_only: bool = False,
+    parent_rating_key: str = "",
+    show_title: str = "",
+    season_number: int | None = None,
+    show_item: Any = None,
+    show_meta_json: dict[str, Any] | None = None,
+    arr_movie: Any = None,
+    arr_series: Any = None,
+    arr_season: Any = None,
+    episodes_with_files: list[Any] | None = None,
+) -> _PlayerFirstComposeResult:
+    """Resolve media-server primary art (TMDB fallback), then preview overlay JPEG."""
+    rk = str(rating_key or "").strip()
+    et = str(entity_type or "movie").strip().lower()
+    st = server_type
+    sid = section_id
+
+    item = fetch_server_library_item(
+        st,
+        section_id=sid,
+        item_id=rk,
+        entity_type=et,
+        guid_keys=list(guid_keys or []),
+    )
+    if item is None:
+        return _PlayerFirstComposeResult(
+            None, "", "", "", None, None, None, "server_item_metadata_unavailable"
+        )
+    if et == "season" and season_number is not None:
+        item.season_number = int(season_number)
+    parent_show_item = show_item
+    parent_rk = str(parent_rating_key or "").strip()
+    if et == "season" and parent_show_item is None and parent_rk:
+        parent_show_item = fetch_server_library_item(
+            st,
+            section_id=sid,
+            item_id=parent_rk,
+            entity_type="series",
+            guid_keys=list(guid_keys or []),
+        )
+    state = _lookup_state(session, server_type=st, section_id=sid, rating_key=rk)
+    block = _poster_change_block_reason(
+        state,
+        item.thumb_token,
+        poster_locked=item.poster_locked,
+    )
+    if block:
+        return _PlayerFirstComposeResult(None, "", "", "", None, item, parent_show_item, block)
+    prior_backup = str(state.original_backup_path or "") if state else ""
+    overlay_sha = str(state.uploaded_jpeg_sha256 or "").strip() if state else ""
+    source_url, backup_path = resolve_non_arr_source_art(
+        session,
+        item,
+        existing_backup_path=prior_backup or None,
+        archive_poster=not fingerprint_only,
+        overlay_sha256=overlay_sha or None,
+    )
+    if not source_url:
+        return _PlayerFirstComposeResult(
+            None, "", "", "", backup_path, item, parent_show_item, "no_poster_art_source"
+        )
+    meta_source_item = parent_show_item if et == "season" and parent_show_item is not None else item
+    enrich_item = parent_show_item if et == "season" and parent_show_item is not None else item
+    meta_row = get_or_fetch_metadata_row(
+        session, meta_source_item, fetch_if_missing=not fingerprint_only
+    )
+    meta_json = _metadata_json_for_server_compose(
+        session,
+        item=enrich_item,
+        meta_row=meta_row,
+        entity_type=et,
+        profile_key=profile_key,
+        metadata_json=dict(show_meta_json or {}),
+    )
+    display_title = show_title or title or str(item.title or "")
+    jpeg, pk, src, _tok, fp = compose_real_poster_jpeg_for_server_item(
+        entity_type=et,
+        source_url=source_url,
+        title=display_title,
+        profile_key=profile_key,
+        server_item=item,
+        parent_show_item=parent_show_item,
+        season_number=season_number,
+        metadata_json=meta_json,
+        render_jpeg=not fingerprint_only,
+        arr_movie=arr_movie,
+        arr_series=arr_series,
+        arr_season=arr_season,
+        episodes_with_files=episodes_with_files,
+    )
+    if not str(src or "").strip():
+        return _PlayerFirstComposeResult(
+            None, pk, src, fp, backup_path, item, parent_show_item, "compose_failed_no_poster_art"
+        )
+    if not fingerprint_only and jpeg is None:
+        return _PlayerFirstComposeResult(
+            None, pk, src, fp, backup_path, item, parent_show_item, "compose_failed_no_poster_art"
+        )
+    return _PlayerFirstComposeResult(jpeg, pk, src, fp, backup_path, item, parent_show_item, None)
 
 
 def _target_dict(
@@ -639,22 +761,29 @@ def _decide_movie_target(
         return None, "arr_title_deleted"
     if not getattr(movie, "has_file", False) and scope != REAL_POSTER_SCOPE_FULL_LIBRARY:
         return None, "arr_no_file_on_disk"
-    jpeg, pk, src, _tok, fp = compose_real_poster_jpeg(
+    guid_keys = list(hit.get("guid_keys") or [])
+    composed = _compose_player_first_overlay(
+        session,
+        server_type=server_type,
+        section_id=section_id,
+        rating_key=rk,
         entity_type="movie",
-        movie=movie,
-        render_jpeg=not fingerprint_only,
+        guid_keys=guid_keys,
+        title=title,
+        fingerprint_only=fingerprint_only,
+        arr_movie=movie,
     )
-    if not str(src or "").strip():
-        return None, "compose_failed_no_poster_art"
-    if not fingerprint_only and jpeg is None:
-        return None, "compose_failed_no_poster_art"
+    if composed.skip_reason:
+        return None, composed.skip_reason
     state = _lookup_state(session, server_type=server_type, section_id=section_id, rating_key=rk)
-    locked = fetch_poster_locked(server_type, rk) if state is None else False
-    block = _poster_change_block_reason(state, hit.get("thumb"), poster_locked=locked)
-    if block:
-        return None, block
-    if _unchanged_real_art_state(state, fingerprint=fp, jpeg=jpeg, fingerprint_only=fingerprint_only):
+    if _unchanged_real_art_state(
+        state,
+        fingerprint=composed.fingerprint,
+        jpeg=composed.jpeg,
+        fingerprint_only=fingerprint_only,
+    ):
         return None, "unchanged_fingerprint" if fingerprint_only else "unchanged_fingerprint_and_jpeg"
+    pk = composed.profile_key
     if parse_profile_variant(pk) not in variants:
         return None, "profile_variant_not_in_scope"
     return (
@@ -669,6 +798,9 @@ def _decide_movie_target(
             ),
             "title": title,
             "source_mode": "arr",
+            "source_art_url": composed.source_url,
+            "guid_keys": guid_keys,
+            "original_backup_path": composed.backup_path,
         },
         "queued_for_upload",
     )
@@ -692,23 +824,30 @@ def _decide_series_target(
     if not getattr(series, "has_files", False) and scope != REAL_POSTER_SCOPE_FULL_LIBRARY:
         return None, "arr_no_episode_files"
     eps = _series_episodes_with_files(session, int(series.id))
-    jpeg, pk, src, _tok, fp = compose_real_poster_jpeg(
+    guid_keys = list(hit.get("guid_keys") or [])
+    composed = _compose_player_first_overlay(
+        session,
+        server_type=server_type,
+        section_id=section_id,
+        rating_key=rk,
         entity_type="series",
-        series=series,
+        guid_keys=guid_keys,
+        title=title,
+        fingerprint_only=fingerprint_only,
+        arr_series=series,
         episodes_with_files=eps,
-        render_jpeg=not fingerprint_only,
     )
-    if not str(src or "").strip():
-        return None, "compose_failed_no_poster_art"
-    if not fingerprint_only and jpeg is None:
-        return None, "compose_failed_no_poster_art"
+    if composed.skip_reason:
+        return None, composed.skip_reason
     state = _lookup_state(session, server_type=server_type, section_id=section_id, rating_key=rk)
-    locked = fetch_poster_locked(server_type, rk) if state is None else False
-    block = _poster_change_block_reason(state, hit.get("thumb"), poster_locked=locked)
-    if block:
-        return None, block
-    if _unchanged_real_art_state(state, fingerprint=fp, jpeg=jpeg, fingerprint_only=fingerprint_only):
+    if _unchanged_real_art_state(
+        state,
+        fingerprint=composed.fingerprint,
+        jpeg=composed.jpeg,
+        fingerprint_only=fingerprint_only,
+    ):
         return None, "unchanged_fingerprint" if fingerprint_only else "unchanged_fingerprint_and_jpeg"
+    pk = composed.profile_key
     if parse_profile_variant(pk) not in variants:
         return None, "profile_variant_not_in_scope"
     return (
@@ -723,6 +862,9 @@ def _decide_series_target(
             ),
             "title": title,
             "source_mode": "arr",
+            "source_art_url": composed.source_url,
+            "guid_keys": guid_keys,
+            "original_backup_path": composed.backup_path,
         },
         "queued_for_upload",
     )
@@ -740,53 +882,30 @@ def _decide_server_library_target(
     fingerprint_only: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
     rk = str(hit.get("rating_key") or "")
-    state = _lookup_state(session, server_type=server_type, section_id=section_id, rating_key=rk)
-    item = fetch_server_library_item(
-        server_type,
+    composed = _compose_player_first_overlay(
+        session,
+        server_type=server_type,
         section_id=section_id,
-        item_id=rk,
+        rating_key=rk,
         entity_type=entity_type,
-        guid_keys=guid_keys,
+        guid_keys=list(guid_keys or []),
+        title=str(hit.get("title") or ""),
+        fingerprint_only=fingerprint_only,
     )
-    if item is None:
-        return None, "server_item_metadata_unavailable"
-    block = _poster_change_block_reason(state, item.thumb_token, poster_locked=item.poster_locked)
-    if block:
-        return None, block
-    prior_backup = str(state.original_backup_path or "") if state else ""
-    overlay_sha = str(state.uploaded_jpeg_sha256 or "").strip() if state else ""
-    source_url, backup_path = resolve_non_arr_source_art(
-        session,
-        item,
-        existing_backup_path=prior_backup or None,
-        archive_poster=not fingerprint_only,
-        overlay_sha256=overlay_sha or None,
-    )
-    if not source_url:
-        return None, "no_poster_art_source"
-    meta_row = get_or_fetch_metadata_row(session, item, fetch_if_missing=not fingerprint_only)
-    meta_json = _metadata_json_for_server_compose(
-        session,
-        item=item,
-        meta_row=meta_row,
-        entity_type=entity_type,
-    )
-    jpeg, pk, src, _tok, fp = compose_real_poster_jpeg_for_server_item(
-        entity_type=entity_type,
-        source_url=source_url,
-        title=item.title,
-        server_item=item,
-        metadata_json=meta_json,
-        render_jpeg=not fingerprint_only,
-    )
-    if not str(src or "").strip():
-        return None, "compose_failed_no_poster_art"
-    if not fingerprint_only and jpeg is None:
-        return None, "compose_failed_no_poster_art"
-    if _unchanged_real_art_state(state, fingerprint=fp, jpeg=jpeg, fingerprint_only=fingerprint_only):
+    if composed.skip_reason:
+        return None, composed.skip_reason
+    state = _lookup_state(session, server_type=server_type, section_id=section_id, rating_key=rk)
+    if _unchanged_real_art_state(
+        state,
+        fingerprint=composed.fingerprint,
+        jpeg=composed.jpeg,
+        fingerprint_only=fingerprint_only,
+    ):
         return None, "unchanged_fingerprint" if fingerprint_only else "unchanged_fingerprint_and_jpeg"
+    pk = composed.profile_key
     if parse_profile_variant(pk) not in variants:
         return None, "profile_variant_not_in_scope"
+    item = composed.item
     return (
         {
             **_target_dict(
@@ -797,11 +916,11 @@ def _decide_server_library_target(
                 entity_id=0,
                 profile_key=pk,
             ),
-            "title": item.title,
+            "title": item.title if item is not None else str(hit.get("title") or rk),
             "source_mode": "server",
-            "source_art_url": src,
+            "source_art_url": composed.source_url,
             "guid_keys": list(guid_keys),
-            "original_backup_path": backup_path,
+            "original_backup_path": composed.backup_path,
         },
         "queued_for_upload",
     )
@@ -834,6 +953,8 @@ def _collect_season_targets_for_series(
     series: Series,
     rk: str,
     title: str,
+    guid_keys: list[str],
+    variants: set[str],
     targets: list[dict[str, Any]],
     queued_rks: set[str],
     fingerprint_only: bool = False,
@@ -853,6 +974,20 @@ def _collect_season_targets_for_series(
         return
     server_type = str(lib.get("server_type") or "plex")
     eps = _series_episodes_with_files(session, int(series.id))
+    show_item = fetch_server_library_item(
+        server_type,
+        section_id=sid,
+        item_id=rk,
+        entity_type="series",
+        guid_keys=list(guid_keys or []),
+    )
+    show_meta_row = get_or_fetch_metadata_row(session, show_item) if show_item is not None else None
+    show_meta_json = (
+        show_meta_row.metadata_json
+        if show_meta_row and isinstance(show_meta_row.metadata_json, dict)
+        else {}
+    )
+    tmdb_id = show_item.tmdb_id() if show_item else None
     for season_row in (
         session.query(Season)
         .filter(Season.series_id == int(series.id), Season.has_files == True)  # noqa: E712
@@ -876,63 +1011,27 @@ def _collect_season_targets_for_series(
                     collect_stats=collect_stats,
                 )
                 break
-            jpeg_s, pk_s, src_s, _tok_s, fp_s = compose_real_poster_jpeg(
-                entity_type="season",
-                series=series,
-                season=season_row,
-                episodes_with_files=eps,
-                render_jpeg=not fingerprint_only,
-            )
-            if not str(src_s or "").strip() or (not fingerprint_only and jpeg_s is None):
-                _real_art_log_item(
-                    phase="collect",
-                    section_id=sid,
-                    section_title=section_title,
-                    entity_type="season",
-                    title=season_title,
-                    rating_key=srk,
-                    decision="skip",
-                    reason="compose_failed_no_poster_art",
-                    collect_stats=collect_stats,
-                )
-                break
-            st_s = _lookup_state(session, server_type=server_type, section_id=sid, rating_key=srk)
-            if _unchanged_real_art_state(
-                st_s,
-                fingerprint=fp_s,
-                jpeg=jpeg_s,
+            item_target, reason = _decide_server_season_target(
+                session,
+                server_type=server_type,
+                section_id=sid,
+                season_rating_key=srk,
+                season_number=int(season_row.season_number),
+                season_title=season_title,
+                show_rating_key=rk,
+                show_title=title,
+                show_item=show_item,
+                show_meta_json=show_meta_json,
+                show_guid_keys=guid_keys,
+                tmdb_id=tmdb_id,
+                variants=variants,
                 fingerprint_only=fingerprint_only,
-            ):
-                _real_art_log_item(
-                    phase="collect",
-                    section_id=sid,
-                    section_title=section_title,
-                    entity_type="season",
-                    title=season_title,
-                    rating_key=srk,
-                    decision="skip",
-                    reason="unchanged_fingerprint" if fingerprint_only else "unchanged_fingerprint_and_jpeg",
-                    collect_stats=collect_stats,
-                )
-                break
-            block_s = _poster_change_block_reason(
-                st_s,
-                splex.get("thumb"),
-                poster_locked=fetch_poster_locked(server_type, srk) if st_s is None else False,
+                season_entity_id=int(season_row.id),
+                arr_series=series,
+                arr_season=season_row,
+                episodes_with_files=eps,
             )
-            if block_s:
-                _real_art_log_item(
-                    phase="collect",
-                    section_id=sid,
-                    section_title=section_title,
-                    entity_type="season",
-                    title=season_title,
-                    rating_key=srk,
-                    decision="skip",
-                    reason=block_s,
-                    collect_stats=collect_stats,
-                )
-                break
+            decision = "queue" if item_target else "skip"
             _real_art_log_item(
                 phase="collect",
                 section_id=sid,
@@ -940,36 +1039,26 @@ def _collect_season_targets_for_series(
                 entity_type="season",
                 title=season_title,
                 rating_key=srk,
-                decision="queue",
-                reason="queued_for_upload",
+                decision=decision,
+                reason=reason,
                 collect_stats=collect_stats,
             )
-            _append_real_art_target(
-                session,
-                targets,
-                pending_batch,
-                {
-                    **_target_dict(
-                        server_type=server_type,
-                        section_id=sid,
-                        rating_key=srk,
-                        entity_type="season",
-                        entity_id=int(season_row.id),
-                        profile_key=pk_s,
-                    ),
-                    "title": season_title,
-                    "source_mode": "arr",
-                },
-                stream_batches=stream_batches,
-                on_batch=on_batch,
-                task_run_id=task_run_id,
-                source=source,
-                jobs_created=jobs_created,
-                queued_total=queued_total,
-                stream_batch_tracker=stream_batch_tracker,
-                collect_stats=collect_stats,
-            )
-            queued_rks.add(srk)
+            if item_target:
+                _append_real_art_target(
+                    session,
+                    targets,
+                    pending_batch,
+                    item_target,
+                    stream_batches=stream_batches,
+                    on_batch=on_batch,
+                    task_run_id=task_run_id,
+                    source=source,
+                    jobs_created=jobs_created,
+                    queued_total=queued_total,
+                    stream_batch_tracker=stream_batch_tracker,
+                    collect_stats=collect_stats,
+                )
+                queued_rks.add(srk)
             break
 
 
@@ -1083,63 +1172,48 @@ def _decide_server_season_target(
     tmdb_id: int | None,
     variants: set[str],
     fingerprint_only: bool = False,
+    season_entity_id: int = 0,
+    arr_series: Any = None,
+    arr_season: Any = None,
+    episodes_with_files: list[Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
-    item = fetch_server_library_item(
-        server_type,
+    del tmdb_id  # season art resolved from player item; catalog used only as fallback inside resolve
+    composed = _compose_player_first_overlay(
+        session,
+        server_type=server_type,
         section_id=section_id,
-        item_id=season_rating_key,
+        rating_key=season_rating_key,
         entity_type="season",
-        guid_keys=show_guid_keys,
+        guid_keys=list(show_guid_keys or []),
+        title=season_title,
+        fingerprint_only=fingerprint_only,
+        parent_rating_key=str(show_rating_key or ""),
+        show_title=show_title,
+        season_number=int(season_number),
+        show_item=show_item,
+        show_meta_json=show_meta_json,
+        arr_series=arr_series,
+        arr_season=arr_season,
+        episodes_with_files=episodes_with_files,
     )
-    if item is None:
-        return None, "server_season_metadata_unavailable"
-    item.season_number = season_number
+    if composed.skip_reason:
+        if composed.skip_reason == "server_item_metadata_unavailable":
+            return None, "server_season_metadata_unavailable"
+        return None, composed.skip_reason
     state = _lookup_state(
         session, server_type=server_type, section_id=section_id, rating_key=season_rating_key
     )
-    block = _poster_change_block_reason(state, item.thumb_token, poster_locked=item.poster_locked)
-    if block:
-        return None, block
-    backup_path = str(state.original_backup_path or "") if state else None
-    overlay_sha = str(state.uploaded_jpeg_sha256 or "").strip() if state else ""
-    source_url, backup_path = resolve_non_arr_source_art(
-        session,
-        item,
-        existing_backup_path=backup_path or None,
-        archive_poster=not fingerprint_only,
-        overlay_sha256=overlay_sha or None,
-    )
-    if not source_url:
-        return None, "no_poster_art_source"
-    meta_row = get_or_fetch_metadata_row(
-        session, show_item or item, fetch_if_missing=not fingerprint_only
-    )
-    enrich_item = show_item if show_item is not None else item
-    meta_json = _metadata_json_for_server_compose(
-        session,
-        item=enrich_item,
-        meta_row=meta_row,
-        entity_type="season",
-        metadata_json=dict(show_meta_json or {}),
-    )
-    jpeg, pk, src, _tok, fp = compose_real_poster_jpeg_for_server_item(
-        entity_type="season",
-        source_url=source_url,
-        title=show_title or season_title,
-        server_item=item,
-        parent_show_item=show_item,
-        season_number=season_number,
-        metadata_json=meta_json,
-        render_jpeg=not fingerprint_only,
-    )
-    if not str(src or "").strip():
-        return None, "compose_failed_no_poster_art"
-    if not fingerprint_only and jpeg is None:
-        return None, "compose_failed_no_poster_art"
-    if _unchanged_real_art_state(state, fingerprint=fp, jpeg=jpeg, fingerprint_only=fingerprint_only):
+    if _unchanged_real_art_state(
+        state,
+        fingerprint=composed.fingerprint,
+        jpeg=composed.jpeg,
+        fingerprint_only=fingerprint_only,
+    ):
         return None, "unchanged_fingerprint" if fingerprint_only else "unchanged_fingerprint_and_jpeg"
+    pk = composed.profile_key
     if parse_profile_variant(pk) not in variants:
         return None, "profile_variant_not_in_scope"
+    eid = int(season_entity_id or 0)
     return (
         {
             **_target_dict(
@@ -1147,17 +1221,17 @@ def _decide_server_season_target(
                 section_id=section_id,
                 rating_key=season_rating_key,
                 entity_type="season",
-                entity_id=0,
+                entity_id=eid,
                 profile_key=pk,
             ),
             "title": season_title,
             "show_title": show_title,
             "parent_rating_key": str(show_rating_key or ""),
             "season_number": int(season_number),
-            "source_mode": "server",
-            "source_art_url": src,
+            "source_mode": "arr" if eid > 0 else "server",
+            "source_art_url": composed.source_url,
             "guid_keys": list(show_guid_keys),
-            "original_backup_path": backup_path,
+            "original_backup_path": composed.backup_path,
         },
         "queued_for_upload",
     )
@@ -1371,6 +1445,8 @@ def _collect_full_library_section(
                 series=arr_row,
                 rk=rk,
                 title=title,
+                guid_keys=guid_keys,
+                variants=variants,
                 targets=targets,
                 queued_rks=queued_rks,
                 fingerprint_only=fingerprint_only,
@@ -1648,6 +1724,7 @@ def collect_real_art_targets(
                         stream_batch_tracker=stream_batch_tracker,
                     )
                     queued_rks.add(rk)
+                hit_guid_keys = list(hit.get("guid_keys") or [])
                 _collect_season_targets_for_series(
                     session,
                     lib=lib,
@@ -1656,6 +1733,8 @@ def collect_real_art_targets(
                     series=series,
                     rk=rk,
                     title=title,
+                    guid_keys=hit_guid_keys,
+                    variants=variants,
                     targets=targets,
                     queued_rks=queued_rks,
                     fingerprint_only=fingerprint_only,
@@ -1967,91 +2046,39 @@ def _apply_target(session, target: dict[str, Any]) -> str:
     if sid is None:
         sid = 0
     et = str(target.get("entity_type") or "")
-    source_mode = str(target.get("source_mode") or "arr").strip().lower()
-    item = None
-    server_backup_path: str | None = None
-    if source_mode == "server":
-        guid_keys = list(target.get("guid_keys") or [])
-        item = fetch_server_library_item(
-            server_type,
-            section_id=sid,
-            item_id=rk,
-            entity_type=et,
-            guid_keys=guid_keys,
-        )
-        parent_show_item = None
-        parent_rk = str(target.get("parent_rating_key") or "").strip()
-        if et == "season" and parent_rk:
-            parent_show_item = fetch_server_library_item(
-                server_type,
-                section_id=sid,
-                item_id=parent_rk,
-                entity_type="series",
-                guid_keys=guid_keys,
-            )
-        meta_json: dict[str, Any] = {}
-        meta_source_item = parent_show_item or item
-        meta_row = None
-        pk_ratings = str(target.get("profile_key") or "").strip()
-        if pk_ratings:
-            _m_kind, _m_avail, _m_var = parse_profile_key(pk_ratings)
-            if _m_avail == "real":
-                pk_ratings = pick_profile_key(_m_kind, coming_soon=False, availability="real")
-        else:
-            pk_ratings = resolve_real_profile(entity_type=et)
-        if meta_source_item is not None:
-            meta_row = get_or_fetch_metadata_row(session, meta_source_item)
-            base_meta = meta_row.metadata_json if meta_row and isinstance(meta_row.metadata_json, dict) else {}
-            meta_json = ensure_metadata_ratings_for_profile(
-                session,
-                meta_source_item,
-                meta_row,
-                profile_key=pk_ratings,
-                metadata_json=base_meta,
-            )
-        pre_state = _lookup_state(session, server_type=server_type, section_id=sid, rating_key=rk)
-        backup_path_pre = (
-            str(pre_state.original_backup_path or "").strip()
-            if pre_state and str(pre_state.original_backup_path or "").strip()
-            else str(target.get("original_backup_path") or "").strip()
-        ) or None
-        overlay_sha_pre = (
-            str(pre_state.uploaded_jpeg_sha256 or "").strip() if pre_state else ""
-        )
-        src = str(target.get("source_art_url") or "")
-        if item is not None:
-            src, server_backup_path = resolve_non_arr_source_art(
-                session,
-                item,
-                existing_backup_path=backup_path_pre,
-                archive_poster=True,
-                overlay_sha256=overlay_sha_pre or None,
-            )
-        if not src:
-            src = str(target.get("source_art_url") or "")
-        sn_val = target.get("season_number")
-        jpeg, pk, source_url, _tokens, fp = compose_real_poster_jpeg_for_server_item(
-            entity_type=et,
-            source_url=src,
-            title=str(target.get("show_title") or target.get("title") or ""),
-            profile_key=str(target.get("profile_key") or "") or None,
-            server_item=item,
-            parent_show_item=parent_show_item,
-            season_number=int(sn_val) if sn_val is not None else None,
-            metadata_json=meta_json,
-        )
-    else:
-        movie, series, season = _load_entity(session, target)
-        eps = _series_episodes_with_files(session, int(series.id)) if series is not None else None
-        jpeg, pk, source_url, _tokens, fp = compose_real_poster_jpeg(
-            entity_type=et,
-            movie=movie,
-            series=series,
-            season=season,
-            episodes_with_files=eps,
-            profile_key=str(target.get("profile_key") or "") or None,
-        )
+    guid_keys = list(target.get("guid_keys") or [])
     eid = int(target.get("entity_id") or 0)
+    arr_movie, arr_series, arr_season = None, None, None
+    eps: list[Any] | None = None
+    if eid > 0:
+        arr_movie, arr_series, arr_season = _load_entity(session, target)
+        if arr_series is not None:
+            eps = _series_episodes_with_files(session, int(arr_series.id))
+    sn_val = target.get("season_number")
+    season_num = int(sn_val) if sn_val is not None else None
+    composed = _compose_player_first_overlay(
+        session,
+        server_type=server_type,
+        section_id=sid,
+        rating_key=rk,
+        entity_type=et,
+        guid_keys=guid_keys,
+        title=str(target.get("title") or ""),
+        profile_key=str(target.get("profile_key") or "") or None,
+        fingerprint_only=False,
+        parent_rating_key=str(target.get("parent_rating_key") or ""),
+        show_title=str(target.get("show_title") or ""),
+        season_number=season_num,
+        arr_movie=arr_movie,
+        arr_series=arr_series,
+        arr_season=arr_season,
+        episodes_with_files=eps,
+    )
+    jpeg = composed.jpeg
+    pk = composed.profile_key
+    source_url = composed.source_url
+    fp = composed.fingerprint
+    server_backup_path = composed.backup_path
     if not jpeg:
         _record_apply_failure(
             session,
@@ -2069,7 +2096,7 @@ def _apply_target(session, target: dict[str, Any]) -> str:
     state = _lookup_state(session, server_type=server_type, section_id=sid, rating_key=rk)
     if state and state.desired_fingerprint == fp and state.uploaded_jpeg_sha256 == digest:
         return "unchanged"
-    backup_path: str | None = server_backup_path if source_mode == "server" else None
+    backup_path: str | None = server_backup_path
     if backup_path is None:
         if state and str(state.original_backup_path or "").strip():
             backup_path = str(state.original_backup_path).strip()
@@ -2127,59 +2154,64 @@ def _revert_target(session, target: dict[str, Any]) -> str:
     clean_source = ""
     jpeg: bytes | None = None
     catalog_poster_url: str | None = None
-    if source_mode == "server":
-        state = _lookup_state(session, server_type=server_type, section_id=sid, rating_key=rk)
-        backup_path = (
-            str(target.get("original_backup_path") or "").strip()
-            or (str(state.original_backup_path or "").strip() if state else "")
-        )
-        overlay_sha = str(state.uploaded_jpeg_sha256 or "").strip() if state else ""
-        revert_candidates: list[tuple[str, str]] = []
-        if backup_path and not backup_matches_overlay_sha(backup_path, overlay_sha):
-            backup_url = backup_file_url(backup_path or None)
-            if backup_url:
-                revert_candidates.append(("revert archived snapshot", backup_url))
-        if state:
-            stored = str(state.source_art_url or "").strip()
-            if stored.startswith("file://"):
-                revert_candidates.append(("revert stored snapshot", stored))
-        guid_keys = list(target.get("guid_keys") or [])
-        item = fetch_server_library_item(
-            server_type,
-            section_id=sid,
-            item_id=rk,
-            entity_type=str(target.get("entity_type") or "movie"),
-            guid_keys=guid_keys,
-        )
-        if item:
-            row = get_or_fetch_metadata_row(session, item, fetch_if_missing=False)
-            if row:
-                cat = str(row.localized_poster_url or row.poster_url or "").strip()
-                if cat.startswith("http"):
-                    catalog_poster_url = cat
-                    revert_candidates.append(("revert catalog emergency", cat))
-        for label, url in revert_candidates:
-            candidate, _url = compose_clean_catalog_jpeg(source_url=url)
-            if candidate and overlay_sha and jpeg_sha256(candidate) == overlay_sha:
-                logger.warning(
-                    f"Real art revert: candidate matched overlay hash; skip rating_key={rk}",
-                    extra={"emoji_type": "warning"},
-                )
-                continue
-            if candidate:
-                jpeg = candidate
-                clean_source = label
-                break
-        if not jpeg and not revert_candidates:
-            clean_source = f"revert no clean source backup={bool(backup_path)}"
+    state = _lookup_state(session, server_type=server_type, section_id=sid, rating_key=rk)
+    backup_path = (
+        str(target.get("original_backup_path") or "").strip()
+        or (str(state.original_backup_path or "").strip() if state else "")
+    )
+    overlay_sha = str(state.uploaded_jpeg_sha256 or "").strip() if state else ""
+    revert_candidates: list[tuple[str, str]] = []
+    if backup_path and not backup_matches_overlay_sha(backup_path, overlay_sha):
+        backup_url = backup_file_url(backup_path or None)
+        if backup_url:
+            revert_candidates.append(("revert archived snapshot", backup_url))
+    if state:
+        stored = str(state.source_art_url or "").strip()
+        if stored.startswith("file://"):
+            revert_candidates.append(("revert stored snapshot", stored))
+    guid_keys = list(target.get("guid_keys") or [])
+    item = fetch_server_library_item(
+        server_type,
+        section_id=sid,
+        item_id=rk,
+        entity_type=str(target.get("entity_type") or "movie"),
+        guid_keys=guid_keys,
+    )
+    if item:
+        row = get_or_fetch_metadata_row(session, item, fetch_if_missing=False)
+        if row:
+            cat = str(row.localized_poster_url or row.poster_url or "").strip()
+            if cat.startswith("http"):
+                catalog_poster_url = cat
+                revert_candidates.append(("revert catalog emergency", cat))
+    for label, url in revert_candidates:
+        candidate, _url = compose_clean_catalog_jpeg(source_url=url)
+        if candidate and overlay_sha and jpeg_sha256(candidate) == overlay_sha:
             logger.warning(
-                f"Real art revert: no archived snapshot rating_key={rk} section={sid}",
+                f"Real art revert: candidate matched overlay hash; skip rating_key={rk}",
                 extra={"emoji_type": "warning"},
             )
-    else:
+            continue
+        if candidate:
+            jpeg = candidate
+            clean_source = label
+            break
+    if not jpeg:
         movie, series, season = _load_entity(session, target)
-        clean_source = f"arr entity_type={target.get('entity_type')} entity_id={target.get('entity_id')}"
-        jpeg, _url = compose_clean_catalog_jpeg(movie=movie, series=series, season=season)
+        if movie is not None or series is not None or season is not None:
+            candidate, _url = compose_clean_catalog_jpeg(movie=movie, series=series, season=season)
+            if candidate:
+                jpeg = candidate
+                clean_source = (
+                    f"revert arr catalog fallback entity_type={target.get('entity_type')} "
+                    f"entity_id={target.get('entity_id')}"
+                )
+    if not jpeg and not revert_candidates:
+        clean_source = f"revert no clean source backup={bool(backup_path)}"
+        logger.warning(
+            f"Real art revert: no archived snapshot rating_key={rk} section={sid}",
+            extra={"emoji_type": "warning"},
+        )
     logger.info(
         f'Real art revert target server={server_type} section={sid} rating_key={rk} '
         f'"{title}" mode={source_mode} {clean_source} clean_jpeg_bytes={len(jpeg) if jpeg else 0}',
@@ -2188,7 +2220,7 @@ def _revert_target(session, target: dict[str, Any]) -> str:
     reverted_ok = False
     if jpeg:
         reverted_ok = revert_poster(server_type, rk, clean_jpeg=jpeg, catalog_poster_url=None)
-    elif catalog_poster_url and source_mode == "server":
+    elif catalog_poster_url:
         reverted_ok = revert_poster(
             server_type,
             rk,

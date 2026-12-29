@@ -115,6 +115,10 @@ def compose_real_poster_jpeg_for_server_item(
     season_number: int | None = None,
     metadata_json: dict[str, Any] | None = None,
     render_jpeg: bool = True,
+    arr_movie: Any = None,
+    arr_series: Any = None,
+    arr_season: Any = None,
+    episodes_with_files: list[Any] | None = None,
 ) -> tuple[bytes | None, str, str, dict[str, str], str]:
     """Overlay current media-server poster (or archived snapshot) with library metadata."""
     ensure_layouts_persisted()
@@ -213,7 +217,15 @@ def compose_real_poster_jpeg_for_server_item(
     )
     if ratings_payload:
         _attach_rating_tokens(tokens, ratings_payload)
-    tokens = attach_real_media_tokens(tokens, entity_type=kind if kind in {"movie", "series", "season"} else "series")
+    et_attach = kind if kind in {"movie", "series", "season", "episode"} else "series"
+    tokens = attach_real_media_tokens(
+        tokens,
+        entity_type=et_attach,
+        movie=arr_movie if kind == "movie" else None,
+        series=arr_series if kind in {"series", "season"} else None,
+        episode=None,
+        episodes_with_files=episodes_with_files if kind in {"series", "season"} else None,
+    )
     tokens["PLACEHOLDER"] = ""
     src = str(source_url or "").strip()
     fingerprint = compute_desired_fingerprint(profile_key=pk, source_art_url=src, tokens=tokens)
