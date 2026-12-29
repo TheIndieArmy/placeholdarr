@@ -18,13 +18,28 @@ function taskLifecycleFingerprint(status: TaskRunStatusResponse): string {
   return `${run.id}:${run.status}:${run.ended_at ?? ""}`;
 }
 
+function statusWorkingRuns(status: TaskRunStatusResponse): TaskRunRow[] {
+  if (!status.working) {
+    return [];
+  }
+  if (Array.isArray(status.working_runs) && status.working_runs.length > 0) {
+    return status.working_runs;
+  }
+  return status.run ? [status.run] : [];
+}
+
 function taskLiveFingerprint(status: TaskRunStatusResponse): string {
-  if (!status.working || !status.run) {
+  const runs = statusWorkingRuns(status);
+  if (!runs.length) {
     return "idle";
   }
-  const run = status.run;
-  const liveSeq = run.live && typeof run.live.seq === "number" ? run.live.seq : 0;
-  return `${taskLifecycleFingerprint(status)}:live${liveSeq}`;
+  const livePart = runs
+    .map((run) => {
+      const liveSeq = run.live && typeof run.live.seq === "number" ? run.live.seq : 0;
+      return `${run.id}:live${liveSeq}`;
+    })
+    .join("|");
+  return `${taskLifecycleFingerprint(status)}:${livePart}`;
 }
 
 function mergeWorkingRun(history: TaskRunRow[], run: TaskRunRow): TaskRunRow[] {
@@ -37,6 +52,14 @@ function mergeWorkingRun(history: TaskRunRow[], run: TaskRunRow): TaskRunRow[] {
   }
   const next = history.slice();
   next[idx] = run;
+  return next;
+}
+
+function mergeWorkingRuns(history: TaskRunRow[], runs: TaskRunRow[]): TaskRunRow[] {
+  let next = history;
+  for (const run of runs) {
+    next = mergeWorkingRun(next, run);
+  }
   return next;
 }
 
@@ -119,7 +142,8 @@ export function useActivityTasks(opts: {
       lifecycleFingerprintRef.current = lifecycle;
       liveFingerprintRef.current = live;
 
-      if (!status.working || !status.run) {
+      const workingRuns = statusWorkingRuns(status);
+      if (!status.working || !workingRuns.length) {
         if (lifecycleChanged) {
           await refreshTasks({ showChrome: chromeOnRefreshRef.current });
         }
@@ -134,12 +158,12 @@ export function useActivityTasks(opts: {
       if (lifecycleChanged) {
         await refreshTasks({ showChrome: chromeOnRefreshRef.current });
         // History can lag the status payload; re-apply live after the full reload.
-        setTaskHistory((prev) => mergeWorkingRun(prev, status.run as TaskRunRow));
+        setTaskHistory((prev) => mergeWorkingRuns(prev, workingRuns));
         return;
       }
 
       if (liveChanged) {
-        setTaskHistory((prev) => mergeWorkingRun(prev, status.run as TaskRunRow));
+        setTaskHistory((prev) => mergeWorkingRuns(prev, workingRuns));
       }
     } catch (err) {
       onErrorRef.current?.(err instanceof Error ? err.message : "Tasks live refresh failed");
@@ -199,13 +223,14 @@ export function useActivityTasks(opts: {
         workingRef.current = status.working;
 
         if (status.working) {
+          const workingRuns = statusWorkingRuns(status);
           if (lifecycleChanged) {
             await refreshTasks({ showChrome: chromeOnRefreshRef.current });
-            if (status.run) {
-              setTaskHistory((prev) => mergeWorkingRun(prev, status.run as TaskRunRow));
+            if (workingRuns.length) {
+              setTaskHistory((prev) => mergeWorkingRuns(prev, workingRuns));
             }
-          } else if (liveChanged && status.run) {
-            setTaskHistory((prev) => mergeWorkingRun(prev, status.run as TaskRunRow));
+          } else if (liveChanged && workingRuns.length) {
+            setTaskHistory((prev) => mergeWorkingRuns(prev, workingRuns));
           }
           nextDelay = TASKS_ACTIVE_POLL_MS;
         } else {
@@ -244,8 +269,9 @@ export function useActivityTasks(opts: {
         workingRef.current = status.working;
         lifecycleFingerprintRef.current = taskLifecycleFingerprint(status);
         liveFingerprintRef.current = taskLiveFingerprint(status);
-        if (status.working && status.run) {
-          setTaskHistory((prev) => mergeWorkingRun(prev, status.run as TaskRunRow));
+        const bootRuns = statusWorkingRuns(status);
+        if (status.working && bootRuns.length) {
+          setTaskHistory((prev) => mergeWorkingRuns(prev, bootRuns));
         }
         schedule(status.working ? TASKS_ACTIVE_POLL_MS : TASKS_IDLE_STATUS_POLL_MS);
       } catch {

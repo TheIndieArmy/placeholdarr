@@ -447,25 +447,108 @@ def _real_art_live_publish_kwargs(ra: dict[str, Any], *, phase: str) -> dict[str
     return kwargs
 
 
-def _publish_real_art_scan_live(task_run_id: int | None, collect_stats: dict[str, int] | None) -> None:
-    if task_run_id is None or collect_stats is None:
+def _sync_real_art_jobs_created_summary(task_run_id: int, jobs_created: int) -> None:
+    if jobs_created <= 0:
+        return
+    try:
+        from services.task_run_history import mutate_task_run_summary
+
+        def _mutator(summary: dict[str, Any]) -> dict[str, Any]:
+            block = summary.get("real_art") if isinstance(summary.get("real_art"), dict) else {}
+            block["jobs_created"] = int(jobs_created)
+            block["batches_total"] = int(jobs_created)
+            block.setdefault("mode", "apply")
+            summary["real_art"] = block
+            return summary
+
+        mutate_task_run_summary(int(task_run_id), _mutator)
+    except Exception as exc:
+        logger.debug(f"Real art jobs_created summary sync skipped: {exc}", extra={"emoji_type": "debug"})
+
+
+def _publish_real_art_scan_live(
+    task_run_id: int | None,
+    collect_stats: dict[str, int] | None,
+    *,
+    jobs_created: int = 0,
+) -> None:
+    if task_run_id is None:
         return
     try:
         from services.task_live_progress import publish_real_art_live
 
-        scanned = int(collect_stats.get("scanned") or 0)
-        scan_total = int(collect_stats.get("scan_total") or 0) or scanned
+        scanned = 0
+        queued = 0
+        scan_total = 0
+        scan_unchanged = 0
+        scan_skipped = 0
+        if collect_stats is not None:
+            scanned = int(collect_stats.get("scanned") or 0)
+            scan_total = int(collect_stats.get("scan_total") or 0) or scanned
+            queued = int(collect_stats.get("queued") or 0)
+            scan_unchanged = int(collect_stats.get("unchanged") or 0)
+            scan_skipped = int(collect_stats.get("skipped_other") or 0)
+        jc = max(0, int(jobs_created))
         publish_real_art_live(
             int(task_run_id),
             phase="scanning",
             scanned=scanned,
-            queued=int(collect_stats.get("queued") or 0),
+            queued=queued,
             scan_total=scan_total,
-            scan_unchanged=int(collect_stats.get("unchanged") or 0),
-            scan_skipped=int(collect_stats.get("skipped_other") or 0),
+            scan_unchanged=scan_unchanged,
+            scan_skipped=scan_skipped,
+            batches_total=jc,
+            batches_done=0,
         )
     except Exception as exc:
         logger.debug(f"Real art scan live publish skipped: {exc}", extra={"emoji_type": "debug"})
+
+
+def _publish_real_art_upload_tick(
+    session,
+    task_run_id: int,
+    *,
+    batch_stats: dict[str, Any],
+    batch_index: int,
+    item_done: int,
+    item_total: int,
+    batch_label: str,
+) -> None:
+    from services.postgres.models import ScheduledTaskRun
+    from services.task_live_progress import publish_real_art_live
+
+    row = session.query(ScheduledTaskRun).filter(ScheduledTaskRun.id == int(task_run_id)).first()
+    summary = row.summary if row and isinstance(row.summary, dict) else {}
+    ra = summary.get("real_art") if isinstance(summary.get("real_art"), dict) else {}
+    applied = int(ra.get("applied") or 0) + int(batch_stats.get("applied") or 0)
+    skipped = int(ra.get("skipped") or 0) + int(batch_stats.get("skipped") or 0)
+    failed = int(ra.get("failed") or 0) + int(batch_stats.get("failed") or 0)
+    reverted = int(ra.get("reverted") or 0) + int(batch_stats.get("reverted") or 0)
+    reverting = str(ra.get("mode") or "").strip().lower() == "revert"
+    batches_done = int(ra.get("batches_done") or 0)
+    batches_total = int(ra.get("batches_total") or ra.get("jobs_created") or 0)
+    publish_real_art_live(
+        int(task_run_id),
+        phase="reverting" if reverting else "uploading",
+        scanned=int(ra.get("scanned") or 0),
+        queued=int(ra.get("queued") or 0),
+        scan_total=int(ra.get("scan_total") or 0) or int(ra.get("scanned") or 0),
+        scan_unchanged=int(ra.get("unchanged") or 0),
+        scan_skipped=int(ra.get("skipped_other") or 0),
+        batches_done=batches_done,
+        batches_total=batches_total,
+        applied=applied,
+        skipped=skipped,
+        failed=failed,
+        reverted=reverted,
+        active_batch={
+            "index": int(batch_index),
+            "done": int(item_done),
+            "total": max(1, int(item_total)),
+            "status": "working",
+            "label": batch_label or f"Batch {batch_index + 1}",
+        },
+    )
 
 
 def _real_art_log_item(
@@ -884,6 +967,7 @@ def _collect_season_targets_for_series(
                 jobs_created=jobs_created,
                 queued_total=queued_total,
                 stream_batch_tracker=stream_batch_tracker,
+                collect_stats=collect_stats,
             )
             queued_rks.add(srk)
             break
@@ -978,6 +1062,7 @@ def _collect_server_season_targets_for_show(
                 jobs_created=jobs_created,
                 queued_total=queued_total,
                 stream_batch_tracker=stream_batch_tracker,
+                collect_stats=collect_stats,
             )
             queued_rks.add(srk)
 
@@ -1088,6 +1173,7 @@ def _flush_real_art_target_batch(
     jobs_created: list[int],
     queued_total: list[int] | None = None,
     stream_batch_tracker: _StreamBatchTracker | None = None,
+    collect_stats: dict[str, int] | None = None,
 ) -> None:
     if not batch:
         return
@@ -1121,6 +1207,11 @@ def _flush_real_art_target_batch(
     jobs_created[0] += 1
     if queued_total is not None:
         queued_total[0] += chunk_len
+    if task_run_id is not None and stream_batch_tracker is not None:
+        tid = int(task_run_id)
+        jc = int(jobs_created[0])
+        _sync_real_art_jobs_created_summary(tid, jc)
+        _publish_real_art_scan_live(tid, collect_stats, jobs_created=jc)
     batch.clear()
 
 
@@ -1137,6 +1228,7 @@ def _append_real_art_target(
     jobs_created: list[int],
     queued_total: list[int] | None = None,
     stream_batch_tracker: _StreamBatchTracker | None = None,
+    collect_stats: dict[str, int] | None = None,
 ) -> None:
     if not target:
         return
@@ -1152,6 +1244,7 @@ def _append_real_art_target(
                 jobs_created=jobs_created,
                 queued_total=queued_total,
                 stream_batch_tracker=stream_batch_tracker,
+                collect_stats=collect_stats,
             )
     else:
         targets.append(target)
@@ -1263,10 +1356,12 @@ def _collect_full_library_section(
                 jobs_created=jobs_created,
                 queued_total=queued_total,
                 stream_batch_tracker=stream_batch_tracker,
+                collect_stats=collect_stats,
             )
             queued_rks.add(rk)
         if collect_stats is not None and scan_i % 25 == 0:
-            _publish_real_art_scan_live(task_run_id, collect_stats)
+            jc = int(jobs_created[0]) if jobs_created else 0
+            _publish_real_art_scan_live(task_run_id, collect_stats, jobs_created=jc)
         if stype == "show" and isinstance(arr_row, Series):
             _collect_season_targets_for_series(
                 session,
@@ -1312,7 +1407,8 @@ def _collect_full_library_section(
                 collect_stats=collect_stats,
                 stream_batch_tracker=stream_batch_tracker,
             )
-    _publish_real_art_scan_live(task_run_id, collect_stats)
+    jc = int(jobs_created[0]) if jobs_created else 0
+    _publish_real_art_scan_live(task_run_id, collect_stats, jobs_created=jc)
     logger.info(
         f"Real art scan done: section={sid} ({section_title}) queued={len(queued_rks)} "
         f"of library_titles={len(unique)} scope=full_library",
@@ -1597,7 +1693,8 @@ def collect_real_art_targets(
                 reason="not_in_arr_catalog",
                 collect_stats=collect_stats,
             )
-        _publish_real_art_scan_live(task_run_id, collect_stats)
+        jc = int(jobs_created[0]) if jobs_created else 0
+        _publish_real_art_scan_live(task_run_id, collect_stats, jobs_created=jc)
         logger.info(
             f"Real art scan done: section={sid} ({section_title}) queued={len(queued_rks)} "
             f"of provider_index={len(index)} scope=arr_catalog",
@@ -1613,6 +1710,7 @@ def collect_real_art_targets(
             jobs_created=jobs_created,
             queued_total=queued_total,
             stream_batch_tracker=stream_batch_tracker,
+            collect_stats=collect_stats,
         )
     _finalize_stream_batch_tracker(stream_batch_tracker)
     return targets
@@ -2304,15 +2402,19 @@ def _process_real_art_targets_loop(
                 decision="fail",
                 reason=f"exception:{err}",
             )
-        if tid is not None and (idx + 1) % 5 == 0:
-            _publish_real_art_batch_live(
-                tid,
-                batch_index=batch_index,
-                done=idx + 1,
-                total=total,
-                status="working",
-                label=batch_label or f"Batch {batch_index + 1}",
-            )
+        if tid is not None:
+            try:
+                _publish_real_art_upload_tick(
+                    session,
+                    tid,
+                    batch_stats=stats,
+                    batch_index=batch_index,
+                    item_done=idx + 1,
+                    item_total=total,
+                    batch_label=batch_label or f"Batch {batch_index + 1}",
+                )
+            except Exception as exc:
+                logger.debug(f"Real art upload live tick skipped: {exc}", extra={"emoji_type": "debug"})
         time.sleep(0.05)
 
 

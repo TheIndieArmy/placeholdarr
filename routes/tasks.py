@@ -250,10 +250,25 @@ async def tasks_status():
     """
 
     def _load() -> dict[str, Any]:
-        working = get_working_run_for_status()
-        if not working:
-            return {"working": False, "run": None}
-        return {"working": True, "run": _serialize_run(working)}
+        from services.postgres.db import get_session
+
+        session = get_session()
+        try:
+            rows = (
+                session.query(ScheduledTaskRun)
+                .filter(ScheduledTaskRun.status == "working")
+                .order_by(ScheduledTaskRun.started_at.desc())
+                .all()
+            )
+        finally:
+            session.close()
+        if not rows:
+            return {"working": False, "run": None, "working_runs": []}
+        working_runs = [_serialize_run(r) for r in rows]
+        primary = get_working_run_for_status()
+        if primary is None:
+            primary = rows[0]
+        return {"working": True, "run": _serialize_run(primary), "working_runs": working_runs}
 
     return await asyncio.to_thread(_load)
 

@@ -196,7 +196,7 @@ def upload_poster_jpeg(server_type: str, item_id: str, jpeg_bytes: bytes) -> boo
         ok = upload_emby_poster_jpeg(item_id, jpeg_bytes)
     else:
         ok = upload_plex_poster_jpeg(item_id, jpeg_bytes)
-    if ok:
+    if ok and st == "plex":
         refresh_result = refresh_poster_art_on_server(st, item_id)
         if refresh_result not in {"ok", "skipped", "skipped_no_item_id"}:
             logger.warning(
@@ -241,7 +241,7 @@ def revert_poster(
             unlock_plex_poster(item_id)
     else:
         ok = False
-    if ok:
+    if ok and st == "plex":
         refresh_poster_art_on_server(st, item_id)
     return ok
 

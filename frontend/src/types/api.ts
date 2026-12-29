@@ -108,6 +108,8 @@ export interface TaskRunRow {
 export interface TaskRunStatusResponse {
   working: boolean;
   run: TaskRunRow | null;
+  /** All WORKING runs so Activity can update live bars when several tasks overlap. */
+  working_runs?: TaskRunRow[];
 }
 
 export interface StatsResponse {
