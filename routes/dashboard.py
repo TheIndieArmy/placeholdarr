@@ -5501,6 +5501,81 @@ async def settings_current():
     return JSONResponse(content=get_settings_payload())
 
 
+def _media_server_libraries_payload(
+    *,
+    server: str,
+    url: str | None = None,
+    credential: str | None = None,
+    credential_key: str | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    st = str(server or "").strip().lower()
+    if st not in {"jellyfin", "emby"}:
+        return [], "server must be jellyfin or emby"
+    url_key = "JELLYFIN_URL" if st == "jellyfin" else "EMBY_URL"
+    cred_key = str(credential_key or "").strip() or ("JELLYFIN_TOKEN" if st == "jellyfin" else "EMBY_TOKEN")
+    base_url = str(url or "").strip() or str(getattr(settings, url_key, "") or "").strip()
+    if not base_url:
+        return [], "url is required"
+    resolved, resolve_err = resolve_integration_test_credential(
+        service=st,
+        url=base_url,
+        credential=str(credential or ""),
+        credential_key=cred_key,
+    )
+    if resolve_err or not resolved:
+        return [], resolve_err or "credential is required"
+    if st == "jellyfin":
+        from services.media_servers.jellyfin_real_art import list_jellyfin_libraries_for_paths
+
+        libs, list_err = list_jellyfin_libraries_for_paths(
+            base_url=base_url,
+            token=resolved,
+            placeholder_library_ids=set(),
+        )
+    else:
+        from services.media_servers.emby_real_art import list_emby_libraries_for_paths
+
+        libs, list_err = list_emby_libraries_for_paths(
+            base_url=base_url,
+            token=resolved,
+            placeholder_library_ids=set(),
+        )
+    if list_err:
+        return libs, list_err
+    return libs, None
+
+
+@router.get("/api/settings/media-server-libraries")
+async def media_server_libraries_get(server: str = Query(...), refresh: bool = Query(False)):
+    """Virtual movie/TV libraries for Paths pickers (Jellyfin or Emby)."""
+    del refresh  # reserved; lists are fetched live each call
+    libs, err = await asyncio.to_thread(
+        _media_server_libraries_payload,
+        server=server,
+    )
+    if err:
+        return JSONResponse(status_code=400, content={"error": err, "libraries": []})
+    return JSONResponse(content={"libraries": libs})
+
+
+@router.post("/api/settings/media-server-libraries")
+async def media_server_libraries_post(request: Request):
+    """Paths picker library list using saved or request-supplied URL and API key."""
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        return JSONResponse(status_code=400, content={"error": "expected JSON object", "libraries": []})
+    libs, err = await asyncio.to_thread(
+        _media_server_libraries_payload,
+        server=str(payload.get("server") or ""),
+        url=str(payload.get("url") or "").strip() or None,
+        credential=str(payload.get("credential") or ""),
+        credential_key=str(payload.get("credential_key") or "").strip() or None,
+    )
+    if err:
+        return JSONResponse(status_code=400, content={"error": err, "libraries": []})
+    return JSONResponse(content={"libraries": libs})
+
+
 def _parse_preview_layout_labels(raw: Any) -> tuple[list | None, str | None]:
     """Return (labels, error_message)."""
     if raw is None:

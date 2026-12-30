@@ -321,9 +321,7 @@ export function RealLibraryOverlaysPanel(props: { accentHex: string; theme?: The
           <span>
             <span className={theme.label}>Entire library</span>
             <span className={`block text-[12px] ${theme.muted}`}>
-              Every movie or show in the selected library section. Arr-backed titles use catalog art and Arr media-info;
-              other titles use clean TMDB art (when available), server stream badges, and cached metadata. Skips posters
-              already locked on the server when overwrite manual is off.
+              Every movie or show in the selected library section.
             </span>
           </span>
         </label>
@@ -376,15 +374,16 @@ export function RealLibraryOverlaysPanel(props: { accentHex: string; theme?: The
                   <div className="flex pt-0.5">
                     <ToggleSwitch
                       checked={lib.enabled}
-                      disabled={!data.enabled}
-                      onChange={(on) =>
+                      disabled={!data.enabled || Boolean(lib.is_placeholder_section)}
+                      onChange={(on) => {
+                        if (lib.is_placeholder_section) return;
                         setData({
                           ...data,
                           libraries: data.libraries.map((row) =>
                             libraryKey(row) === key ? { ...row, enabled: on } : row,
                           ),
-                        })
-                      }
+                        });
+                      }}
                       accentHex={props.accentHex}
                       size="sm"
                       ariaLabel={`Enable overlays on ${lib.title}`}
@@ -401,7 +400,7 @@ export function RealLibraryOverlaysPanel(props: { accentHex: string; theme?: The
                     <p className={`mt-0.5 text-[12px] ${theme.muted}`}>
                       {serverLabel(lib.server_type)} · {sectionTypeLabel(lib.section_type)}
                       {lib.item_count > 0 ? ` · ~${lib.item_count} items` : ""}
-                      {lib.is_placeholder_section ? " · placeholder section" : ""}
+                      {lib.is_placeholder_section ? " · placeholder library (not eligible for real overlays)" : ""}
                     </p>
                     {lib.section_type === "show" && lib.enabled && data.enabled ? (
                       <label className="mt-2 flex max-w-xs items-center justify-between gap-3">

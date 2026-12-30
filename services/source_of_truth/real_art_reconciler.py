@@ -31,7 +31,7 @@ from services.real_art_original_backup import backup_file_url, backup_matches_ov
 from services.poster_layouts import parse_profile_key, pick_profile_key, profile_layout_fingerprint
 from services.real_art_ratings import ensure_metadata_ratings_for_profile
 from services.postgres.db import get_session
-from services.postgres.models import Episode, Job, Movie, RealMediaArtState, Season, Series
+from services.postgres.models import Episode, Job, Movie, Placeholder, RealMediaArtState, Season, Series
 from services.real_art_compose import (
     compose_clean_catalog_jpeg,
     compose_real_poster_jpeg_for_server_item,
@@ -46,7 +46,11 @@ from services.real_art_config import (
     real_overwrite_manual_posters,
     real_overlays_enabled,
 )
-from services.library_destinations import all_plex_section_ids
+from services.library_destinations import (
+    all_placeholder_library_ids,
+    all_plex_section_ids,
+    normalize_dest_folder,
+)
 
 REAL_ART_REFRESH_JOB_TYPE = "real_art_refresh"
 REAL_ART_REVERT_JOB_TYPE = "real_art_revert"
@@ -152,6 +156,8 @@ def _compose_player_first_overlay(
     arr_series: Any = None,
     arr_season: Any = None,
     episodes_with_files: list[Any] | None = None,
+    recipe_id: int | None = None,
+    overwrite_manual: bool | None = None,
 ) -> _PlayerFirstComposeResult:
     """Resolve media-server primary art (TMDB fallback), then preview overlay JPEG."""
     rk = str(rating_key or "").strip()
@@ -187,6 +193,7 @@ def _compose_player_first_overlay(
         state,
         item.thumb_token,
         poster_locked=item.poster_locked,
+        overwrite_manual=overwrite_manual,
     )
     if block:
         return _PlayerFirstComposeResult(None, "", "", "", None, item, parent_show_item, block)
@@ -217,6 +224,18 @@ def _compose_player_first_overlay(
         metadata_json=dict(show_meta_json or {}),
     )
     display_title = show_title or title or str(item.title or "")
+    profile_override = None
+    if recipe_id is not None:
+        try:
+            from services.overlay_recipes import get_recipe, profile_body_for_recipe, recipe_profile_key
+
+            recipe = get_recipe(int(recipe_id))
+            if recipe is not None:
+                profile_override = profile_body_for_recipe(recipe)
+                if not profile_key:
+                    profile_key = recipe_profile_key(recipe)
+        except Exception:
+            profile_override = None
     jpeg, pk, src, _tok, fp = compose_real_poster_jpeg_for_server_item(
         entity_type=et,
         source_url=source_url,
@@ -231,6 +250,7 @@ def _compose_player_first_overlay(
         arr_series=arr_series,
         arr_season=arr_season,
         episodes_with_files=episodes_with_files,
+        profile_override=profile_override,
     )
     if not str(src or "").strip():
         return _PlayerFirstComposeResult(
@@ -252,9 +272,10 @@ def _target_dict(
     entity_id: int,
     profile_key: str,
     coming_soon_label: str | None = None,
+    recipe_id: int | None = None,
 ) -> dict[str, Any]:
     sid = int(section_id) if str(section_id).isdigit() else section_id
-    return {
+    out: dict[str, Any] = {
         "server_type": normalize_server_type(server_type),
         "section_id": sid,
         "rating_key": str(rating_key),
@@ -263,6 +284,9 @@ def _target_dict(
         "profile_key": str(profile_key),
         "coming_soon_label": str(coming_soon_label or "").strip() or None,
     }
+    if recipe_id is not None:
+        out["recipe_id"] = int(recipe_id)
+    return out
 
 
 def _lookup_state(
@@ -502,8 +526,9 @@ def _poster_change_block_reason(
     current_thumb: str | None,
     *,
     poster_locked: bool = False,
+    overwrite_manual: bool | None = None,
 ) -> str | None:
-    if real_overwrite_manual_posters():
+    if overwrite_manual if overwrite_manual is not None else real_overwrite_manual_posters():
         return None
     if state is None:
         if poster_locked:
@@ -743,6 +768,49 @@ def _unchanged_real_art_state(
     return bool(digest) and str(state.uploaded_jpeg_sha256 or "") == digest
 
 
+def _is_configured_placeholder_library(server_type: str, section_id: int | str) -> bool:
+    st = normalize_server_type(server_type)
+    configured = all_placeholder_library_ids(st)
+    if not configured:
+        return False
+    if st == "plex":
+        try:
+            return int(section_id) in configured  # type: ignore[operator]
+        except (TypeError, ValueError):
+            return False
+    sid = str(section_id).strip().lower()
+    return sid in {str(x).strip().lower() for x in configured}  # type: ignore[union-attr]
+
+
+def _load_placeholder_path_keys(session) -> frozenset[str]:
+    from services.source_of_truth.filesystem import _placeholder_row_eligible_for_fs_refresh
+
+    keys: set[str] = set()
+    for row in session.query(Placeholder).all():
+        if not _placeholder_row_eligible_for_fs_refresh(session, row):
+            continue
+        norm = normalize_dest_folder(row.path).lower()
+        if norm:
+            keys.add(norm)
+    return frozenset(keys)
+
+
+def _server_item_blocked_as_placeholder(
+    hit: dict[str, Any],
+    *,
+    placeholder_path_keys: frozenset[str],
+) -> bool:
+    from services.source_of_truth.filesystem import is_path_under_configured_roots
+
+    path = str(hit.get("path") or "").strip()
+    if not path:
+        return False
+    if is_path_under_configured_roots(path):
+        return True
+    norm = normalize_dest_folder(path).lower()
+    return bool(norm and norm in placeholder_path_keys)
+
+
 def _decide_movie_target(
     session,
     *,
@@ -753,8 +821,15 @@ def _decide_movie_target(
     variants: set[str],
     scope: str = REAL_POSTER_SCOPE_ARR_CATALOG,
     fingerprint_only: bool = False,
+    placeholder_path_keys: frozenset[str] | None = None,
+    recipe_id: int | None = None,
+    overwrite_manual: bool | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Return target to upload, or (None, skip_reason)."""
+    if _is_configured_placeholder_library(server_type, section_id):
+        return None, "placeholder_section_blocked"
+    if _server_item_blocked_as_placeholder(hit, placeholder_path_keys=placeholder_path_keys or frozenset()):
+        return None, "placeholder_item_blocked"
     title = str(getattr(movie, "title", "") or f"movie_id={movie.id}")
     rk = str(hit.get("rating_key") or "")
     if getattr(movie, "is_deleted", False):
@@ -772,6 +847,8 @@ def _decide_movie_target(
         title=title,
         fingerprint_only=fingerprint_only,
         arr_movie=movie,
+        recipe_id=recipe_id,
+        overwrite_manual=overwrite_manual,
     )
     if composed.skip_reason:
         return None, composed.skip_reason
@@ -795,6 +872,7 @@ def _decide_movie_target(
                 entity_type="movie",
                 entity_id=int(movie.id),
                 profile_key=pk,
+                recipe_id=recipe_id,
             ),
             "title": title,
             "source_mode": "arr",
@@ -816,7 +894,14 @@ def _decide_series_target(
     variants: set[str],
     scope: str = REAL_POSTER_SCOPE_ARR_CATALOG,
     fingerprint_only: bool = False,
+    placeholder_path_keys: frozenset[str] | None = None,
+    recipe_id: int | None = None,
+    overwrite_manual: bool | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
+    if _is_configured_placeholder_library(server_type, section_id):
+        return None, "placeholder_section_blocked"
+    if _server_item_blocked_as_placeholder(hit, placeholder_path_keys=placeholder_path_keys or frozenset()):
+        return None, "placeholder_item_blocked"
     title = str(getattr(series, "title", "") or f"series_id={series.id}")
     rk = str(hit.get("rating_key") or "")
     if getattr(series, "is_deleted", False):
@@ -836,6 +921,8 @@ def _decide_series_target(
         fingerprint_only=fingerprint_only,
         arr_series=series,
         episodes_with_files=eps,
+        recipe_id=recipe_id,
+        overwrite_manual=overwrite_manual,
     )
     if composed.skip_reason:
         return None, composed.skip_reason
@@ -859,6 +946,7 @@ def _decide_series_target(
                 entity_type="series",
                 entity_id=int(series.id),
                 profile_key=pk,
+                recipe_id=recipe_id,
             ),
             "title": title,
             "source_mode": "arr",
@@ -880,7 +968,14 @@ def _decide_server_library_target(
     variants: set[str],
     entity_type: str,
     fingerprint_only: bool = False,
+    placeholder_path_keys: frozenset[str] | None = None,
+    recipe_id: int | None = None,
+    overwrite_manual: bool | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
+    if _is_configured_placeholder_library(server_type, section_id):
+        return None, "placeholder_section_blocked"
+    if _server_item_blocked_as_placeholder(hit, placeholder_path_keys=placeholder_path_keys or frozenset()):
+        return None, "placeholder_item_blocked"
     rk = str(hit.get("rating_key") or "")
     composed = _compose_player_first_overlay(
         session,
@@ -891,6 +986,8 @@ def _decide_server_library_target(
         guid_keys=list(guid_keys or []),
         title=str(hit.get("title") or ""),
         fingerprint_only=fingerprint_only,
+        recipe_id=recipe_id,
+        overwrite_manual=overwrite_manual,
     )
     if composed.skip_reason:
         return None, composed.skip_reason
@@ -915,6 +1012,7 @@ def _decide_server_library_target(
                 entity_type=entity_type,
                 entity_id=0,
                 profile_key=pk,
+                recipe_id=recipe_id,
             ),
             "title": item.title if item is not None else str(hit.get("title") or rk),
             "source_mode": "server",
@@ -973,6 +1071,14 @@ def _collect_season_targets_for_series(
     if not lib.get("include_seasons"):
         return
     server_type = str(lib.get("server_type") or "plex")
+    lib_recipe_id = lib.get("recipe_id")
+    try:
+        lib_recipe_id = int(lib_recipe_id) if lib_recipe_id is not None else None
+    except (TypeError, ValueError):
+        lib_recipe_id = None
+    lib_overwrite = lib.get("overwrite_manual")
+    if lib_overwrite is not None:
+        lib_overwrite = bool(lib_overwrite)
     eps = _series_episodes_with_files(session, int(series.id))
     show_item = fetch_server_library_item(
         server_type,
@@ -1030,6 +1136,8 @@ def _collect_season_targets_for_series(
                 arr_series=series,
                 arr_season=season_row,
                 episodes_with_files=eps,
+                recipe_id=lib_recipe_id,
+                overwrite_manual=lib_overwrite,
             )
             decision = "queue" if item_target else "skip"
             _real_art_log_item(
@@ -1090,6 +1198,14 @@ def _collect_server_season_targets_for_show(
     if not lib.get("include_seasons"):
         return
     server_type = str(lib.get("server_type") or "plex")
+    lib_recipe_id = lib.get("recipe_id")
+    try:
+        lib_recipe_id = int(lib_recipe_id) if lib_recipe_id is not None else None
+    except (TypeError, ValueError):
+        lib_recipe_id = None
+    lib_overwrite = lib.get("overwrite_manual")
+    if lib_overwrite is not None:
+        lib_overwrite = bool(lib_overwrite)
     show_item = fetch_server_library_item(
         server_type,
         section_id=sid,
@@ -1125,6 +1241,8 @@ def _collect_server_season_targets_for_show(
             tmdb_id=tmdb_id,
             variants=variants,
             fingerprint_only=fingerprint_only,
+            recipe_id=lib_recipe_id,
+            overwrite_manual=lib_overwrite,
         )
         decision = "queue" if item_target else "skip"
         _real_art_log_item(
@@ -1176,8 +1294,12 @@ def _decide_server_season_target(
     arr_series: Any = None,
     arr_season: Any = None,
     episodes_with_files: list[Any] | None = None,
+    recipe_id: int | None = None,
+    overwrite_manual: bool | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     del tmdb_id  # season art resolved from player item; catalog used only as fallback inside resolve
+    if _is_configured_placeholder_library(server_type, section_id):
+        return None, "placeholder_section_blocked"
     composed = _compose_player_first_overlay(
         session,
         server_type=server_type,
@@ -1195,6 +1317,8 @@ def _decide_server_season_target(
         arr_series=arr_series,
         arr_season=arr_season,
         episodes_with_files=episodes_with_files,
+        recipe_id=recipe_id,
+        overwrite_manual=overwrite_manual,
     )
     if composed.skip_reason:
         if composed.skip_reason == "server_item_metadata_unavailable":
@@ -1223,6 +1347,7 @@ def _decide_server_season_target(
                 entity_type="season",
                 entity_id=eid,
                 profile_key=pk,
+                recipe_id=recipe_id,
             ),
             "title": season_title,
             "show_title": show_title,
@@ -1348,12 +1473,22 @@ def _collect_full_library_section(
     movie_ids: list[int] | None = None,
     series_ids: list[int] | None = None,
     stream_batch_tracker: _StreamBatchTracker | None = None,
+    placeholder_path_keys: frozenset[str] | None = None,
 ) -> None:
     pending_batch = pending_batch if pending_batch is not None else []
     jobs_created = jobs_created if jobs_created is not None else [0]
+    ph_paths = placeholder_path_keys or frozenset()
     movie_filter = {int(x) for x in (movie_ids or [])}
     series_filter = {int(x) for x in (series_ids or [])}
     server_type = str(lib.get("server_type") or "plex")
+    lib_recipe_id = lib.get("recipe_id")
+    try:
+        lib_recipe_id = int(lib_recipe_id) if lib_recipe_id is not None else None
+    except (TypeError, ValueError):
+        lib_recipe_id = None
+    lib_overwrite = lib.get("overwrite_manual")
+    if lib_overwrite is not None:
+        lib_overwrite = bool(lib_overwrite)
     unique = unique_items_for_section(server_type, index)
     queued_rks: set[str] = set()
     etype = "movie" if stype == "movie" else "series"
@@ -1382,6 +1517,9 @@ def _collect_full_library_section(
                 variants=variants,
                 scope=scope,
                 fingerprint_only=fingerprint_only,
+                placeholder_path_keys=ph_paths,
+                recipe_id=lib_recipe_id,
+                overwrite_manual=lib_overwrite,
             )
         elif stype == "show" and isinstance(arr_row, Series):
             item_target, reason = _decide_series_target(
@@ -1393,6 +1531,9 @@ def _collect_full_library_section(
                 variants=variants,
                 scope=scope,
                 fingerprint_only=fingerprint_only,
+                placeholder_path_keys=ph_paths,
+                recipe_id=lib_recipe_id,
+                overwrite_manual=lib_overwrite,
             )
         else:
             item_target, reason = _decide_server_library_target(
@@ -1404,6 +1545,9 @@ def _collect_full_library_section(
                 variants=variants,
                 entity_type=etype,
                 fingerprint_only=fingerprint_only,
+                placeholder_path_keys=ph_paths,
+                recipe_id=lib_recipe_id,
+                overwrite_manual=lib_overwrite,
             )
         decision = "queue" if item_target else "skip"
         _real_art_log_item(
@@ -1530,13 +1674,21 @@ def collect_real_art_targets(
     if server_type is not None:
         st_filter = normalize_server_type(server_type)
         libraries = [row for row in libraries if normalize_server_type(row.get("server_type")) == st_filter]
+    libraries = [
+        row
+        for row in libraries
+        if not _is_configured_placeholder_library(str(row.get("server_type") or "plex"), row.get("section_id"))
+    ]
+    placeholder_path_keys = _load_placeholder_path_keys(session)
     kinds = set((layout_art or {}).get("kinds") or ["movie", "tv"])
-    variants = {"default"}
+    _layout_variants = (layout_art or {}).get("variants") if isinstance(layout_art, dict) else None
+    variants = {str(v).strip().lower() for v in (_layout_variants or ["default"]) if str(v).strip()}
+    if not variants:
+        variants = {"default"}
     targets: list[dict[str, Any]] = []
     pending_batch: list[dict[str, Any]] = []
     if jobs_created is None:
         jobs_created = [0]
-    scope = real_overlay_scope()
     stream_batches = bool(stream_batches or on_batch is not None)
     stream_batch_tracker = _StreamBatchTracker() if stream_batches else None
 
@@ -1545,6 +1697,15 @@ def collect_real_art_targets(
         sid = lib["section_id"]
         stype = str(lib.get("section_type") or "movie")
         section_title = str(lib.get("title") or f"section_{sid}")
+        scope = str(lib.get("overlay_scope") or real_overlay_scope()).strip().lower()
+        lib_recipe_id = lib.get("recipe_id")
+        try:
+            lib_recipe_id = int(lib_recipe_id) if lib_recipe_id is not None else None
+        except (TypeError, ValueError):
+            lib_recipe_id = None
+        lib_overwrite = lib.get("overwrite_manual")
+        if lib_overwrite is not None:
+            lib_overwrite = bool(lib_overwrite)
         index = section_provider_index(server_type, sid, stype)
         if scope == REAL_POSTER_SCOPE_FULL_LIBRARY:
             logger.info(
@@ -1575,6 +1736,7 @@ def collect_real_art_targets(
                 movie_ids=movie_ids,
                 series_ids=series_ids,
                 stream_batch_tracker=stream_batch_tracker,
+                placeholder_path_keys=placeholder_path_keys,
             )
             continue
         queued_rks: set[str] = set()
@@ -1630,7 +1792,11 @@ def collect_real_art_targets(
                     movie=movie,
                     hit=hit,
                     variants=variants,
+                    scope=scope,
                     fingerprint_only=fingerprint_only,
+                    placeholder_path_keys=placeholder_path_keys,
+                    recipe_id=lib_recipe_id,
+                    overwrite_manual=lib_overwrite,
                 )
                 rk = str(hit["rating_key"])
                 decision = "queue" if item_target else "skip"
@@ -1694,7 +1860,11 @@ def collect_real_art_targets(
                     series=series,
                     hit=hit,
                     variants=variants,
+                    scope=scope,
                     fingerprint_only=fingerprint_only,
+                    placeholder_path_keys=placeholder_path_keys,
+                    recipe_id=lib_recipe_id,
+                    overwrite_manual=lib_overwrite,
                 )
                 rk = str(hit["rating_key"])
                 decision = "queue" if item_target else "skip"

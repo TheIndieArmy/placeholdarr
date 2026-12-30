@@ -42,6 +42,13 @@ def _get_config_bool(key: str, default: bool = False) -> bool:
 
 
 def real_overlays_enabled() -> bool:
+    try:
+        from services.overlay_recipes import any_real_overlay_recipe_enabled
+
+        if any_real_overlay_recipe_enabled():
+            return True
+    except Exception:
+        pass
     return _get_config_bool(ENABLED_KEY, False)
 
 
@@ -102,6 +109,21 @@ def parse_real_overlay_libraries(raw: str | None = None) -> list[dict[str, Any]]
     return out
 
 
+def _is_placeholder_overlay_library(server_type: str, section_id: Any) -> bool:
+    from services.library_destinations import all_placeholder_library_ids
+
+    st = str(server_type or "plex").strip().lower()
+    configured = all_placeholder_library_ids(st)
+    if not configured:
+        return False
+    if st == "plex":
+        try:
+            return int(section_id) in configured  # type: ignore[operator]
+        except (TypeError, ValueError):
+            return False
+    return str(section_id).strip().lower() in {str(x).strip().lower() for x in configured}  # type: ignore[union-attr]
+
+
 def save_real_overlay_settings(
     *,
     enabled: bool,
@@ -110,11 +132,18 @@ def save_real_overlay_settings(
     overlay_scope: str | None = None,
 ) -> None:
     scope = real_overlay_scope(overlay_scope)
+    cleaned_libraries: list[dict[str, Any]] = []
+    for row in libraries:
+        if not isinstance(row, dict):
+            continue
+        if _is_placeholder_overlay_library(str(row.get("server_type") or "plex"), row.get("section_id")):
+            continue
+        cleaned_libraries.append(row)
     session = get_session()
     try:
         for key, value, vtype in (
             (ENABLED_KEY, "true" if enabled else "false", "bool"),
-            (LIBRARIES_KEY, json.dumps(libraries), "json"),
+            (LIBRARIES_KEY, json.dumps(cleaned_libraries), "json"),
             (OVERWRITE_MANUAL_KEY, "true" if overwrite_manual else "false", "bool"),
             (SCOPE_KEY, scope, "string"),
         ):
@@ -143,7 +172,32 @@ def enabled_plex_real_libraries() -> list[dict[str, Any]]:
 def enabled_real_libraries() -> list[dict[str, Any]]:
     if not real_overlays_enabled():
         return []
-    return parse_real_overlay_libraries()
+    try:
+        from services.overlay_recipes import enabled_real_libraries_from_recipes
+
+        recipe_libs = enabled_real_libraries_from_recipes()
+        if recipe_libs:
+            return recipe_libs
+    except Exception:
+        pass
+    from services.library_destinations import all_placeholder_library_ids
+
+    out: list[dict[str, Any]] = []
+    for row in parse_real_overlay_libraries():
+        st = str(row.get("server_type") or "plex").strip().lower()
+        sid = row.get("section_id")
+        configured = all_placeholder_library_ids(st)
+        if configured:
+            if st == "plex":
+                try:
+                    if int(sid) in configured:  # type: ignore[operator]
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            elif str(sid).strip().lower() in {str(x).strip().lower() for x in configured}:  # type: ignore[union-attr]
+                continue
+        out.append(row)
+    return out
 
 
 def get_real_overlay_settings_payload() -> dict[str, Any]:

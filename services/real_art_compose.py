@@ -119,6 +119,7 @@ def compose_real_poster_jpeg_for_server_item(
     arr_series: Any = None,
     arr_season: Any = None,
     episodes_with_files: list[Any] | None = None,
+    profile_override: dict[str, Any] | None = None,
 ) -> tuple[bytes | None, str, str, dict[str, str], str]:
     """Overlay current media-server poster (or archived snapshot) with library metadata."""
     ensure_layouts_persisted()
@@ -135,7 +136,10 @@ def compose_real_poster_jpeg_for_server_item(
     else:
         pk = resolve_real_profile(entity_type=kind if kind != "season" else "series")
     media_kind = "movie" if kind == "movie" else "tv"
-    profile = get_profile(pk)
+    if profile_override and isinstance(profile_override, dict):
+        profile = profile_override
+    else:
+        profile = get_profile(pk)
     labels = list(profile.get("labels") or [])
     cols, rows = grid_size_for_profile(pk)
     meta = dict(metadata_json or {})

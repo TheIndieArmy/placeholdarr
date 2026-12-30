@@ -1343,6 +1343,8 @@ def enqueue_placeholder_art_backfill_all(
                 "variants": list(layout_filter.get("variants") or []),
                 "reason": str(layout_filter.get("reason") or ""),
             }
+            if layout_filter.get("recipe_id") is not None:
+                extras["layout_art"]["recipe_id"] = int(layout_filter["recipe_id"])
         if task_run_id is not None:
             tid = int(task_run_id)
             extras[FULL_SYNC_TASK_RUN_ID_KEY] = tid

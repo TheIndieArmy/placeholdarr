@@ -264,12 +264,13 @@ def resolve_non_arr_source_art(
             return file_url, backup
 
     if live_url:
-        if overlay_sha256:
-            data = download_poster_bytes(live_url)
-            if data and not bytes_match_overlay_sha(data, overlay_sha256):
+        live_bytes = download_poster_bytes(live_url)
+        if live_bytes:
+            if overlay_sha256:
+                if not bytes_match_overlay_sha(live_bytes, overlay_sha256):
+                    return live_url, backup
+            elif not backup_ok:
                 return live_url, backup
-        elif not backup_ok:
-            return live_url, backup
 
     catalog = _catalog_poster_fallback_url(row)
     if catalog:

@@ -394,6 +394,65 @@ class DashboardStatsSnapshot(Base):
         return f"<DashboardStatsSnapshot(id={self.id}, computed_at={self.computed_at!r})>"
 
 
+class OverlayRecipe(Base):
+    """Named overlay layout recipe (placeholder sidecar or real server API upload)."""
+
+    __tablename__ = "overlay_recipe"
+    __table_args__ = (Index("ix_overlay_recipe_lane_enabled", "lane", "enabled"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String(200), nullable=False)
+    enabled = Column(Boolean, nullable=False, default=True, server_default=text("true"))
+    # placeholder | real
+    lane = Column(String(16), nullable=False)
+    # movie | tv | episode
+    media_type = Column(String(16), nullable=False)
+    # default | coming_soon
+    variant = Column(String(32), nullable=False, default="default")
+    layout_json = Column(JSON, nullable=False, default=dict)
+    # real recipes only (arr_catalog | full_library)
+    overlay_scope = Column(String(32), nullable=False, default="arr_catalog")
+    overwrite_manual = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    include_seasons = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    legacy_profile_key = Column(String(64), nullable=True)
+    last_run_at = Column(DateTime(timezone=True), nullable=True)
+    last_run_summary = Column(JSON, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=text("now()"))
+    updated_at = Column(DateTime(timezone=True), server_default=text("now()"), onupdate=func.now())
+
+    def __repr__(self):
+        return f"<OverlayRecipe(id={self.id}, name={self.name!r}, lane={self.lane!r})>"
+
+
+class OverlayLibraryAttachment(Base):
+    """Library section attached to an overlay recipe (one recipe per server section)."""
+
+    __tablename__ = "overlay_library_attachment"
+    __table_args__ = (
+        Index(
+            "ux_overlay_library_attachment_server_section",
+            "server_type",
+            "section_id",
+            unique=True,
+        ),
+        Index("ix_overlay_library_attachment_recipe_id", "recipe_id"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    recipe_id = Column(Integer, ForeignKey("overlay_recipe.id", ondelete="CASCADE"), nullable=False)
+    server_type = Column(String(16), nullable=False)
+    section_id = Column(String(64), nullable=False)
+    section_type = Column(String(16), nullable=False)
+    library_title = Column(String(256), nullable=False, default="")
+    created_at = Column(DateTime(timezone=True), server_default=text("now()"))
+
+    def __repr__(self):
+        return (
+            f"<OverlayLibraryAttachment(recipe_id={self.recipe_id}, "
+            f"server_type={self.server_type!r}, section_id={self.section_id!r})>"
+        )
+
+
 class RealMediaArtState(Base):
     """Last-known API poster overlay state for a real-library media server item."""
 
@@ -416,6 +475,7 @@ class RealMediaArtState(Base):
     entity_type = Column(String(16), nullable=False)
     entity_id = Column(Integer, nullable=False)
     profile_key = Column(String(64), nullable=False)
+    recipe_id = Column(Integer, ForeignKey("overlay_recipe.id", ondelete="SET NULL"), nullable=True)
     layout_hash = Column(String(32), nullable=False, default="")
     source_art_url = Column(String(2048), nullable=True)
     desired_fingerprint = Column(String(64), nullable=False, default="")

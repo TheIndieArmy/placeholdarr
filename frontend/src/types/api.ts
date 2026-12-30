@@ -17,6 +17,7 @@ export type TaskKey =
   | "calendar_only"
   | "placeholder_refresh"
   | "collections_sync"
+  | "overlays_sync"
   | "watchlist_sync";
 
 export interface ScheduledTaskRow {

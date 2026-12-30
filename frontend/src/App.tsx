@@ -31,6 +31,7 @@ import {
   ensureDestFolder,
 } from "./api/dashboard";
 import { getCollectionPlexSections } from "./api/collections";
+import { getMediaServerLibraries, type MediaServerLibraryOption } from "./api/mediaServerLibraries";
 import { DestinationMapEditor } from "./settings/DestinationMapEditor";
 import { PathMappingsEditor } from "./settings/PathMappingsEditor";
 import type { IntegrationsStatusResponse, LastPlaybackSummary, PlexSectionOption } from "./types/api";
@@ -120,8 +121,9 @@ import { ConfirmModal } from "./ConfirmModal";
 import { CollectionsPanel } from "./collections/CollectionsPanel";
 import { OrderingNext } from "./collections/next/OrderingNext";
 import DummyMediaSettings from "./DummyMediaSettings";
-import PosterLayoutDesigner from "./settings/PosterLayoutDesigner";
-import { RealLibraryOverlaysPanel } from "./settings/RealLibraryOverlaysPanel";
+import PosterLayoutDesigner, { type RecipeStudioLayout } from "./settings/PosterLayoutDesigner";
+import { OverlaysControlPanel } from "./overlays/OverlaysControlPanel";
+import { fetchOverlayRecipe, updateOverlayRecipe, type OverlayRecipe } from "./api/overlayRecipes";
 import { useActivityTasks } from "./activity/useActivityTasks";
 import { useActivityFeed } from "./activity/useActivityFeed";
 import { PlaceholdersPanel } from "./activity/PlaceholdersPanel";
@@ -680,6 +682,13 @@ const PATH_LIBRARY_ROOT_KEY = "LIBRARY_ROOT";
 const PATH_DESTINATION_MAP_KEY = "LIBRARY_DESTINATION_MAP_JSON";
 const PATH_MEDIA_PATH_MAPPINGS_KEY = "MEDIA_SERVER_PATH_MAPPINGS_JSON";
 const PATH_PLEX_DEFAULT_SECTION_KEYS = ["PLEX_MOVIE_SECTION_ID", "PLEX_TV_SECTION_ID"] as const;
+const PATH_JELLYFIN_DEFAULT_LIBRARY_KEYS = ["JELLYFIN_MOVIE_LIBRARY_ID", "JELLYFIN_TV_LIBRARY_ID"] as const;
+const PATH_EMBY_DEFAULT_LIBRARY_KEYS = ["EMBY_MOVIE_LIBRARY_ID", "EMBY_TV_LIBRARY_ID"] as const;
+const PATH_DEFAULT_PLACEHOLDER_LIBRARY_KEYS = [
+  ...PATH_PLEX_DEFAULT_SECTION_KEYS,
+  ...PATH_JELLYFIN_DEFAULT_LIBRARY_KEYS,
+  ...PATH_EMBY_DEFAULT_LIBRARY_KEYS,
+] as const;
 const PATH_PROFILE_KEYS = [] as const;
 const PATH_PER_LIBRARY_OVERRIDE_KEYS = [] as const;
 
@@ -784,11 +793,15 @@ function partitionLibraryPathFields(fields: SettingsField[]) {
   const profileSet = new Set<string>(PATH_PROFILE_KEYS as unknown as string[]);
   const overrideSet = new Set<string>(PATH_PER_LIBRARY_OVERRIDE_KEYS as unknown as string[]);
   const plexDefaultSet = new Set<string>(PATH_PLEX_DEFAULT_SECTION_KEYS as unknown as string[]);
+  const jfDefaultSet = new Set<string>(PATH_JELLYFIN_DEFAULT_LIBRARY_KEYS as unknown as string[]);
+  const embyDefaultSet = new Set<string>(PATH_EMBY_DEFAULT_LIBRARY_KEYS as unknown as string[]);
   const byKey = new Map(fields.map((f) => [f.key, f]));
   const root = byKey.get(PATH_LIBRARY_ROOT_KEY);
   const destinationMap = byKey.get(PATH_DESTINATION_MAP_KEY);
   const pathMappings = byKey.get(PATH_MEDIA_PATH_MAPPINGS_KEY);
   const plexDefaults = PATH_PLEX_DEFAULT_SECTION_KEYS.map((k) => byKey.get(k)).filter(Boolean) as SettingsField[];
+  const jellyfinDefaults = PATH_JELLYFIN_DEFAULT_LIBRARY_KEYS.map((k) => byKey.get(k)).filter(Boolean) as SettingsField[];
+  const embyDefaults = PATH_EMBY_DEFAULT_LIBRARY_KEYS.map((k) => byKey.get(k)).filter(Boolean) as SettingsField[];
   const profiles = PATH_PROFILE_KEYS.map((k) => byKey.get(k)).filter(Boolean) as SettingsField[];
   const overrides = PATH_PER_LIBRARY_OVERRIDE_KEYS.map((k) => byKey.get(k)).filter(Boolean) as SettingsField[];
   const rest = fields.filter(
@@ -797,10 +810,12 @@ function partitionLibraryPathFields(fields: SettingsField[]) {
       f.key !== PATH_DESTINATION_MAP_KEY &&
       f.key !== PATH_MEDIA_PATH_MAPPINGS_KEY &&
       !plexDefaultSet.has(f.key) &&
+      !jfDefaultSet.has(f.key) &&
+      !embyDefaultSet.has(f.key) &&
       !profileSet.has(f.key) &&
       !overrideSet.has(f.key)
   );
-  return { root, plexDefaults, destinationMap, pathMappings, profiles, overrides, rest };
+  return { root, plexDefaults, jellyfinDefaults, embyDefaults, destinationMap, pathMappings, profiles, overrides, rest };
 }
 
 const URL_TEST_TARGET: Record<string, { service: "plex" | "jellyfin" | "emby" | "radarr" | "sonarr"; credentialKey: string }> = {
@@ -2406,12 +2421,40 @@ export function App() {
       return <div className="empty">Setup is handled on the /setup route.</div>;
     }
 
-    if (currentTab === "posters" || currentTab === "settings") {
+    if (currentTab === "posters") {
+      const studioMatch = location.pathname.match(/^\/posters\/studio\/(\d+)(?:\/|$)/);
+      if (studioMatch) {
+        const recipeId = Number(studioMatch[1]);
+        return (
+          <div className="px-6 py-6 min-h-0 overflow-auto">
+            <OverlayRecipeStudioRoute
+              recipeId={recipeId}
+              fieldValues={fieldValues}
+              accentHex={brandAccent.hex}
+              themeMode={themeMode}
+              onBack={() => tryNavigate(POSTERS_PATH)}
+            />
+          </div>
+        );
+      }
+      return (
+        <div className="px-6 py-6 min-h-0 overflow-auto">
+          <OverlaysControlPanel
+            accentHex={brandAccent.hex}
+            themeMode={themeMode}
+            onEditStudio={(id) => tryNavigate(`${POSTERS_PATH}/studio/${id}`)}
+            onOpenPosterLanguageSettings={() => tryNavigate("/settings/posters")}
+          />
+        </div>
+      );
+    }
+
+    if (currentTab === "settings") {
       return (
         <SettingsPanel
           payload={settingsPayload}
-          posterArtStandalone={currentTab === "posters"}
-          activeSection={currentTab === "posters" ? "Posters" : activeSettingsSection}
+          posterArtStandalone={false}
+          activeSection={activeSettingsSection}
           values={fieldValues}
           hasUnsavedChanges={combinedSettingsDirty}
           messagesSaveBlocked={
@@ -3608,8 +3651,10 @@ export function App() {
           <main
             ref={(el) => { contentScrollRef.current = el; }}
             className={`min-h-0 min-w-0 flex-1 ${
-              currentTab === "settings" || currentTab === "posters"
+              currentTab === "settings"
                 ? "flex flex-col overflow-hidden p-0"
+                : currentTab === "posters"
+                  ? "flex flex-col overflow-auto p-0"
                 : currentTab === "activity" && activitySubPage === "watchlist"
                   ? "flex flex-col overflow-hidden p-6"
                   : "overflow-auto p-6"
@@ -4982,6 +5027,10 @@ function parseArrInstancesFromValues(values: FieldValueMap): ArrInstanceDraft[] 
 
 function isPlexSectionIdField(fieldKey: string) {
   return fieldKey === "PLEX_MOVIE_SECTION_ID" || fieldKey === "PLEX_TV_SECTION_ID";
+}
+
+function isPathsPlaceholderLibraryField(fieldKey: string) {
+  return (PATH_DEFAULT_PLACEHOLDER_LIBRARY_KEYS as readonly string[]).includes(fieldKey);
 }
 
 const ARR_MISSING_API_KEY_MESSAGE = "API key missing. Open Configure and paste a key.";
@@ -7271,14 +7320,20 @@ function LibraryPathsForm(props: {
   runTest?: (field: SettingsField) => void;
   testResults?: Record<string, { ok: boolean; message: string }>;
 }) {
-  const { root, plexDefaults, destinationMap, pathMappings, profiles, overrides, rest } = useMemo(
-    () => partitionLibraryPathFields(props.fields),
-    [props.fields],
-  );
+  const { root, plexDefaults, jellyfinDefaults, embyDefaults, destinationMap, pathMappings, profiles, overrides, rest } =
+    useMemo(() => partitionLibraryPathFields(props.fields), [props.fields]);
   const plexActive = Boolean(props.values.ENABLE_PLEX);
+  const jellyfinActive = Boolean(props.values.ENABLE_JELLYFIN);
+  const embyActive = Boolean(props.values.ENABLE_EMBY);
   const [plexSections, setPlexSections] = useState<PlexSectionOption[]>([]);
+  const [jellyfinLibraries, setJellyfinLibraries] = useState<MediaServerLibraryOption[]>([]);
+  const [embyLibraries, setEmbyLibraries] = useState<MediaServerLibraryOption[]>([]);
   const [plexSectionsLoading, setPlexSectionsLoading] = useState(false);
   const [plexSectionsError, setPlexSectionsError] = useState<string | null>(null);
+  const [jfLibrariesLoading, setJfLibrariesLoading] = useState(false);
+  const [embyLibrariesLoading, setEmbyLibrariesLoading] = useState(false);
+  const [jfLibrariesError, setJfLibrariesError] = useState<string | null>(null);
+  const [embyLibrariesError, setEmbyLibrariesError] = useState<string | null>(null);
   const [overridesOpen, setOverridesOpen] = useState(() => {
     if (props.layout === "wizard") return false;
     return overrides.some((f) => String(props.values[f.key] ?? "").trim() !== "");
@@ -7313,9 +7368,59 @@ function LibraryPathsForm(props: {
       });
   }, [plexActive, plexDefaults.length]);
 
+  const loadJellyfinLibraries = useCallback((opts?: { refresh?: boolean }) => {
+    if (!jellyfinActive || jellyfinDefaults.length === 0) {
+      setJellyfinLibraries([]);
+      setJfLibrariesError(null);
+      setJfLibrariesLoading(false);
+      return;
+    }
+    setJfLibrariesLoading(true);
+    getMediaServerLibraries("jellyfin", {
+      refresh: opts?.refresh,
+      url: String(props.values.JELLYFIN_URL ?? "").trim(),
+      credentialKey: "JELLYFIN_TOKEN",
+    })
+      .then((payload) => {
+        setJellyfinLibraries(payload.libraries || []);
+        setJfLibrariesError(null);
+      })
+      .catch((err) => {
+        setJellyfinLibraries([]);
+        setJfLibrariesError(err instanceof Error ? err.message : "Could not load Jellyfin libraries");
+      })
+      .finally(() => setJfLibrariesLoading(false));
+  }, [jellyfinActive, jellyfinDefaults.length, props.values.JELLYFIN_URL]);
+
+  const loadEmbyLibraries = useCallback((opts?: { refresh?: boolean }) => {
+    if (!embyActive || embyDefaults.length === 0) {
+      setEmbyLibraries([]);
+      setEmbyLibrariesError(null);
+      setEmbyLibrariesLoading(false);
+      return;
+    }
+    setEmbyLibrariesLoading(true);
+    getMediaServerLibraries("emby", {
+      refresh: opts?.refresh,
+      url: String(props.values.EMBY_URL ?? "").trim(),
+      credentialKey: "EMBY_TOKEN",
+    })
+      .then((payload) => {
+        setEmbyLibraries(payload.libraries || []);
+        setEmbyLibrariesError(null);
+      })
+      .catch((err) => {
+        setEmbyLibraries([]);
+        setEmbyLibrariesError(err instanceof Error ? err.message : "Could not load Emby libraries");
+      })
+      .finally(() => setEmbyLibrariesLoading(false));
+  }, [embyActive, embyDefaults.length, props.values.EMBY_URL]);
+
   useEffect(() => {
     loadPlexSections();
-  }, [loadPlexSections]);
+    loadJellyfinLibraries();
+    loadEmbyLibraries();
+  }, [loadPlexSections, loadJellyfinLibraries, loadEmbyLibraries]);
 
   useEffect(() => {
     if (!plexActive || plexDefaults.length === 0) return;
@@ -7323,6 +7428,20 @@ function LibraryPathsForm(props: {
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
   }, [plexActive, plexDefaults.length, loadPlexSections]);
+
+  useEffect(() => {
+    if (!jellyfinActive || jellyfinDefaults.length === 0) return;
+    const onFocus = () => loadJellyfinLibraries();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [jellyfinActive, jellyfinDefaults.length, loadJellyfinLibraries]);
+
+  useEffect(() => {
+    if (!embyActive || embyDefaults.length === 0) return;
+    const onFocus = () => loadEmbyLibraries();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [embyActive, embyDefaults.length, loadEmbyLibraries]);
 
   function renderBool(field: SettingsField, compact?: boolean) {
     const uiChecked = settingsBoolUiChecked(field, props.values[field.key]);
@@ -7409,6 +7528,62 @@ function LibraryPathsForm(props: {
           { value: "", label: "Select a library…" },
           ...(!currentInList && raw ? [{ value: raw, label: `Current ID #${raw}` }] : []),
           ...options.map((s) => ({ value: String(s.id), label: `${s.title} (#${s.id})` })),
+        ]}
+      />
+    );
+  }
+
+  function renderMediaServerLibrarySelect(
+    field: SettingsField,
+    opts: {
+      active: boolean;
+      wantType: "movie" | "show";
+      libraries: MediaServerLibraryOption[];
+      loading: boolean;
+      error: string | null;
+    },
+  ) {
+    if (!opts.active) {
+      return renderTextInput(field, { disabled: true });
+    }
+    const options = opts.libraries.filter((s) => s.section_type === opts.wantType);
+    const raw = String(props.values[field.key] ?? "").trim();
+    const currentInList = options.some((s) => String(s.section_id) === raw);
+    if (opts.loading) {
+      return (
+        <p className="flex min-h-[2.5rem] items-center gap-1.5 text-[14px] text-slate-400" aria-live="polite">
+          <span className="material-symbols-outlined shrink-0 animate-spin" style={{ fontSize: 16 }}>
+            progress_activity
+          </span>
+          Loading libraries…
+        </p>
+      );
+    }
+    if (!options.length) {
+      return (
+        <div>
+          {opts.error ? (
+            <p className="ui-field-description-compact mb-1.5 text-amber-300/90">{opts.error}</p>
+          ) : (
+            <p className="ui-field-description-compact mb-1.5">
+              No {opts.wantType === "movie" ? "movie" : "TV"} libraries found. Create one in your media server, then use
+              Rescan libraries.
+            </p>
+          )}
+          {renderTextInput(field)}
+        </div>
+      );
+    }
+    return (
+      <BrandSelect
+        fullWidth
+        value={raw}
+        onChange={(v) => props.onValueChange(field.key, v)}
+        ariaLabel={field.label}
+        options={[
+          { value: "", label: "Select a library…" },
+          ...(!currentInList && raw ? [{ value: raw, label: `Current library (${raw.slice(0, 8)}…)` }] : []),
+          ...options.map((s) => ({ value: String(s.section_id), label: s.title || String(s.section_id) })),
         ]}
       />
     );
@@ -7637,10 +7812,10 @@ function LibraryPathsForm(props: {
                 these tips
               </button>{" "}
               for the best experience with Plex libraries). Come back here, use Rescan libraries to pick up what Plex
-              added, and select them from the list. Jellyfin and Emby ignore these fields and refresh by folder path.
+              added, and select them from the list.
             </>
           ) : (
-            "Enable Plex under Media Integrations to edit these. Jellyfin and Emby do not use library IDs; they refresh by folder path."
+            "Enable Plex under Media Integrations to edit these."
           )}
         </p>
         <div className={`grid grid-cols-1 sm:grid-cols-2 gap-4 ${plexActive ? "" : "pointer-events-none"}`}>
@@ -7655,6 +7830,132 @@ function LibraryPathsForm(props: {
       </div>
     ) : null;
 
+  const jellyfinDefaultsBlock =
+    jellyfinDefaults.length > 0 ? (
+      <div
+        className={
+          props.layout === "wizard"
+            ? undefined
+            : `${UI_SECTION_FRAME_CLASS} px-4 py-4 ${jellyfinActive ? "" : "opacity-60"}`
+        }
+      >
+        <div className="mb-1 flex flex-wrap items-center gap-2">
+          <label className="block text-[16px] font-semibold text-white font-headline">Default Jellyfin libraries</label>
+          {jellyfinActive ? (
+            <span
+              className="px-1.5 py-0.5 rounded text-[12px] font-bold font-headline uppercase"
+              style={{ backgroundColor: alphaColor(props.accent.hex, 0.3), color: props.accent.text }}
+            >
+              Required for Jellyfin
+            </span>
+          ) : (
+            <span className="px-1.5 py-0.5 rounded text-[12px] font-bold font-headline uppercase bg-[#252e3a] text-slate-500">
+              Jellyfin only
+            </span>
+          )}
+          {jellyfinActive ? (
+            <button
+              type="button"
+              disabled={jfLibrariesLoading}
+              onClick={() => loadJellyfinLibraries({ refresh: true })}
+              className="ml-auto inline-flex items-center gap-1 rounded-lg border border-[#424753]/55 bg-[#0f1419] px-2.5 py-1 text-[12px] font-headline uppercase tracking-wider text-slate-300 transition hover:bg-[#151b24] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span
+                className={`material-symbols-outlined ${jfLibrariesLoading ? "animate-spin" : ""}`}
+                style={{ fontSize: 16 }}
+                aria-hidden
+              >
+                {jfLibrariesLoading ? "progress_activity" : "refresh"}
+              </span>
+              Rescan libraries
+            </button>
+          ) : null}
+        </div>
+        <p className="ui-field-description mb-3 leading-relaxed">
+          {jellyfinActive
+            ? "Select the Jellyfin movie and TV libraries that point at your placeholder folders under Library Root (or your custom destination paths)."
+            : "Enable Jellyfin under Media Integrations to edit these."}
+        </p>
+        <div className={`grid grid-cols-1 gap-4 sm:grid-cols-2 ${jellyfinActive ? "" : "pointer-events-none"}`}>
+          {jellyfinDefaults.map((field) => (
+            <div key={field.key}>
+              <label className="mb-1 block text-[14px] font-medium text-slate-300">{field.label}</label>
+              {renderMediaServerLibrarySelect(field, {
+                active: jellyfinActive,
+                wantType: field.key === "JELLYFIN_MOVIE_LIBRARY_ID" ? "movie" : "show",
+                libraries: jellyfinLibraries,
+                loading: jfLibrariesLoading,
+                error: jfLibrariesError,
+              })}
+            </div>
+          ))}
+        </div>
+      </div>
+    ) : null;
+
+  const embyDefaultsBlock =
+    embyDefaults.length > 0 ? (
+      <div
+        className={
+          props.layout === "wizard"
+            ? undefined
+            : `${UI_SECTION_FRAME_CLASS} px-4 py-4 ${embyActive ? "" : "opacity-60"}`
+        }
+      >
+        <div className="mb-1 flex flex-wrap items-center gap-2">
+          <label className="block text-[16px] font-semibold text-white font-headline">Default Emby libraries</label>
+          {embyActive ? (
+            <span
+              className="px-1.5 py-0.5 rounded text-[12px] font-bold font-headline uppercase"
+              style={{ backgroundColor: alphaColor(props.accent.hex, 0.3), color: props.accent.text }}
+            >
+              Required for Emby
+            </span>
+          ) : (
+            <span className="px-1.5 py-0.5 rounded text-[12px] font-bold font-headline uppercase bg-[#252e3a] text-slate-500">
+              Emby only
+            </span>
+          )}
+          {embyActive ? (
+            <button
+              type="button"
+              disabled={embyLibrariesLoading}
+              onClick={() => loadEmbyLibraries({ refresh: true })}
+              className="ml-auto inline-flex items-center gap-1 rounded-lg border border-[#424753]/55 bg-[#0f1419] px-2.5 py-1 text-[12px] font-headline uppercase tracking-wider text-slate-300 transition hover:bg-[#151b24] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span
+                className={`material-symbols-outlined ${embyLibrariesLoading ? "animate-spin" : ""}`}
+                style={{ fontSize: 16 }}
+                aria-hidden
+              >
+                {embyLibrariesLoading ? "progress_activity" : "refresh"}
+              </span>
+              Rescan libraries
+            </button>
+          ) : null}
+        </div>
+        <p className="ui-field-description mb-3 leading-relaxed">
+          {embyActive
+            ? "Select the Emby movie and TV libraries that point at your placeholder folders under Library Root (or your custom destination paths)."
+            : "Enable Emby under Media Integrations to edit these."}
+        </p>
+        <div className={`grid grid-cols-1 gap-4 sm:grid-cols-2 ${embyActive ? "" : "pointer-events-none"}`}>
+          {embyDefaults.map((field) => (
+            <div key={field.key}>
+              <label className="mb-1 block text-[14px] font-medium text-slate-300">{field.label}</label>
+              {renderMediaServerLibrarySelect(field, {
+                active: embyActive,
+                wantType: field.key === "EMBY_MOVIE_LIBRARY_ID" ? "movie" : "show",
+                libraries: embyLibraries,
+                loading: embyLibrariesLoading,
+                error: embyLibrariesError,
+              })}
+            </div>
+          ))}
+        </div>
+      </div>
+    ) : null;
+
   const destinationMapBlock = destinationMap ? (
     <div className={props.layout === "settings" ? `${UI_SECTION_FRAME_CLASS} px-4 py-4` : undefined}>
       <label className="block text-[16px] font-semibold text-white font-headline mb-1">Library destinations</label>
@@ -7664,6 +7965,10 @@ function LibraryPathsForm(props: {
         focusClass={focus}
         layout={props.layout}
         plexActive={plexActive}
+        jellyfinActive={jellyfinActive}
+        embyActive={embyActive}
+        jellyfinUrl={String(props.values.JELLYFIN_URL ?? "")}
+        embyUrl={String(props.values.EMBY_URL ?? "")}
         libraryRoot={String(props.values.LIBRARY_ROOT ?? "")}
       />
     </div>
@@ -7743,6 +8048,8 @@ function LibraryPathsForm(props: {
           <div className="space-y-5">
             {rootBlock}
             {plexDefaultsBlock}
+            {jellyfinDefaultsBlock}
+            {embyDefaultsBlock}
             {destinationMapBlock}
             {pathMappingsBlock}
             {profileBlock}
@@ -7764,6 +8071,8 @@ function LibraryPathsForm(props: {
     <div className="px-6 py-5 space-y-6">
       {root ? rootBlock : null}
       {plexDefaults.length ? plexDefaultsBlock : null}
+      {jellyfinDefaults.length ? jellyfinDefaultsBlock : null}
+      {embyDefaults.length ? embyDefaultsBlock : null}
       {destinationMap ? destinationMapBlock : null}
       {pathMappings ? pathMappingsBlock : null}
       {profiles.length ? profileBlock : null}
@@ -8820,6 +9129,11 @@ function PosterArtOverlaysBlock(props: {
   values: FieldValueMap;
   accentHex: string;
   compact?: boolean;
+  recipeStudio?: {
+    profileKey: string;
+    layoutJson: RecipeStudioLayout;
+    onSave: (layout: RecipeStudioLayout) => Promise<void>;
+  };
 }) {
   const [layoutPreview, setLayoutPreview] = useState<{
     profileKey: string;
@@ -8947,6 +9261,7 @@ function PosterArtOverlaysBlock(props: {
           <PosterLayoutDesigner
             accentHex={props.accentHex}
             compact={props.compact}
+            recipeStudio={props.recipeStudio}
             onPreviewChange={handleLayoutPreviewChange}
             onPreviewArtControlsChange={setPreviewArtControls}
             onHeaderActionsChange={setLayoutHeaderActions}
@@ -10540,6 +10855,7 @@ const LIBRARY_SYNC_SCHEDULE_KEYS = [
   "LITE_SYNC_SCHEDULE",
   "CALENDAR_SYNC_SCHEDULE",
   "COLLECTIONS_SYNC_SCHEDULE",
+  "OVERLAYS_SYNC_SCHEDULE",
 ] as const;
 
 const LIBRARY_SYNC_PLACEHOLDER_RULE_KEYS = [
@@ -11503,7 +11819,7 @@ function SettingsPanel(props: {
                 <LibraryPathsForm
                   fields={[
                     ...active.fields,
-                    ...PATH_PLEX_DEFAULT_SECTION_KEYS.map((key) => allSettingsFieldsByKey.get(key)).filter(
+                    ...PATH_DEFAULT_PLACEHOLDER_LIBRARY_KEYS.map((key) => allSettingsFieldsByKey.get(key)).filter(
                       (field): field is SettingsField =>
                         Boolean(field) && !active.fields.some((existing) => existing.key === field!.key),
                     ),
@@ -11868,19 +12184,13 @@ function SettingsPanel(props: {
                       ) : null;
                     })}
                   </SettingsDensityFrame>
-                  <PosterArtOverlaysBlock values={props.values} accentHex={accent.hex} />
-                  <SettingsDensityFrame
-                    legend="Real library overlays"
-                    intro={
-                      <p>
-                        Apply Layout Studio <strong>Real</strong> profiles via Plex, Jellyfin, or Emby API upload (media
-                        folders on disk are not modified). Configure Real profiles in the layout designer above, then
-                        enable libraries below. Do not enable libraries already styled by Kometa or Posterizarr.
-                      </p>
-                    }
-                  >
-                    <RealLibraryOverlaysPanel accentHex={accent.hex} theme={props.themeMode} />
-                  </SettingsDensityFrame>
+                  <p className="text-sm text-slate-400 leading-relaxed">
+                    Layout recipes, Studio, library attachments, and Run now live on the{" "}
+                    <a href={POSTERS_PATH} className="underline text-slate-200 hover:text-white">
+                      Posters
+                    </a>{" "}
+                    tab (Overlays home). Use that page to edit designs in Studio and deploy overlays.
+                  </p>
                 </div>
               ) : active.name === "Dummy Video" ? (
                 <div className="px-6 py-5 space-y-6">
@@ -14910,12 +15220,20 @@ function OnboardingWizard(props: {
   const canUseAnySecondaryBehavior = canUseRadarrSecondaryBehavior || canUseSonarrSecondaryBehavior;
   const hasLibraryRoot = String(props.values.LIBRARY_ROOT ?? "").trim().length > 0;
   const plexEnabled = Boolean(props.values.ENABLE_PLEX);
+  const jellyfinEnabled = Boolean(props.values.ENABLE_JELLYFIN);
+  const embyEnabled = Boolean(props.values.ENABLE_EMBY);
   const hasPlexLibraryIds = PATH_PLEX_DEFAULT_SECTION_KEYS.every((key) => {
     const raw = props.values[key];
     if (raw === null || raw === undefined || String(raw).trim() === "") return false;
     const n = Number(raw);
     return Number.isFinite(n) && n > 0;
   });
+  const hasJellyfinLibraryIds = PATH_JELLYFIN_DEFAULT_LIBRARY_KEYS.every((key) =>
+    Boolean(String(props.values[key] ?? "").trim()),
+  );
+  const hasEmbyLibraryIds = PATH_EMBY_DEFAULT_LIBRARY_KEYS.every((key) =>
+    Boolean(String(props.values[key] ?? "").trim()),
+  );
   const allSettingsFieldsByKey = useMemo(() => {
     const m = new Map<string, SettingsField>();
     for (const section of props.payload.sections) {
@@ -14955,7 +15273,14 @@ function OnboardingWizard(props: {
     : (() => {
         if (step.key === "welcome" || step.key === "density_search" || step.key === "arr_routing") return true;
         // Folders collects Plex library IDs after Players connects URL/token.
-        if (step.key === "paths") return hasLibraryRoot && (!plexEnabled || hasPlexLibraryIds);
+        if (step.key === "paths") {
+          return (
+            hasLibraryRoot &&
+            (!plexEnabled || hasPlexLibraryIds) &&
+            (!jellyfinEnabled || hasJellyfinLibraryIds) &&
+            (!embyEnabled || hasEmbyLibraryIds)
+          );
+        }
         if (step.key === "media") return hasConfirmedMediaConnection;
         if (step.key === "arr") return hasConfirmedArrConnection;
         return true;
@@ -16035,6 +16360,109 @@ const COLLECTIONS_RECIPES_PATH = "/collections";
 const COLLECTIONS_ORDERING_PATH = "/collections/ordering";
 const POSTERS_PATH = "/posters";
 
+function OverlayRecipeStudioRoute(props: {
+  recipeId: number;
+  fieldValues: FieldValueMap;
+  accentHex: string;
+  themeMode: ThemeMode;
+  onBack: () => void;
+}) {
+  const [recipe, setRecipe] = useState<OverlayRecipe | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [exitOpen, setExitOpen] = useState(false);
+
+  const reload = useCallback(async () => {
+    try {
+      setRecipe(await fetchOverlayRecipe(props.recipeId));
+      setLoadError(null);
+    } catch (e) {
+      setLoadError(e instanceof Error ? e.message : String(e));
+    }
+  }, [props.recipeId]);
+
+  useEffect(() => {
+    void reload();
+  }, [reload]);
+
+  const layoutJson: RecipeStudioLayout = useMemo(() => {
+    const raw = recipe?.layout_json;
+    if (raw && typeof raw === "object" && Array.isArray((raw as RecipeStudioLayout).labels)) {
+      return {
+        labels: (raw as RecipeStudioLayout).labels,
+        grayscale: Boolean((raw as RecipeStudioLayout).grayscale),
+      };
+    }
+    return { labels: [], grayscale: false };
+  }, [recipe?.layout_json]);
+
+  const onSave = useCallback(
+    async (layout: RecipeStudioLayout) => {
+      if (!recipe) return;
+      const updated = await updateOverlayRecipe(recipe, {
+        layout_json: layout as unknown as Record<string, unknown>,
+      });
+      setRecipe(updated);
+    },
+    [recipe],
+  );
+
+  if (loadError) {
+    return (
+      <div className="space-y-3">
+        <button type="button" className="text-sm underline opacity-80" onClick={props.onBack}>
+          ← Overlays
+        </button>
+        <p className="text-red-400">{loadError}</p>
+      </div>
+    );
+  }
+  if (!recipe) {
+    return <p className="text-sm opacity-70">Loading studio…</p>;
+  }
+
+  return (
+    <div className="space-y-4 min-w-0">
+      <div className="flex flex-wrap items-center gap-3">
+        <button type="button" className="text-sm underline opacity-80 hover:opacity-100" onClick={props.onBack}>
+          ← Overlays
+        </button>
+        <h1 className="text-lg font-headline uppercase tracking-widest">Studio · {recipe.name}</h1>
+        <button
+          type="button"
+          className="ml-auto text-sm px-3 py-1.5 rounded-md border border-white/15 hover:bg-white/5"
+          onClick={() => setExitOpen(true)}
+        >
+          Done
+        </button>
+      </div>
+      <PosterArtOverlaysBlock
+        values={props.fieldValues}
+        accentHex={props.accentHex}
+        recipeStudio={{
+          profileKey: recipe.profile_key,
+          layoutJson,
+          onSave,
+        }}
+      />
+      {exitOpen ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4">
+          <div className="w-full max-w-sm rounded-xl border border-white/15 bg-[#171c22] p-5 space-y-3">
+            <p className="text-sm">Return to Overlays. Attach libraries and use Run now from the list.</p>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="text-sm px-3 py-2 opacity-70" onClick={() => setExitOpen(false)}>
+                Keep editing
+              </button>
+              <button type="button" className="text-sm px-4 py-2 rounded-lg border border-white/20" onClick={props.onBack}>
+                Back to recipes
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function getCollectionsSubPage(pathname: string): "recipes" | "ordering" {
   const p = pathname.replace(/\/$/, "") || "/";
   const rest = p.slice("/collections".length) || "/";
@@ -16298,7 +16726,7 @@ function fieldsForWizardStep(stepKey: string, sections: { name: string; fields: 
   if (stepKey === "paths") {
     const pathKeys = [...paths];
     const allKeys = new Set(sections.flatMap((section) => section.fields.map((f) => f.key)));
-    for (const key of PATH_PLEX_DEFAULT_SECTION_KEYS) {
+    for (const key of PATH_DEFAULT_PLACEHOLDER_LIBRARY_KEYS) {
       if (allKeys.has(key) && !pathKeys.includes(key)) pathKeys.push(key);
     }
     return pathKeys;
@@ -16310,7 +16738,7 @@ function fieldsForWizardStep(stepKey: string, sections: { name: string; fields: 
     ];
   }
   if (stepKey === "media") {
-    return [...mediaIntegrations].filter((k) => !isPlexSectionIdField(k));
+    return [...mediaIntegrations].filter((k) => !isPathsPlaceholderLibraryField(k));
   }
   if (stepKey === "look_and_feel") {
     return [...LOOK_AND_FEEL_FIELD_KEYS];

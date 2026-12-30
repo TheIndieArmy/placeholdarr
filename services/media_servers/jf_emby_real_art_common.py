@@ -82,6 +82,7 @@ def build_provider_index(items: list[dict[str, Any]]) -> dict[str, dict[str, Any
             "rating_key": item_id,
             "thumb": thumb,
             "title": str(item.get("Name") or ""),
+            "path": str(item.get("Path") or ""),
         }
         for gk in provider_keys_from_item(item):
             out[gk] = stub
@@ -99,6 +100,7 @@ def unique_items_by_id(index: dict[str, dict[str, Any]]) -> dict[str, dict[str, 
                 "rating_key": iid,
                 "thumb": meta.get("thumb"),
                 "title": meta.get("title"),
+                "path": str(meta.get("path") or ""),
                 "guid_keys": [str(guid_key)],
             }
         else:

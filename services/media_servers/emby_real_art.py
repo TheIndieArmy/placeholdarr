@@ -24,6 +24,92 @@ def _enabled() -> bool:
     return bool(getattr(settings, "emby_enabled", False))
 
 
+def _emby_api_base(base_url: str) -> str:
+    base = str(base_url or "").rstrip("/")
+    if base.endswith("/emby"):
+        return base
+    return f"{base}/emby"
+
+
+def _credentials_configured(*, base_url: str | None = None, token: str | None = None) -> bool:
+    url = str(base_url if base_url is not None else getattr(settings, "EMBY_URL", "") or "").strip()
+    tok = str(token if token is not None else getattr(settings, "EMBY_TOKEN", "") or "").strip()
+    return bool(url and tok)
+
+
+def _libraries_from_virtual_folders(
+    folders: Any,
+    *,
+    placeholder_library_ids: set[str] | None,
+) -> list[dict[str, Any]]:
+    skip_ids = {str(x).strip().lower() for x in (placeholder_library_ids or set()) if str(x).strip()}
+    out: list[dict[str, Any]] = []
+    if not isinstance(folders, list):
+        return out
+    for folder in folders:
+        if not isinstance(folder, dict):
+            continue
+        ctype = str(folder.get("CollectionType") or "").lower()
+        if ctype not in {"movies", "tvshows"}:
+            continue
+        item_id = str(folder.get("ItemId") or "").strip()
+        if not item_id:
+            continue
+        is_placeholder = bool(skip_ids) and item_id.lower() in skip_ids
+        out.append(
+            {
+                "server_type": "emby",
+                "section_id": item_id,
+                "section_type": "movie" if ctype == "movies" else "show",
+                "title": str(folder.get("Name") or ""),
+                "item_count": 0,
+                "is_placeholder_section": is_placeholder,
+            }
+        )
+    return out
+
+
+def list_emby_libraries_for_paths(
+    *,
+    base_url: str | None = None,
+    token: str | None = None,
+    placeholder_library_ids: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """List movie/TV virtual folders for Settings Paths (URL+token only; not ENABLE_EMBY)."""
+    if not _credentials_configured(base_url=base_url, token=token):
+        return [], "Emby URL and API key are required"
+    url = _emby_api_base(str(base_url or getattr(settings, "EMBY_URL", "") or "").strip())
+    tok = str(token if token is not None else getattr(settings, "EMBY_TOKEN", "") or "").strip()
+    sess = requests.Session()
+    sess.headers.update(
+        {
+            "X-Emby-Token": tok,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+    )
+    try:
+        resp = sess.get(f"{url}/Library/VirtualFolders", timeout=20)
+        if resp.status_code == 401:
+            return [], (
+                "Emby rejected the API key (HTTP 401). Confirm the URL points at Emby "
+                "and paste a fresh API key under Media Integrations."
+            )
+        if resp.status_code != 200:
+            logger.debug(
+                f"Emby VirtualFolders for paths returned {resp.status_code}",
+                extra={"emoji_type": "debug"},
+            )
+            return [], f"Emby library list failed (HTTP {resp.status_code})"
+        return (
+            _libraries_from_virtual_folders(resp.json() or [], placeholder_library_ids=placeholder_library_ids),
+            None,
+        )
+    except Exception as exc:
+        logger.debug(f"Emby VirtualFolders for paths failed: {exc}", extra={"emoji_type": "debug"})
+        return [], "Could not reach Emby to list libraries"
+
+
 def emby_primary_image_url(item_id: str, tag: str) -> str:
     base = str(getattr(settings, "EMBY_URL", "") or "").rstrip("/")
     iid = str(item_id or "").strip()
@@ -44,8 +130,7 @@ def emby_primary_image_url(item_id: str, tag: str) -> str:
     return url
 
 
-def list_selectable_emby_libraries(*, placeholder_roots: set[str] | None = None) -> list[dict[str, Any]]:
-    skip_roots = {str(p).rstrip("/").lower() for p in (placeholder_roots or set()) if str(p).strip()}
+def list_selectable_emby_libraries(*, placeholder_library_ids: set[str] | None = None) -> list[dict[str, Any]]:
     if not _enabled():
         return []
     sess = _session()
@@ -57,35 +142,7 @@ def list_selectable_emby_libraries(*, placeholder_roots: set[str] | None = None)
     except Exception as exc:
         logger.debug(f"Emby VirtualFolders failed: {exc}", extra={"emoji_type": "debug"})
         return []
-    out: list[dict[str, Any]] = []
-    for folder in folders:
-        if not isinstance(folder, dict):
-            continue
-        ctype = str(folder.get("CollectionType") or "").lower()
-        if ctype not in {"movies", "tvshows"}:
-            continue
-        item_id = str(folder.get("ItemId") or "").strip()
-        if not item_id:
-            continue
-        paths = folder.get("Locations") or []
-        is_placeholder = False
-        if skip_roots and isinstance(paths, list):
-            for loc in paths:
-                norm = str(loc or "").rstrip("/").lower()
-                if norm and any(norm.startswith(r) or r.startswith(norm) for r in skip_roots):
-                    is_placeholder = True
-                    break
-        out.append(
-            {
-                "server_type": "emby",
-                "section_id": item_id,
-                "section_type": "movie" if ctype == "movies" else "show",
-                "title": str(folder.get("Name") or ""),
-                "item_count": 0,
-                "is_placeholder_section": is_placeholder,
-            }
-        )
-    return out
+    return _libraries_from_virtual_folders(folders, placeholder_library_ids=placeholder_library_ids)
 
 
 def emby_section_provider_index(parent_id: str, *, section_type: str) -> dict[str, dict[str, Any]]:
@@ -179,7 +236,7 @@ def upload_emby_poster_jpeg(item_id: str, jpeg_bytes: bytes) -> bool:
         return False
     url = _build_url(f"Items/{iid}/Images/Primary")
     token = str(getattr(settings, "EMBY_TOKEN", "") or "").strip()
-    # Emby decodes the request body as Base-64 (unlike Jellyfin raw binary upload).
+    # Emby decodes the request body as Base-64 (Jellyfin uses the same encoding).
     body = base64.b64encode(jpeg_bytes)
     headers = {
         "X-Emby-Token": token,

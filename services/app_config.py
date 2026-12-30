@@ -505,8 +505,7 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
                 "label": "Default Plex Movies library",
                 "description": (
                     "Plex section ID for the default Movies destination (Library Root / movies). Required when Plex is "
-                    "enabled; ignored for Jellyfin/Emby (they refresh by folder path). Mapped destinations can pick a "
-                    "different library."
+                    "enabled. Mapped destinations can pick a different library."
                 ),
                 "type": "int",
                 "required": False,
@@ -520,12 +519,68 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
                 "section": "Paths",
                 "label": "Default Plex TV library",
                 "description": (
-                    "Plex section ID for the default TV destination (Library Root / tv). Required when Plex is enabled; "
-                    "ignored for Jellyfin/Emby (they refresh by folder path). Mapped destinations can pick a different library."
+                    "Plex section ID for the default TV destination (Library Root / tv). Required when Plex is enabled. "
+                    "Mapped destinations can pick a different library."
                 ),
                 "type": "int",
                 "required": False,
                 "min": 1,
+                "restart_required": False,
+            },
+        ),
+        (
+            "JELLYFIN_MOVIE_LIBRARY_ID",
+            {
+                "section": "Paths",
+                "label": "Default Jellyfin Movies library",
+                "description": (
+                    "Jellyfin virtual library ItemId for the default Movies destination (Library Root / movies). "
+                    "Required when Jellyfin is enabled. Mapped destinations can pick a different library."
+                ),
+                "type": "string",
+                "required": False,
+                "restart_required": False,
+            },
+        ),
+        (
+            "JELLYFIN_TV_LIBRARY_ID",
+            {
+                "section": "Paths",
+                "label": "Default Jellyfin TV library",
+                "description": (
+                    "Jellyfin virtual library ItemId for the default TV destination (Library Root / tv). "
+                    "Required when Jellyfin is enabled. Mapped destinations can pick a different library."
+                ),
+                "type": "string",
+                "required": False,
+                "restart_required": False,
+            },
+        ),
+        (
+            "EMBY_MOVIE_LIBRARY_ID",
+            {
+                "section": "Paths",
+                "label": "Default Emby Movies library",
+                "description": (
+                    "Emby virtual library ItemId for the default Movies destination (Library Root / movies). "
+                    "Required when Emby is enabled. Mapped destinations can pick a different library."
+                ),
+                "type": "string",
+                "required": False,
+                "restart_required": False,
+            },
+        ),
+        (
+            "EMBY_TV_LIBRARY_ID",
+            {
+                "section": "Paths",
+                "label": "Default Emby TV library",
+                "description": (
+                    "Emby virtual library ItemId for the default TV destination (Library Root / tv). "
+                    "Required when Emby is enabled. Mapped destinations can pick a different library."
+                ),
+                "type": "string",
+                "required": False,
                 "restart_required": False,
             },
         ),
@@ -535,9 +590,9 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
                 "section": "Paths",
                 "label": "Library destinations",
                 "description": (
-                    "Optional map of Arr root folders to Placeholdarr destination folders and Plex libraries. "
-                    "Unmapped roots keep the default destinations from Library Root (movies/tv) and the Plex libraries "
-                    "above. Jellyfin and Emby do not need library IDs; they refresh by path. "
+                    "Optional map of Arr root folders to Placeholdarr destination folders and media-server libraries "
+                    "(Plex section IDs; Jellyfin/Emby library ItemIds per row). Unmapped roots keep the default "
+                    "destinations from Library Root (movies/tv) and the default libraries above. "
                     "Changing destinations rematerializes placeholders (Apply now or next full sync)."
                 ),
                 "type": "string",
@@ -643,6 +698,20 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
                 ),
                 "type": "task_schedule",
                 "default_task": "collections_sync",
+                "restart_required": False,
+            },
+        ),
+        (
+            "OVERLAYS_SYNC_SCHEDULE",
+            {
+                "section": "Library sync",
+                "label": "Overlay sync schedule",
+                "description": (
+                    "When to run enabled overlays that have libraries attached. "
+                    "Run now is always available from Posters → Overlays."
+                ),
+                "type": "task_schedule",
+                "default_task": "overlays_sync",
                 "restart_required": False,
             },
         ),
@@ -3451,6 +3520,13 @@ def save_settings(
                         validated[key] = _validate_value(key, raw_value)
                 elif key in {"PLEX_MOVIE_SECTION_ID", "PLEX_TV_SECTION_ID"} and _is_blank(raw_value):
                     validated[key] = None
+                elif key in {
+                    "JELLYFIN_MOVIE_LIBRARY_ID",
+                    "JELLYFIN_TV_LIBRARY_ID",
+                    "EMBY_MOVIE_LIBRARY_ID",
+                    "EMBY_TV_LIBRARY_ID",
+                } and _is_blank(raw_value):
+                    validated[key] = None
                 else:
                     validated[key] = _validate_value(key, raw_value)
             except Exception as exc:
@@ -3534,6 +3610,50 @@ def save_settings(
                         errors[section_key] = "must be a positive integer"
                 except Exception:
                     errors[section_key] = "must be a positive integer"
+
+        enable_jellyfin = bool(validated.get("ENABLE_JELLYFIN", getattr(settings, "ENABLE_JELLYFIN", False)))
+        if enable_jellyfin:
+            jf_required = {
+                "JELLYFIN_URL": "is required when Jellyfin is enabled",
+                "JELLYFIN_TOKEN": "is required when Jellyfin is enabled",
+            }
+            ctx = context if isinstance(context, dict) else {}
+            step_key = str(ctx.get("stepKey") or "").strip().lower()
+            touching_jf_libraries = any(
+                not _is_blank(values.get(key))
+                for key in ("JELLYFIN_MOVIE_LIBRARY_ID", "JELLYFIN_TV_LIBRARY_ID")
+                if key in values
+            )
+            require_jf_libraries = step_key == "paths" or touching_jf_libraries
+            if require_jf_libraries:
+                jf_required["JELLYFIN_MOVIE_LIBRARY_ID"] = "is required when Jellyfin is enabled"
+                jf_required["JELLYFIN_TV_LIBRARY_ID"] = "is required when Jellyfin is enabled"
+            for required_key, message in jf_required.items():
+                value = validated.get(required_key, getattr(settings, required_key, None))
+                if _is_blank(value):
+                    errors[required_key] = message
+
+        enable_emby = bool(validated.get("ENABLE_EMBY", getattr(settings, "ENABLE_EMBY", False)))
+        if enable_emby:
+            emby_required = {
+                "EMBY_URL": "is required when Emby is enabled",
+                "EMBY_TOKEN": "is required when Emby is enabled",
+            }
+            ctx = context if isinstance(context, dict) else {}
+            step_key = str(ctx.get("stepKey") or "").strip().lower()
+            touching_emby_libraries = any(
+                not _is_blank(values.get(key))
+                for key in ("EMBY_MOVIE_LIBRARY_ID", "EMBY_TV_LIBRARY_ID")
+                if key in values
+            )
+            require_emby_libraries = step_key == "paths" or touching_emby_libraries
+            if require_emby_libraries:
+                emby_required["EMBY_MOVIE_LIBRARY_ID"] = "is required when Emby is enabled"
+                emby_required["EMBY_TV_LIBRARY_ID"] = "is required when Emby is enabled"
+            for required_key, message in emby_required.items():
+                value = validated.get(required_key, getattr(settings, required_key, None))
+                if _is_blank(value):
+                    errors[required_key] = message
 
         def _setting_value_changed(key: str) -> bool:
             """Compare with normalized types so bool false is not treated as blank."""
@@ -3835,6 +3955,7 @@ def save_settings(
             "FULL_SYNC_SCHEDULE",
             "LITE_SYNC_SCHEDULE",
             "COLLECTIONS_SYNC_SCHEDULE",
+            "OVERLAYS_SYNC_SCHEDULE",
             "CALENDAR_SYNC_SCHEDULE",
         }
         schedule_keys_changed: set[str] = set()
@@ -3972,6 +4093,7 @@ def save_settings(
                     "FULL_SYNC_SCHEDULE": "full_sync",
                     "LITE_SYNC_SCHEDULE": "lite_sync",
                     "COLLECTIONS_SYNC_SCHEDULE": "collections_sync",
+                    "OVERLAYS_SYNC_SCHEDULE": "overlays_sync",
                     "CALENDAR_SYNC_SCHEDULE": "calendar_sync",
                 }
                 # Rebuild jobs; clear persisted next-run only for schedules

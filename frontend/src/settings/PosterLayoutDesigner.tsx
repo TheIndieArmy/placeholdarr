@@ -1733,9 +1733,22 @@ function EditorHeightLock(props: {
   );
 }
 
+export type RecipeStudioLayout = {
+  labels: PosterLayoutLabel[];
+  grayscale: boolean;
+};
+
 type Props = {
   accentHex: string;
   compact?: boolean;
+  /** Recipe Studio: lock to one profile; save updates the recipe only (no global apply modal). */
+  recipeStudio?: {
+    profileKey: string;
+    layoutJson: RecipeStudioLayout;
+    onSave: (layout: RecipeStudioLayout) => Promise<void>;
+  };
+  /** Layout JSON import/export lives on the Posters overlay list; hide in Studio. */
+  hidePortability?: boolean;
   /** Notify parent so the sticky preview can follow the active draft. */
   onPreviewChange?: (state: {
     profileKey: string;
@@ -1863,6 +1876,10 @@ export default function PosterLayoutDesigner(props: Props) {
   const [previewArtError, setPreviewArtError] = useState<string | null>(null);
 
   const activeKey = profileKey(kind, availability, variant);
+  const studioLocked = Boolean(props.recipeStudio);
+  const studioProfileKey = props.recipeStudio?.profileKey ?? "";
+  const hidePortability = props.hidePortability ?? true;
+  const recipeSeededRef = useRef(false);
 
   const reload = useCallback(async () => {
     const data = await fetchJson<PosterLayoutCatalog>("/api/settings/poster-layouts");
@@ -1880,6 +1897,29 @@ export default function PosterLayoutDesigner(props: Props) {
       cancelled = true;
     };
   }, [reload]);
+
+  useEffect(() => {
+    if (!props.recipeStudio || !draft || recipeSeededRef.current) return;
+    const parsed = parseLayoutProfileKey(props.recipeStudio.profileKey);
+    if (parsed) {
+      setKind(parsed.kind);
+      setAvailability(parsed.availability);
+      setVariant(parsed.variant);
+    }
+    const key = props.recipeStudio.profileKey;
+    const seededProf = cloneProfiles({
+      [key]: {
+        labels: props.recipeStudio.layoutJson.labels,
+        grayscale: props.recipeStudio.layoutJson.grayscale,
+      },
+    });
+    setDraft((prev) => (prev ? { ...prev, [key]: seededProf[key] } : prev));
+    recipeSeededRef.current = true;
+  }, [props.recipeStudio, draft]);
+
+  useEffect(() => {
+    recipeSeededRef.current = false;
+  }, [props.recipeStudio?.profileKey, props.recipeStudio?.layoutJson]);
 
   const labels = draft?.[activeKey]?.labels || [];
   const profileGrayscale = Boolean(draft?.[activeKey]?.grayscale);
@@ -1960,9 +2000,19 @@ export default function PosterLayoutDesigner(props: Props) {
   }, [exportMenuOpen]);
 
   const dirty = useMemo(() => {
-    if (!catalog || !draft) return false;
+    if (!draft) return false;
+    if (props.recipeStudio) {
+      const key = props.recipeStudio.profileKey;
+      const cur = draft[key];
+      const baseline = {
+        labels: props.recipeStudio.layoutJson.labels,
+        grayscale: props.recipeStudio.layoutJson.grayscale,
+      };
+      return JSON.stringify(cur) !== JSON.stringify(baseline);
+    }
+    if (!catalog) return false;
     return JSON.stringify(draft) !== JSON.stringify(catalog.profiles);
-  }, [catalog, draft]);
+  }, [catalog, draft, props.recipeStudio]);
 
   useEffect(() => {
     const first = placeOptions.includes(placeToken) ? placeToken : placeOptions[0] || "Custom";
@@ -2236,12 +2286,26 @@ export default function PosterLayoutDesigner(props: Props) {
   }, [previewArtControls]);
 
   const discardUnsavedProfile = useCallback(() => {
+    if (props.recipeStudio && draft) {
+      const key = props.recipeStudio.profileKey;
+      const seededProf = cloneProfiles({
+        [key]: {
+          labels: props.recipeStudio.layoutJson.labels,
+          grayscale: props.recipeStudio.layoutJson.grayscale,
+        },
+      });
+      setDraft((prev) => (prev ? { ...prev, [key]: seededProf[key] } : prev));
+      setSelectedId(null);
+      setSaveError(null);
+      setSaveMsg("Discarded unsaved edits.");
+      return;
+    }
     if (!catalog) return;
     setDraft(cloneProfiles(catalog.profiles || {}));
     setSelectedId(null);
     setSaveError(null);
     setSaveMsg("Discarded unsaved edits. Layout restored to the last saved version.");
-  }, [catalog]);
+  }, [catalog, draft, props.recipeStudio]);
 
   const runPreviewBake = useCallback(async () => {
     if (!draft) return;
@@ -2325,11 +2389,11 @@ export default function PosterLayoutDesigner(props: Props) {
         <button
           type="button"
           disabled={!dirty || busy}
-          onClick={() => setApplyOpen(true)}
+          onClick={() => (studioLocked ? void persistRecipeStudio() : setApplyOpen(true))}
           className={`px-4 py-2 rounded-lg text-[13px] font-headline uppercase tracking-wider ${FG_ON_ACCENT_TEXT_CLASS} disabled:opacity-40`}
           style={accentFilledStyle(props.accentHex)}
         >
-          {busy ? "Saving…" : "Save layouts"}
+          {busy ? "Saving…" : studioLocked ? "Save design" : "Save layouts"}
         </button>
       </>
     ),
@@ -2343,6 +2407,7 @@ export default function PosterLayoutDesigner(props: Props) {
       runPreviewBake,
       saveError,
       saveMsg,
+      studioLocked,
     ],
   );
 
@@ -2536,6 +2601,27 @@ export default function PosterLayoutDesigner(props: Props) {
   function removeLabel(id: string) {
     updateActiveLabels(labels.filter((l) => l.id !== id));
     if (selectedId === id) setSelectedId(null);
+  }
+
+  async function persistRecipeStudio() {
+    if (!draft || !props.recipeStudio) return;
+    const key = props.recipeStudio.profileKey;
+    const profile = draft[key];
+    if (!profile) return;
+    setBusy(true);
+    setSaveError(null);
+    setSaveMsg(null);
+    try {
+      await props.recipeStudio.onSave({
+        labels: profile.labels,
+        grayscale: Boolean(profile.grayscale),
+      });
+      setSaveMsg("Recipe design saved.");
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function persist(scope: ApplyScope) {
@@ -2842,16 +2928,22 @@ export default function PosterLayoutDesigner(props: Props) {
   return (
     <div className="space-y-4 min-w-0 overflow-x-clip">
       <p className="ui-field-description leading-relaxed">
-        Design placeholder and real Plex overlays. Placeholders use Released and Coming Soon; Real libraries use
-        Released only.
+        {studioLocked
+          ? "Edit this overlay layout only. Saving updates the overlay; use Run now from the Overlays list when you are ready to apply."
+          : "Design placeholder and real Plex overlays. Placeholders use Released and Coming Soon; Real libraries use Released only."}
       </p>
 
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+      {studioLocked ? (
+        <p className="text-[12px] font-mono text-slate-500">{studioProfileKey}</p>
+      ) : null}
+
+      <div className={`flex flex-wrap items-center gap-x-3 gap-y-2 ${studioLocked ? "opacity-50 pointer-events-none" : ""}`}>
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           {MEDIA_TABS.map((tab) => (
             <button
               key={tab.kind}
               type="button"
+              disabled={studioLocked}
               onClick={() => {
                 setKind(tab.kind);
                 setSelectedId(null);
@@ -2950,58 +3042,62 @@ export default function PosterLayoutDesigner(props: Props) {
           })}
         </div>
         <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-          <div className="relative" ref={exportMenuRef}>
-            <button
-              type="button"
-              disabled={busy || !draft}
-              title="Download layout JSON to share or back up"
-              onClick={() => {
-                setCopyMenuOpen(false);
-                setExportMenuOpen((open) => !open);
-              }}
-              className="px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border border-[#424753]/40 text-slate-400 hover:text-slate-200 disabled:opacity-40"
-            >
-              Export
-            </button>
-            {exportMenuOpen ? (
-              <div className="absolute right-0 top-full z-30 mt-1 min-w-[12rem] rounded-lg border border-[#424753]/40 bg-[#171c22] py-1 shadow-lg shadow-black/30">
+          {!hidePortability ? (
+            <>
+              <div className="relative" ref={exportMenuRef}>
                 <button
                   type="button"
-                  onClick={() => exportLayouts("single")}
-                  className="block w-full px-3 py-1.5 text-left text-[13px] text-slate-300 hover:bg-white/5 hover:text-slate-100"
+                  disabled={busy || !draft}
+                  title="Download layout JSON to share or back up"
+                  onClick={() => {
+                    setCopyMenuOpen(false);
+                    setExportMenuOpen((open) => !open);
+                  }}
+                  className="px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border border-[#424753]/40 text-slate-400 hover:text-slate-200 disabled:opacity-40"
                 >
-                  Current layout
+                  Export
                 </button>
-                <button
-                  type="button"
-                  onClick={() => exportLayouts("all")}
-                  className="block w-full px-3 py-1.5 text-left text-[13px] text-slate-300 hover:bg-white/5 hover:text-slate-100"
-                >
-                  All layouts
-                </button>
+                {exportMenuOpen ? (
+                  <div className="absolute right-0 top-full z-30 mt-1 min-w-[12rem] rounded-lg border border-[#424753]/40 bg-[#171c22] py-1 shadow-lg shadow-black/30">
+                    <button
+                      type="button"
+                      onClick={() => exportLayouts("single")}
+                      className="block w-full px-3 py-1.5 text-left text-[13px] text-slate-300 hover:bg-white/5 hover:text-slate-100"
+                    >
+                      Current layout
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => exportLayouts("all")}
+                      className="block w-full px-3 py-1.5 text-left text-[13px] text-slate-300 hover:bg-white/5 hover:text-slate-100"
+                    >
+                      All layouts
+                    </button>
+                  </div>
+                ) : null}
               </div>
-            ) : null}
-          </div>
-          <button
-            type="button"
-            disabled={busy || !draft}
-            title="Import a Placeholdarr layout JSON file"
-            onClick={() => {
-              setCopyMenuOpen(false);
-              setExportMenuOpen(false);
-              importFileRef.current?.click();
-            }}
-            className="px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border border-[#424753]/40 text-slate-400 hover:text-slate-200 disabled:opacity-40"
-          >
-            Import
-          </button>
-          <input
-            ref={importFileRef}
-            type="file"
-            accept="application/json,.json"
-            className="hidden"
-            onChange={(e) => void onImportFileSelected(e.target.files?.[0] || null)}
-          />
+              <button
+                type="button"
+                disabled={busy || !draft}
+                title="Import a Placeholdarr layout JSON file"
+                onClick={() => {
+                  setCopyMenuOpen(false);
+                  setExportMenuOpen(false);
+                  importFileRef.current?.click();
+                }}
+                className="px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border border-[#424753]/40 text-slate-400 hover:text-slate-200 disabled:opacity-40"
+              >
+                Import
+              </button>
+              <input
+                ref={importFileRef}
+                type="file"
+                accept="application/json,.json"
+                className="hidden"
+                onChange={(e) => void onImportFileSelected(e.target.files?.[0] || null)}
+              />
+            </>
+          ) : null}
           <div className="relative" ref={copyMenuRef}>
             <button
               type="button"

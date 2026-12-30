@@ -177,6 +177,10 @@ class Settings(BaseSettings):
     PLEX_TOKEN: Optional[str] = None
     PLEX_MOVIE_SECTION_ID: Optional[int] = None
     PLEX_TV_SECTION_ID: Optional[int] = None
+    JELLYFIN_MOVIE_LIBRARY_ID: Optional[str] = None
+    JELLYFIN_TV_LIBRARY_ID: Optional[str] = None
+    EMBY_MOVIE_LIBRARY_ID: Optional[str] = None
+    EMBY_TV_LIBRARY_ID: Optional[str] = None
     # Optional plex.tv account token for watchlist APIs (falls back to PLEX_TOKEN).
     PLEX_WATCHLIST_TOKEN: Optional[str] = None
     PLEX_OAUTH_CLIENT_ID: Optional[str] = None
@@ -268,6 +272,7 @@ class Settings(BaseSettings):
     FULL_SYNC_SCHEDULE: Optional[dict] = None
     LITE_SYNC_SCHEDULE: Optional[dict] = None
     COLLECTIONS_SYNC_SCHEDULE: Optional[dict] = None
+    OVERLAYS_SYNC_SCHEDULE: Optional[dict] = None
     CALENDAR_SYNC_SCHEDULE: Optional[dict] = None
     # Dashboard clock display for schedules / next-run (values still stored as HH:MM).
     UI_CLOCK_FORMAT: str = "12h"

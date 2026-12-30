@@ -27,6 +27,7 @@ _KNOWN_TASK_KEYS = (
     "calendar_sync",
     "calendar_only",
     "collections_sync",
+    "overlays_sync",
     "watchlist_sync",
     "placeholder_refresh",
     "art_refresh",

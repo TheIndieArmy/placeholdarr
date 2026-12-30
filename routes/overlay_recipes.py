@@ -1,0 +1,183 @@
+"""Overlay recipe CRUD, library attachments, and manual runs."""
+
+from __future__ import annotations
+
+import threading
+from typing import Any
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from core.logger import logger
+from services.overlay_recipes import (
+    attach_libraries,
+    create_recipe,
+    delete_recipe,
+    detach_library,
+    get_recipe,
+    list_attachable_libraries,
+    list_recipes,
+    revert_overlay_recipe,
+    run_overlay_recipe,
+    sync_recipe_layout_to_legacy_doc,
+    update_recipe,
+)
+from services.postgres.models import OverlayRecipe
+from services.postgres.db import session_scope
+
+router = APIRouter()
+
+
+class RecipePayload(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    enabled: bool = True
+    lane: str = "placeholder"
+    media_type: str = "movie"
+    variant: str = "default"
+    layout_json: dict[str, Any] = Field(default_factory=dict)
+    overlay_scope: str = "arr_catalog"
+    overwrite_manual: bool = False
+    include_seasons: bool = False
+
+
+class AttachPayload(BaseModel):
+    libraries: list[dict[str, Any]] = Field(default_factory=list)
+    replace: bool = True
+
+
+@router.get("/api/overlay-recipes")
+async def get_overlay_recipes(lane: str | None = None):
+    return {"ok": True, "recipes": list_recipes(lane=lane)}
+
+
+@router.post("/api/overlay-recipes")
+async def post_overlay_recipe(body: RecipePayload):
+    payload = body.model_dump()
+    try:
+        recipe = create_recipe(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "recipe": recipe}
+
+
+@router.post("/api/overlay-recipes/export")
+async def post_export_overlays(body: dict):
+    ids = body.get("ids") if isinstance(body, dict) else None
+    if not isinstance(ids, list) or not ids:
+        raise HTTPException(status_code=400, detail="Select at least one overlay to export")
+    try:
+        from services.overlay_recipes import build_overlay_export_bundle
+
+        return build_overlay_export_bundle([int(x) for x in ids])
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/api/overlay-recipes/import")
+async def post_import_overlays(body: dict):
+    payload = body.get("payload") if isinstance(body, dict) else body
+    try:
+        from services.overlay_recipes import import_overlay_bundle
+
+        return import_overlay_bundle(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/api/overlay-recipes/{recipe_id}")
+async def get_overlay_recipe(recipe_id: int):
+    row = get_recipe(recipe_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Overlay recipe {recipe_id} not found")
+    recipes = [r for r in list_recipes() if int(r["id"]) == int(recipe_id)]
+    if not recipes:
+        raise HTTPException(status_code=404, detail=f"Overlay recipe {recipe_id} not found")
+    return {"ok": True, "recipe": recipes[0]}
+
+
+@router.put("/api/overlay-recipes/{recipe_id}")
+async def put_overlay_recipe(recipe_id: int, body: RecipePayload):
+    try:
+        recipe = update_recipe(recipe_id, body.model_dump())
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    with session_scope() as session:
+        row = session.query(OverlayRecipe).filter(OverlayRecipe.id == int(recipe_id)).first()
+        if row is not None:
+            sync_recipe_layout_to_legacy_doc(row)
+    return {"ok": True, "recipe": recipe}
+
+
+@router.delete("/api/overlay-recipes/{recipe_id}")
+async def delete_overlay_recipe_route(recipe_id: int):
+    if not delete_recipe(recipe_id):
+        raise HTTPException(status_code=404, detail=f"Overlay recipe {recipe_id} not found")
+    return {"ok": True}
+
+
+@router.get("/api/overlay-recipes/{recipe_id}/attachable-libraries")
+async def get_attachable_libraries(recipe_id: int):
+    try:
+        libs = list_attachable_libraries(recipe_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "libraries": libs}
+
+
+@router.post("/api/overlay-recipes/{recipe_id}/attach")
+async def post_attach_libraries(recipe_id: int, body: AttachPayload):
+    try:
+        recipe = attach_libraries(recipe_id, body.libraries, replace=body.replace)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "recipe": recipe}
+
+
+@router.post("/api/overlay-recipes/detach")
+async def post_detach_library(server_type: str, section_id: str):
+    if not detach_library(server_type, section_id):
+        raise HTTPException(status_code=404, detail="No attachment for that library")
+    return {"ok": True}
+
+
+@router.post("/api/overlay-recipes/{recipe_id}/run")
+async def post_run_overlay_recipe(recipe_id: int):
+    with session_scope() as session:
+        row = session.query(OverlayRecipe).filter(OverlayRecipe.id == int(recipe_id)).first()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Overlay recipe {recipe_id} not found")
+        name = str(row.name)
+
+    def _runner() -> None:
+        from services.postgres.db import bind_worker_pool_role
+
+        bind_worker_pool_role()
+        try:
+            run_overlay_recipe(recipe_id, trigger="manual")
+        except Exception as exc:
+            logger.error(
+                f"Manual overlay recipe run failed id={recipe_id}: {exc}",
+                extra={"emoji_type": "error"},
+            )
+
+    threading.Thread(target=_runner, name=f"overlay-recipe-{recipe_id}", daemon=True).start()
+    return {"ok": True, "recipe_id": recipe_id, "message": f"Running overlay recipe {name!r}"}
+
+
+@router.post("/api/overlay-recipes/{recipe_id}/revert")
+async def post_revert_overlay_recipe(recipe_id: int):
+    with session_scope() as session:
+        row = session.query(OverlayRecipe).filter(OverlayRecipe.id == int(recipe_id)).first()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Overlay recipe {recipe_id} not found")
+    try:
+        out = revert_overlay_recipe(recipe_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return out
