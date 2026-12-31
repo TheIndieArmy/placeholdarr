@@ -928,6 +928,31 @@ def fetch_tv_poster_url(tmdb_id: int) -> tuple[str | None, str]:
     return poster_image_url(data.get("poster_path")), title
 
 
+def fetch_tv_episode_still_for_episode(
+    tmdb_id: int,
+    season_number: int,
+    episode_number: int,
+    *,
+    image_size: str = "w780",
+) -> str | None:
+    """Still image URL for a specific TV episode (TMDB catalog fallback)."""
+    try:
+        tid = int(tmdb_id)
+        sn = int(season_number)
+        en = int(episode_number)
+    except (TypeError, ValueError):
+        return None
+    if tid <= 0 or sn < 0 or en <= 0:
+        return None
+    try:
+        data = _request(f"/tv/{tid}/season/{sn}/episode/{en}")
+    except TmdbError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    return poster_image_url(data.get("still_path"), size=image_size)
+
+
 def fetch_tv_episode_still_url(tmdb_id: int) -> tuple[str | None, str]:
     """Return an episode still for a TV show TMDB id (prefers season 1 stills)."""
     tid = int(tmdb_id)

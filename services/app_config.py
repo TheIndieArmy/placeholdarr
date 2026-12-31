@@ -72,6 +72,7 @@ ART_BACKFILL_SETTING_KEYS = frozenset(
         "PLACEHOLDER_POSTER_COMING_SOON_BANNER",
         "PLACEHOLDER_POSTER_LAYOUTS",
         "PLACEHOLDER_LAYOUT_LOCALE",
+        "POSTER_PRIMARY_SOURCE",
         "ENABLE_PREFERRED_POSTER_LANGUAGE",
         "PREFERRED_POSTER_LANGUAGE",
         "PREFER_ORIGINAL_POSTER_LANGUAGE",
@@ -1512,11 +1513,27 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
             },
         ),
         (
+            "POSTER_PRIMARY_SOURCE",
+            {
+                "section": "Posters",
+                "label": "Primary poster source",
+                "description": "",
+                "type": "choice",
+                "restart_required": False,
+                "default": "arr",
+                "options": [
+                    {"value": "arr", "label": "Radarr / Sonarr"},
+                    {"value": "tmdb", "label": "TMDB (language)"},
+                    {"value": "player", "label": "Media server"},
+                ],
+            },
+        ),
+        (
             "ENABLE_PREFERRED_POSTER_LANGUAGE",
             {
                 "section": "Posters",
                 "label": "Fetch from TMDB",
-                "description": "",
+                "description": "Legacy mirror of primary source; synced automatically.",
                 "type": "bool",
                 "restart_required": False,
                 "default": False,
@@ -1531,7 +1548,6 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
                 "type": "bool",
                 "restart_required": False,
                 "default": False,
-                "depends_on": "ENABLE_PREFERRED_POSTER_LANGUAGE",
                 "nested": True,
             },
         ),
@@ -1545,7 +1561,6 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
                 "restart_required": False,
                 "default": "en",
                 "options": list(_POSTER_LANGUAGE_OPTIONS),
-                "depends_on": "ENABLE_PREFERRED_POSTER_LANGUAGE",
                 "nested": True,
             },
         ),
@@ -3235,6 +3250,55 @@ def migrate_watchlist_arr_targets_from_legacy(session=None) -> dict[str, Any]:
             session.close()
 
 
+def migrate_poster_primary_source(session=None) -> dict[str, Any]:
+    """Ensure POSTER_PRIMARY_SOURCE exists; migrate from legacy Fetch-from-TMDB bool."""
+    owns_session = session is None
+    session = session or get_session()
+    wrote: list[str] = []
+    try:
+        row = _get_row(session, "POSTER_PRIMARY_SOURCE")
+        if row is None or _is_blank(row.value):
+            legacy = _get_row(session, "ENABLE_PREFERRED_POSTER_LANGUAGE")
+            legacy_on = False
+            if legacy is not None and legacy.value is not None:
+                legacy_on = str(legacy.value).strip().lower() in {"1", "true", "yes", "on"}
+            primary = "tmdb" if legacy_on else "arr"
+            _upsert_string_config(session, "POSTER_PRIMARY_SOURCE", primary)
+            wrote.append("POSTER_PRIMARY_SOURCE")
+
+        primary_row = _get_row(session, "POSTER_PRIMARY_SOURCE")
+        primary_val = str(getattr(primary_row, "value", None) or "arr").strip().lower()
+        if primary_val not in {"arr", "tmdb", "player"}:
+            primary_val = "arr"
+            _upsert_string_config(session, "POSTER_PRIMARY_SOURCE", primary_val)
+            wrote.append("POSTER_PRIMARY_SOURCE")
+
+        sync_bool = primary_val == "tmdb"
+        enable_row = _get_row(session, "ENABLE_PREFERRED_POSTER_LANGUAGE")
+        enable_on = (
+            str(enable_row.value).strip().lower() in {"1", "true", "yes", "on"}
+            if enable_row is not None and enable_row.value is not None
+            else False
+        )
+        if enable_on != sync_bool:
+            _upsert_bool_config(session, "ENABLE_PREFERRED_POSTER_LANGUAGE", sync_bool)
+            wrote.append("ENABLE_PREFERRED_POSTER_LANGUAGE")
+
+        if wrote:
+            session.commit()
+        return {"ok": True, "wrote": wrote}
+    except Exception as exc:
+        session.rollback()
+        logger.warning(
+            f"Poster primary source migration failed: {exc}",
+            extra={"emoji_type": "warning"},
+        )
+        return {"ok": False, "wrote": wrote, "error": str(exc)}
+    finally:
+        if owns_session:
+            session.close()
+
+
 def migrate_poster_overlay_layers(session=None) -> dict[str, Any]:
     """Map legacy exclusive overlay mode (+ New Ep. toggle) onto layered settings."""
     owns_session = session is None
@@ -3314,6 +3378,7 @@ def apply_persisted_settings(session=None) -> dict[str, Any]:
         migrate_playback_filters_to_dest_lists()
         migrate_play_also_instances_from_legacy()
         migrate_poster_overlay_layers()
+        migrate_poster_primary_source(session)
         migrate_watchlist_arr_targets_from_legacy()
         try:
             from services.task_schedule import migrate_interval_hours_to_schedules
@@ -3531,6 +3596,14 @@ def save_settings(
                     validated[key] = _validate_value(key, raw_value)
             except Exception as exc:
                 errors[key] = str(exc)
+
+        if "POSTER_PRIMARY_SOURCE" in validated:
+            primary = str(validated.get("POSTER_PRIMARY_SOURCE") or "arr").strip().lower()
+            if primary not in {"arr", "tmdb", "player"}:
+                errors["POSTER_PRIMARY_SOURCE"] = "must be one of: arr, tmdb, player"
+            else:
+                validated["POSTER_PRIMARY_SOURCE"] = primary
+                validated["ENABLE_PREFERRED_POSTER_LANGUAGE"] = primary == "tmdb"
 
         # Default destinations: derive movie/tv folders from LIBRARY_ROOT.
         if "LIBRARY_ROOT" in validated:
@@ -4120,6 +4193,7 @@ def save_settings(
         art_backfill_summary: dict[str, Any] | None = None
         language_poster_cleanup_needed = bool(
             {
+                "POSTER_PRIMARY_SOURCE",
                 "ENABLE_PREFERRED_POSTER_LANGUAGE",
                 "PREFERRED_POSTER_LANGUAGE",
                 "PREFER_ORIGINAL_POSTER_LANGUAGE",
@@ -4165,6 +4239,7 @@ def save_settings(
             # Poster language must apply to existing placeholders too; never leave them on a stale language.
             language_keys_changed = bool(
                 {
+                    "POSTER_PRIMARY_SOURCE",
                     "ENABLE_PREFERRED_POSTER_LANGUAGE",
                     "PREFERRED_POSTER_LANGUAGE",
                     "PREFER_ORIGINAL_POSTER_LANGUAGE",

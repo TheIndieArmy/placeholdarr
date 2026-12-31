@@ -363,11 +363,15 @@ async def tasks_run(body: TaskRunRequest):
                 elif key == "calendar_sync":
                     run_calendar_only_maintenance(trigger="manual")
                 elif key == "placeholder_refresh":
+                    if art:
+                        from services.overlays.scheduled import run_overlays_sync
+
+                        run_overlays_sync(trigger="manual")
                     run_placeholder_refresh_task(
                         trigger="manual",
                         source="manual_task",
                         metadata=metadata,
-                        art=art,
+                        art=False,
                     )
                 elif key == "collections_sync":
                     from services.collections.scheduled import run_collections_sync

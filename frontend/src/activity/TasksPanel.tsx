@@ -261,8 +261,9 @@ export function TasksPanel(props: {
   activeSearches: ActiveSearchesResponse;
   onRequestRun: (kind: "full" | "lite" | "calendar") => void;
   onRunCollections: () => Promise<void> | void;
+  onRunOverlays?: () => Promise<void> | void;
   onRunWatchlist?: () => Promise<void> | void;
-  onRequestRefresh: (kind: "metadata" | "art" | "both") => Promise<void> | void;
+  onRequestRefresh: () => Promise<void> | void;
   onStopRun: (runId: number) => Promise<void> | void;
 }) {
   const semantic = getBrandSemanticTokens(props.brand, props.themeMode, props.accent);
@@ -380,27 +381,11 @@ export function TasksPanel(props: {
         <div className="px-4 py-3 border-b flex flex-wrap gap-2" style={{ borderColor: isLight ? semantic.border : "rgba(66,71,83,0.2)" }}>
           <button
             type="button"
-            onClick={() => props.onRequestRefresh("metadata")}
+            onClick={() => props.onRequestRefresh()}
             className="px-3 py-1.5 rounded-lg border text-[12px] uppercase tracking-wider"
             style={{ borderColor: semantic.border, color: semantic.fg }}
           >
-            Refresh metadata
-          </button>
-          <button
-            type="button"
-            onClick={() => props.onRequestRefresh("art")}
-            className="px-3 py-1.5 rounded-lg border text-[12px] uppercase tracking-wider"
-            style={{ borderColor: semantic.border, color: semantic.fg }}
-          >
-            Refresh art
-          </button>
-          <button
-            type="button"
-            onClick={() => props.onRequestRefresh("both")}
-            className="px-3 py-1.5 rounded-lg text-[12px] uppercase tracking-wider"
-            style={{ backgroundColor: props.accent.hex, color: semantic.fgOnAccent }}
-          >
-            Refresh all placeholders
+            Refresh placeholder metadata
           </button>
         </div>
         <div className="overflow-x-auto">
@@ -439,6 +424,13 @@ export function TasksPanel(props: {
                         RSS is checked about every 10 seconds and only people who changed are fetched. If friends
                         RSS is missing, a ~5-minute API poll still updates everyone else. Full reconcile catches
                         removals and Home-only profiles. Optionally auto-add new titles to Arr.
+                      </p>
+                    ) : null}
+                    {task.task_key === "overlays_sync" ? (
+                      <p className="text-[12px] font-normal mt-0.5 max-w-md" style={{ color: semantic.fgSubtle }}>
+                        Runs enabled overlays that have libraries attached. Plan lists how many run vs excluded
+                        (disabled or no libraries). Placeholder and real phases list each overlay; expand one for
+                        library counts and scan or queue details. Use Run now on the Overlays page for a single overlay.
                       </p>
                     ) : null}
                   </td>
@@ -482,6 +474,10 @@ export function TasksPanel(props: {
                       onClick={() => {
                         if (task.task_key === "collections_sync") {
                           void props.onRunCollections();
+                          return;
+                        }
+                        if (task.task_key === "overlays_sync") {
+                          void props.onRunOverlays?.();
                           return;
                         }
                         if (task.task_key === "watchlist_sync") {

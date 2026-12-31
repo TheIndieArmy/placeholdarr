@@ -110,10 +110,10 @@ export function OverlayRecipesPanel(props: { accentHex: string; theme?: ThemeMod
     }
   };
 
-  const onDetach = async (serverType: string, sectionId: string | number) => {
+  const onDetach = async (recipeId: number, serverType: string, sectionId: string | number) => {
     setBusyId(-1);
     try {
-      await detachOverlayLibrary(serverType, sectionId);
+      await detachOverlayLibrary(serverType, sectionId, recipeId);
       await reload();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -222,7 +222,7 @@ export function OverlayRecipesPanel(props: { accentHex: string; theme?: ThemeMod
                         className="opacity-70 hover:opacity-100"
                         title="Detach library"
                         disabled={busyId !== null}
-                        onClick={() => void onDetach(att.server_type, att.section_id)}
+                        onClick={() => void onDetach(recipe.id, att.server_type, att.section_id)}
                       >
                         ×
                       </button>

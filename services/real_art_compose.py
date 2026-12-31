@@ -30,10 +30,18 @@ def compute_desired_fingerprint(
     profile_key: str,
     source_art_url: str,
     tokens: dict[str, str],
+    profile_body: dict[str, Any] | None = None,
 ) -> str:
+    pk = str(profile_key or "").strip()
+    if profile_body is not None and isinstance(profile_body, dict):
+        from services.poster_layouts import profile_layout_fingerprint_for_body
+
+        layout_hash = profile_layout_fingerprint_for_body(pk, profile_body)
+    else:
+        layout_hash = profile_layout_fingerprint(pk)
     payload = {
-        "profile_key": str(profile_key or "").strip(),
-        "layout_hash": profile_layout_fingerprint(str(profile_key or "").strip()),
+        "profile_key": pk,
+        "layout_hash": layout_hash,
         "source_art_url": str(source_art_url or "").strip(),
         "tokens": {k: str(tokens.get(k) or "") for k in sorted(tokens.keys()) if k not in {"FillRectangle", "Badge"}},
     }
@@ -232,7 +240,13 @@ def compose_real_poster_jpeg_for_server_item(
     )
     tokens["PLACEHOLDER"] = ""
     src = str(source_url or "").strip()
-    fingerprint = compute_desired_fingerprint(profile_key=pk, source_art_url=src, tokens=tokens)
+    fp_body = profile if profile_override and isinstance(profile_override, dict) else None
+    fingerprint = compute_desired_fingerprint(
+        profile_key=pk,
+        source_art_url=src,
+        tokens=tokens,
+        profile_body=fp_body,
+    )
     jpeg: bytes | None = None
     if render_jpeg:
         jpeg = composite_poster_to_jpeg_bytes(

@@ -469,7 +469,7 @@ const SETTINGS_SECTION_SLUGS: Record<string, string> = {
 };
 
 const POSTER_LANGUAGE_FIELD_KEYS = [
-  "ENABLE_PREFERRED_POSTER_LANGUAGE",
+  "POSTER_PRIMARY_SOURCE",
   "PREFER_ORIGINAL_POSTER_LANGUAGE",
   "PREFERRED_POSTER_LANGUAGE",
 ] as const;
@@ -499,7 +499,17 @@ function settingsFieldParentDisabled(field: SettingsField, values: Record<string
 }
 
 function isPosterLanguageGateKey(key: string): boolean {
-  return key === "ENABLE_PREFERRED_POSTER_LANGUAGE";
+  return key === "POSTER_PRIMARY_SOURCE";
+}
+
+function posterPrimarySourceValue(values: Record<string, unknown>): string {
+  return String(values.POSTER_PRIMARY_SOURCE ?? "arr")
+    .trim()
+    .toLowerCase();
+}
+
+function posterLanguageFieldsEnabled(values: Record<string, unknown>): boolean {
+  return posterPrimarySourceValue(values) === "tmdb";
 }
 
 function isPosterLanguageDetailKey(key: string): boolean {
@@ -639,7 +649,7 @@ type WizardStepDef = { key: string; name: string };
 const LOOK_AND_FEEL_FIELD_KEYS = [
   "PLACEHOLDER_STATUS_UPDATES",
   "PLACEHOLDER_STATUS_PROJECTION_MODE",
-  "ENABLE_PREFERRED_POSTER_LANGUAGE",
+  "POSTER_PRIMARY_SOURCE",
   "PREFER_ORIGINAL_POSTER_LANGUAGE",
   "PREFERRED_POSTER_LANGUAGE",
 ] as const;
@@ -702,6 +712,7 @@ const SETTINGS_UI_HIDDEN_FIELD_KEYS = new Set<string>([
   "PLEX_PLAYBACK_NOTIFIER",
   "JELLYFIN_PLAYBACK_NOTIFIER",
   "EMBY_PLAYBACK_NOTIFIER",
+  "ENABLE_PREFERRED_POSTER_LANGUAGE",
   // Generated / filled by Sign in with Plex; not edited by hand.
   "PLEX_OAUTH_CLIENT_ID",
   "PLEX_AUTH_METHOD",
@@ -1798,7 +1809,7 @@ export function App() {
     }
     const slug = location.pathname.split("/")[2] || "";
     if (slug === "poster-art" || slug === "posters" || slug === "poster-overlay" || slug === "poster-language") {
-      navigate(POSTERS_PATH, { replace: true });
+      navigate(POSTERS_LANGUAGE_PATH, { replace: true });
       return;
     }
     if (slug === "collection-sources") {
@@ -2250,17 +2261,20 @@ export function App() {
                 setTaskRunError(e instanceof Error ? e.message : "Failed to start watchlist sync");
               }
             }}
-            onRequestRefresh={async (kind) => {
+            onRunOverlays={async () => {
+              setTaskRunError(null);
+              try {
+                await postTaskRun("overlays_sync");
+                void refreshWorkingLive();
+              } catch (e) {
+                setTaskRunError(e instanceof Error ? e.message : "Failed to start overlay sync");
+              }
+            }}
+            onRequestRefresh={async () => {
               setTaskRunError(null);
               setTaskRunPending(true);
               try {
-                if (kind === "metadata") {
-                  await postTaskRun("placeholder_refresh", { metadata: true, art: false });
-                } else if (kind === "art") {
-                  await postTaskRun("placeholder_refresh", { metadata: false, art: true });
-                } else {
-                  await postTaskRun("placeholder_refresh", { metadata: true, art: true });
-                }
+                await postTaskRun("placeholder_refresh", { metadata: true, art: false });
                 invalidateLibraryAfterCatalogChange();
                 void refreshWorkingLive();
               } catch (e) {
@@ -2421,7 +2435,9 @@ export function App() {
       return <div className="empty">Setup is handled on the /setup route.</div>;
     }
 
-    if (currentTab === "posters") {
+    const isPosterLanguageRoute = /^\/posters\/language(?:\/|$)/.test(location.pathname);
+
+    if (currentTab === "posters" && !isPosterLanguageRoute) {
       const studioMatch = location.pathname.match(/^\/posters\/studio\/(\d+)(?:\/|$)/);
       if (studioMatch) {
         const recipeId = Number(studioMatch[1]);
@@ -2443,18 +2459,20 @@ export function App() {
             accentHex={brandAccent.hex}
             themeMode={themeMode}
             onEditStudio={(id) => tryNavigate(`${POSTERS_PATH}/studio/${id}`)}
-            onOpenPosterLanguageSettings={() => tryNavigate("/settings/posters")}
+            onOpenPosterLanguageSettings={() => tryNavigate(POSTERS_LANGUAGE_PATH)}
           />
         </div>
       );
     }
 
-    if (currentTab === "settings") {
+    if (currentTab === "settings" || isPosterLanguageRoute) {
       return (
         <SettingsPanel
           payload={settingsPayload}
-          posterArtStandalone={false}
-          activeSection={activeSettingsSection}
+          posterArtStandalone={isPosterLanguageRoute}
+          posterArtStandaloneTitle={isPosterLanguageRoute ? "Poster language" : undefined}
+          onPosterArtBack={isPosterLanguageRoute ? () => tryNavigate(POSTERS_PATH) : undefined}
+          activeSection={isPosterLanguageRoute ? "Posters" : activeSettingsSection}
           values={fieldValues}
           hasUnsavedChanges={combinedSettingsDirty}
           messagesSaveBlocked={
@@ -3651,7 +3669,8 @@ export function App() {
           <main
             ref={(el) => { contentScrollRef.current = el; }}
             className={`min-h-0 min-w-0 flex-1 ${
-              currentTab === "settings"
+              currentTab === "settings" ||
+              (currentTab === "posters" && /^\/posters\/language(?:\/|$)/.test(location.pathname))
                 ? "flex flex-col overflow-hidden p-0"
                 : currentTab === "posters"
                   ? "flex flex-col overflow-auto p-0"
@@ -9284,24 +9303,37 @@ function PosterLanguageSettingsDescription(props: {
   return (
     <div className={top}>
       {props.omitHeading ? null : (
-        <div className={SETTINGS_DENSITY_LEGEND_CLASS}>Poster language</div>
+        <div className={SETTINGS_DENSITY_LEGEND_CLASS}>Poster sources</div>
       )}
       <p
         className={`ui-field-description leading-relaxed ${
           props.omitHeading ? "" : props.spacing === "settings" ? "mt-1" : "mt-1 mb-0"
         }`}
       >
-        When disabled, Placeholdarr uses poster data already captured during Radarr/Sonarr syncs. Enabled, fetches
-        posters from TMDB to look up posters by language; syncs and art refreshes will take longer.
+        Choose the clean poster to composite before overlays. Radarr/Sonarr uses posters from sync. TMDB (language)
+        looks up posters by language. Media server uses what Plex, Jellyfin, or Emby show today (good if you manually
+        pick posters in media players).
       </p>
-      <p className={`ui-field-description leading-relaxed mt-2 ${props.spacing === "wizard" ? "mb-0" : ""}`}>
-        Lookup order: each title&apos;s original language (if Original language first is enabled), then Language below,
-        then the Arr poster if neither is available. Placeholdarr checks again on every full sync or art refresh.
-        {props.spacing === "settings"
-          ? " When saving, you can refresh now or wait for the next full sync."
-          : ""}
+      <p className={`ui-field-description leading-relaxed mt-2 text-slate-400 ${props.spacing === "wizard" ? "mb-0" : ""}`}>
+        When Radarr / Sonarr is selected, titles in libraries not managed by Radarr or Sonarr use the poster already on
+        the media server.
       </p>
     </div>
+  );
+}
+
+function PosterLanguageTmdbOrderDescription(props: { spacing: "settings" | "wizard" }) {
+  return (
+    <p
+      className={`ui-field-description leading-relaxed ${
+        props.spacing === "settings" ? "mb-2" : "mb-2"
+      }`}
+    >
+      TMDB language order: original language (optional), then Language below, then Arr poster if no exact TMDB hit.
+      {props.spacing === "settings"
+        ? " When saving language changes, you can refresh now or wait for the next sync."
+        : ""}
+    </p>
   );
 }
 
@@ -11230,6 +11262,8 @@ function SettingsPanel(props: {
   activeSection: string;
   /** Top-level Posters page (not under Settings sidebar). */
   posterArtStandalone?: boolean;
+  posterArtStandaloneTitle?: string;
+  onPosterArtBack?: () => void;
   values: FieldValueMap;
   hasUnsavedChanges: boolean;
   /** When message templates are dirty but invalid, top Save stays disabled. */
@@ -11450,15 +11484,28 @@ function SettingsPanel(props: {
     const densityRetireLocked = field.key === "TV_DENSITY_RETIRE_WHEN" && tvDensity === "episode";
     const parentDisabled = settingsFieldParentDisabled(field, props.values);
     const tmdbConfigured = tmdbApiKeyConfiguredFromSettings(props.payload, props.values);
-    const posterLangFeatureOn = Boolean(props.values.ENABLE_PREFERRED_POSTER_LANGUAGE);
+    const posterLangFeatureOn = posterLanguageFieldsEnabled(props.values);
+    const languageFieldLocked = isPosterLanguageDetailKey(field.key) && !posterLangFeatureOn;
     const tmdbKeyMissing =
-      (isPosterLanguageGateKey(field.key) || (isPosterLanguageDetailKey(field.key) && posterLangFeatureOn)) &&
-      !tmdbConfigured;
+      (field.key === "POSTER_PRIMARY_SOURCE" && posterLangFeatureOn) ||
+      (isPosterLanguageDetailKey(field.key) && posterLangFeatureOn)
+        ? !tmdbConfigured
+        : false;
     const rowMuted =
-      projectionFieldLocked || lookaheadRangeLocked || densityRetireLocked || parentDisabled || tmdbKeyMissing;
+      projectionFieldLocked ||
+      lookaheadRangeLocked ||
+      densityRetireLocked ||
+      parentDisabled ||
+      languageFieldLocked ||
+      tmdbKeyMissing;
     const isNested = settingsFieldIsNested(field);
     const interactionLocked =
-      projectionFieldLocked || lookaheadRangeLocked || densityRetireLocked || parentDisabled || tmdbKeyMissing;
+      projectionFieldLocked ||
+      lookaheadRangeLocked ||
+      densityRetireLocked ||
+      parentDisabled ||
+      languageFieldLocked ||
+      tmdbKeyMissing;
     const rowPad = density
       ? isNested
         ? "pl-4 border-l border-[#424753]/40 space-y-2"
@@ -11469,14 +11516,24 @@ function SettingsPanel(props: {
 
     return (
       <div key={field.key} className={`${rowPad} ${rowMuted ? "opacity-50" : ""}`}>
-        {field.key === "ENABLE_PREFERRED_POSTER_LANGUAGE" && !density ? (
+        {field.key === "POSTER_PRIMARY_SOURCE" && !density ? (
           <PosterLanguageSettingsDescription spacing="settings" />
         ) : null}
-        {tmdbKeyMissing && field.key === "ENABLE_PREFERRED_POSTER_LANGUAGE" ? (
+        {field.key === "PREFER_ORIGINAL_POSTER_LANGUAGE" ? (
+          <div className={density ? "pt-4 mt-2 border-t border-[var(--brand-accent-3)]/30" : "mt-4 pt-4 border-t border-[var(--brand-accent-3)]/30"}>
+            <PosterLanguageTmdbOrderDescription spacing="settings" />
+          </div>
+        ) : null}
+        {languageFieldLocked && isPosterLanguageDetailKey(field.key) ? (
+          <p className="ui-field-description leading-relaxed mt-1 text-slate-500">
+            TMDB language options apply when primary source is TMDB (language).
+          </p>
+        ) : null}
+        {tmdbKeyMissing && field.key === "POSTER_PRIMARY_SOURCE" ? (
           <div className="mt-2 space-y-2">
             <p className="ui-field-description leading-relaxed text-yellow-300/90">
-              Needs a TMDB API key before Fetch from TMDB can be enabled. Without one, Placeholdarr keeps using
-              Radarr/Sonarr posters.
+              Needs a TMDB API key before TMDB (language) can be used. Choose Radarr/Sonarr or media server, or add a
+              key under Optional APIs.
             </p>
             {props.onOpenOptionalApis ? (
               <button
@@ -11498,7 +11555,7 @@ function SettingsPanel(props: {
         ) : null}
         <div
           className={`flex items-start gap-3 mb-2 ${
-            field.key === "ENABLE_PREFERRED_POSTER_LANGUAGE" && !density ? "mt-4" : ""
+            field.key === "POSTER_PRIMARY_SOURCE" && !density ? "mt-4" : ""
           }`}
         >
           <div className="flex-1">
@@ -11729,9 +11786,22 @@ function SettingsPanel(props: {
               <div className="w-2 h-2 rounded-full" style={{ backgroundColor: accent.hex }} />
               <span className="text-[12px] font-headline uppercase tracking-widest text-slate-400">Configuration</span>
             </div>
+          ) : props.onPosterArtBack ? (
+            <button
+              type="button"
+              onClick={props.onPosterArtBack}
+              className="mb-2 flex items-center gap-1.5 text-[12px] font-headline uppercase tracking-widest text-slate-400 hover:text-slate-200"
+            >
+              <span className="material-symbols-outlined" style={{ fontSize: 16 }}>
+                arrow_back
+              </span>
+              Overlays
+            </button>
           ) : null}
           <h1 className="text-[32px] font-black text-white tracking-tight font-headline">
-            {props.posterArtStandalone ? "Posters" : "Settings"}
+            {props.posterArtStandalone
+              ? String(props.posterArtStandaloneTitle || "Posters").trim() || "Posters"
+              : "Settings"}
           </h1>
         </div>
         <div className="flex items-center gap-3">
@@ -12174,7 +12244,7 @@ function SettingsPanel(props: {
               ) : active.name === "Posters" ? (
                 <div className={props.posterArtStandalone ? "space-y-6" : "px-6 py-5 space-y-6"}>
                   <SettingsDensityFrame
-                    legend="Poster language"
+                    legend="Poster sources"
                     intro={<PosterLanguageSettingsDescription spacing="settings" omitHeading />}
                   >
                     {POSTER_LANGUAGE_FIELD_KEYS.map((key) => {
@@ -12184,13 +12254,20 @@ function SettingsPanel(props: {
                       ) : null;
                     })}
                   </SettingsDensityFrame>
-                  <p className="text-sm text-slate-400 leading-relaxed">
-                    Layout recipes, Studio, library attachments, and Run now live on the{" "}
-                    <a href={POSTERS_PATH} className="underline text-slate-200 hover:text-white">
-                      Posters
-                    </a>{" "}
-                    tab (Overlays home). Use that page to edit designs in Studio and deploy overlays.
-                  </p>
+                  {props.onPosterArtBack ? (
+                    <p className="text-sm text-slate-400 leading-relaxed">
+                      Needs a TMDB API key under Settings → Optional APIs before Fetch from TMDB can stay on.
+                      Without one, Placeholdarr keeps using Radarr and Sonarr poster URLs from sync.
+                    </p>
+                  ) : (
+                    <p className="text-sm text-slate-400 leading-relaxed">
+                      Layout recipes, Studio, library attachments, and Run now live on the{" "}
+                      <a href={POSTERS_PATH} className="underline text-slate-200 hover:text-white">
+                        Posters
+                      </a>{" "}
+                      tab (Overlays home). Use that page to edit designs in Studio and deploy overlays.
+                    </p>
+                  )}
                 </div>
               ) : active.name === "Dummy Video" ? (
                 <div className="px-6 py-5 space-y-6">
@@ -12612,14 +12689,14 @@ const NFO_BACKFILL_SETTING_KEYS = [
   "PLACEHOLDER_POSTER_PLACEHOLDER_BANNER",
   "PLACEHOLDER_POSTER_BANNER_POSITION",
   "PLACEHOLDER_POSTER_COMING_SOON_BANNER",
-  "ENABLE_PREFERRED_POSTER_LANGUAGE",
+  "POSTER_PRIMARY_SOURCE",
   "PREFERRED_POSTER_LANGUAGE",
   "PREFER_ORIGINAL_POSTER_LANGUAGE",
   "MOVIE_PREMIERE_DATE_OVERRIDE",
 ] as const;
 
 const POSTER_LANGUAGE_SETTING_KEYS = [
-  "ENABLE_PREFERRED_POSTER_LANGUAGE",
+  "POSTER_PRIMARY_SOURCE",
   "PREFERRED_POSTER_LANGUAGE",
   "PREFER_ORIGINAL_POSTER_LANGUAGE",
 ] as const;
@@ -15467,24 +15544,42 @@ function OnboardingWizard(props: {
     const densityRetireLocked = field.key === "TV_DENSITY_RETIRE_WHEN" && tvDensity === "episode";
     const parentDisabled = settingsFieldParentDisabled(field, props.values);
     const tmdbConfigured = tmdbApiKeyConfiguredFromSettings(props.payload, props.values);
-    const posterLangFeatureOn = Boolean(props.values.ENABLE_PREFERRED_POSTER_LANGUAGE);
+    const posterLangFeatureOn = posterLanguageFieldsEnabled(props.values);
+    const languageFieldLocked = isPosterLanguageDetailKey(field.key) && !posterLangFeatureOn;
     const tmdbKeyMissing =
-      (isPosterLanguageGateKey(field.key) || (isPosterLanguageDetailKey(field.key) && posterLangFeatureOn)) &&
-      !tmdbConfigured;
+      (field.key === "POSTER_PRIMARY_SOURCE" && posterLangFeatureOn) ||
+      (isPosterLanguageDetailKey(field.key) && posterLangFeatureOn)
+        ? !tmdbConfigured
+        : false;
     const rowMuted =
-      projectionFieldLocked || lookaheadRangeLocked || densityRetireLocked || parentDisabled || tmdbKeyMissing;
+      projectionFieldLocked ||
+      lookaheadRangeLocked ||
+      densityRetireLocked ||
+      parentDisabled ||
+      languageFieldLocked ||
+      tmdbKeyMissing;
     const isNested = settingsFieldIsNested(field);
     const interactionLocked =
-      projectionFieldLocked || lookaheadRangeLocked || densityRetireLocked || parentDisabled || tmdbKeyMissing;
+      projectionFieldLocked ||
+      lookaheadRangeLocked ||
+      densityRetireLocked ||
+      parentDisabled ||
+      languageFieldLocked ||
+      tmdbKeyMissing;
     return (
       <div
         key={field.key}
         className={`${isNested ? "pl-8 ml-4 border-l border-[#424753]/40" : ""} ${rowMuted ? "opacity-50" : ""}`}
       >
-        {field.key === "ENABLE_PREFERRED_POSTER_LANGUAGE" && !density ? (
+        {field.key === "POSTER_PRIMARY_SOURCE" && !density ? (
           <PosterLanguageSettingsDescription spacing="wizard" />
         ) : null}
-        {tmdbKeyMissing && field.key === "ENABLE_PREFERRED_POSTER_LANGUAGE" ? (
+        {field.key === "PREFER_ORIGINAL_POSTER_LANGUAGE" ? (
+          <div className="mt-4 pt-4 border-t border-[var(--brand-accent-3)]/30">
+            <PosterLanguageTmdbOrderDescription spacing="wizard" />
+          </div>
+        ) : null}
+        {tmdbKeyMissing && field.key === "POSTER_PRIMARY_SOURCE" ? (
           <p className="ui-field-description mb-2 leading-relaxed text-yellow-300/90">
             Needs a TMDB API key (add it under Optional APIs in Settings after setup). Without one,
             Placeholdarr keeps using Radarr/Sonarr posters.
@@ -15492,7 +15587,7 @@ function OnboardingWizard(props: {
         ) : null}
         <label
           className={`block text-[16px] font-semibold text-white font-headline mb-1 ${
-            field.key === "ENABLE_PREFERRED_POSTER_LANGUAGE" && !density ? "mt-3" : ""
+            field.key === "POSTER_PRIMARY_SOURCE" && !density ? "mt-3" : ""
           }`}
         >
           {field.label}
@@ -16359,6 +16454,7 @@ function getActivitySubPage(pathname: string): ActivitySubPage {
 const COLLECTIONS_RECIPES_PATH = "/collections";
 const COLLECTIONS_ORDERING_PATH = "/collections/ordering";
 const POSTERS_PATH = "/posters";
+const POSTERS_LANGUAGE_PATH = "/posters/language";
 
 function OverlayRecipeStudioRoute(props: {
   recipeId: number;

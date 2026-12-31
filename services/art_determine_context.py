@@ -46,6 +46,9 @@ class ArtDetermineContext:
     disk_stat_calls: int = 0
     disk_meta_reads: int = 0
     started_monotonic: float = field(default_factory=time.monotonic)
+    overlay_recipe_id: int | None = None
+    overlay_profile_key: str | None = None
+    overlay_profile_body: dict[str, Any] | None = None
 
     def movie_display_status(self, movie_id: int) -> tuple[str | None, bool]:
         """Return (status, from_cache). from_cache False means caller should fallback."""
@@ -103,44 +106,84 @@ class ArtDetermineContext:
         self.layouts_ensured = True
         return self.layout_doc
 
+    def bind_overlay_recipe(self, recipe_id: int | None) -> None:
+        if recipe_id is None:
+            self.overlay_recipe_id = None
+            self.overlay_profile_key = None
+            self.overlay_profile_body = None
+            return
+        from services.overlay_recipes import get_recipe, profile_body_for_recipe, recipe_profile_key
+
+        recipe = get_recipe(int(recipe_id))
+        if recipe is None:
+            self.overlay_recipe_id = None
+            self.overlay_profile_key = None
+            self.overlay_profile_body = None
+            return
+        self.overlay_recipe_id = int(recipe.id)
+        self.overlay_profile_key = recipe_profile_key(recipe)
+        body = profile_body_for_recipe(recipe)
+        self.overlay_profile_body = dict(body) if isinstance(body, dict) else {"labels": [], "grayscale": False}
+
     def layers_stamp(
         self,
         *,
         grayscale: bool | None = None,
         profile_key: str | None = None,
     ) -> dict[str, Any]:
-        key = (grayscale, str(profile_key or "").strip())
+        effective_key = str(profile_key or "").strip()
+        if self.overlay_profile_key:
+            effective_key = str(self.overlay_profile_key)
+        key = (grayscale, effective_key, self.overlay_recipe_id)
         cached = self._stamp_cache.get(key)
         if cached is not None:
             self.stamp_cache_hits += 1
             return dict(cached)
         self.stamp_cache_misses += 1
-        self.ensure_layouts()
         from services.poster_overlay import logo_asset_stamp, overlay_layer_fingerprint
         from services.poster_overlay import poster_banner_position
 
-        layers = overlay_layer_fingerprint(profile_key=profile_key)
+        if self.overlay_profile_body is not None and self.overlay_profile_key:
+            from services.poster_layouts import profile_layout_fingerprint_for_body
+
+            profile = self.overlay_profile_body
+            layout_hash = profile_layout_fingerprint_for_body(self.overlay_profile_key, profile)
+            stamp_grayscale = bool(profile.get("grayscale")) if grayscale is None else bool(grayscale)
+            layers = overlay_layer_fingerprint(profile_key=self.overlay_profile_key)
+        else:
+            self.ensure_layouts()
+            layers = overlay_layer_fingerprint(profile_key=profile_key)
+            layout_hash = str(layers.get("layout_hash") or "")
+            stamp_grayscale = bool(layers.get("grayscale")) if grayscale is None else bool(grayscale)
         stamp = {
-            "grayscale": bool(layers.get("grayscale")) if grayscale is None else bool(grayscale),
+            "grayscale": stamp_grayscale,
             "badge": bool(layers.get("badge")),
             "badge_position": str(layers.get("badge_position") or "bottom_right"),
             "placeholder_banner": bool(layers.get("placeholder_banner")),
             "banner_position": str(layers.get("banner_position") or poster_banner_position()),
             "logo_stamp": logo_asset_stamp(),
-            "layout_hash": str(layers.get("layout_hash") or ""),
+            "layout_hash": layout_hash,
             "layout_locale": str(layers.get("layout_locale") or "en"),
-            "layout_profile": str(profile_key or "").strip(),
+            "layout_profile": effective_key,
         }
         self._stamp_cache[key] = dict(stamp)
         return dict(stamp)
 
     def log_summary(self, *, scanned: int, needed: int, candidates: int | None = None) -> None:
         elapsed = time.monotonic() - self.started_monotonic
+        cand = candidates if candidates is not None else scanned
+        unchanged = max(0, int(cand) - int(needed))
+        recipe_suffix = ""
+        if self.overlay_recipe_id is not None:
+            recipe_suffix = f" recipe_id={int(self.overlay_recipe_id)}"
         logger.info(
-            "Coming Soon art determine summary: "
-            f"elapsed_s={elapsed:.1f} scanned={scanned} needed={needed} "
-            f"candidates={candidates if candidates is not None else scanned} "
-            f"bulk_status_s={self.bulk_status_s:.3f} bulk_next_air_s={self.bulk_next_air_s:.3f} "
+            f"Placeholder art determine done: scanned={scanned} needed={needed} unchanged={unchanged} "
+            f"elapsed_s={elapsed:.1f}{recipe_suffix}",
+            extra={"emoji_type": "info"},
+        )
+        logger.debug(
+            "Placeholder art determine details: "
+            f"candidates={cand} bulk_status_s={self.bulk_status_s:.3f} bulk_next_air_s={self.bulk_next_air_s:.3f} "
             f"status_hits={self.status_hits} status_fallbacks={self.status_fallbacks} "
             f"status_fallback_s={self.status_fallback_s:.3f} "
             f"next_air_hits={self.next_air_hits} next_air_fallbacks={self.next_air_fallbacks} "
@@ -148,7 +191,7 @@ class ArtDetermineContext:
             f"layout_ensure_calls={self.layout_ensure_calls} layout_ensure_s={self.layout_ensure_s:.3f} "
             f"stamp_hits={self.stamp_cache_hits} stamp_misses={self.stamp_cache_misses} "
             f"disk_stat_calls={self.disk_stat_calls} disk_meta_reads={self.disk_meta_reads}",
-            extra={"emoji_type": "info"},
+            extra={"emoji_type": "debug"},
         )
 
 

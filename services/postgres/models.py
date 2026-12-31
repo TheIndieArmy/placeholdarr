@@ -425,14 +425,17 @@ class OverlayRecipe(Base):
 
 
 class OverlayLibraryAttachment(Base):
-    """Library section attached to an overlay recipe (one recipe per server section)."""
+    """Library section attached to an overlay recipe (one recipe per slot per section)."""
 
     __tablename__ = "overlay_library_attachment"
     __table_args__ = (
         Index(
-            "ux_overlay_library_attachment_server_section",
+            "ux_overlay_library_attachment_slot",
             "server_type",
             "section_id",
+            "lane",
+            "media_type",
+            "variant",
             unique=True,
         ),
         Index("ix_overlay_library_attachment_recipe_id", "recipe_id"),
@@ -444,6 +447,9 @@ class OverlayLibraryAttachment(Base):
     section_id = Column(String(64), nullable=False)
     section_type = Column(String(16), nullable=False)
     library_title = Column(String(256), nullable=False, default="")
+    lane = Column(String(16), nullable=False, default="placeholder")
+    media_type = Column(String(16), nullable=False, default="movie")
+    variant = Column(String(32), nullable=False, default="default")
     created_at = Column(DateTime(timezone=True), server_default=text("now()"))
 
     def __repr__(self):

@@ -40,9 +40,12 @@ function phaseStatusWithCounts(
   status: LivePhaseBar["status"],
   done: number,
   total: number,
+  liveKind?: string,
 ): LivePhaseBar["status"] {
   if (status === "failed" || status === "skipped" || status === "pending") return status;
   if (status === "done") return status;
+  // Title refresh: backend sets status done when a phase actually finishes.
+  if (String(liveKind || "").toLowerCase() === "entity_reconcile") return status;
   if (total > 0 && done >= total) return "done";
   return status;
 }
@@ -87,6 +90,7 @@ function mapPhaseUnits(raw: unknown): LivePhaseUnitBar[] {
         done,
         total,
         status,
+        metrics: mapMetrics((unit as { metrics?: unknown }).metrics),
       } satisfies LivePhaseUnitBar;
     })
     .filter((unit): unit is LivePhaseUnitBar => unit != null);
@@ -234,6 +238,7 @@ export function detailSectionPhaseKey(name: string): string | null {
 
 /** Prefer API ``phases``; fall back to art detail sections for older live payloads. */
 export function phasesFromLive(live: TaskRunLiveProgress): LivePhaseBar[] {
+  const liveKind = String(live.kind || "").toLowerCase();
   if (Array.isArray(live.phases) && live.phases.length) {
     return live.phases
       .map((phase) => {
@@ -267,7 +272,7 @@ export function phasesFromLive(live: TaskRunLiveProgress): LivePhaseBar[] {
         const metrics = mapMetrics(phase.metrics);
         const units = mapPhaseUnits(phase.units);
         const refined = refineDoneTotal(key, status, done, total, metrics);
-        const resolvedStatus = phaseStatusWithCounts(status, refined.done, refined.total);
+        const resolvedStatus = phaseStatusWithCounts(status, refined.done, refined.total, liveKind);
         return {
           key,
           label: String(phase.label || key.replace(/_/g, " ")),

@@ -79,10 +79,41 @@ def should_migrate_profile_to_overlay(profile_key: str, prof: dict[str, Any] | N
     return False
 
 
-def _wipe_overlay_recipes(session) -> None:
-    session.query(OverlayLibraryAttachment).delete()
-    session.query(OverlayRecipe).delete()
-    session.flush()
+def _recipe_index_by_profile_key(session) -> dict[str, OverlayRecipe]:
+    out: dict[str, OverlayRecipe] = {}
+    for row in session.query(OverlayRecipe).all():
+        legacy = str(row.legacy_profile_key or "").strip()
+        pk = legacy or recipe_profile_key(row)
+        if pk and pk not in out:
+            out[pk] = row
+    return out
+
+
+def _recipe_has_library_attachments(session, recipe_id: int) -> bool:
+    n = (
+        session.query(OverlayLibraryAttachment)
+        .filter(OverlayLibraryAttachment.recipe_id == int(recipe_id))
+        .count()
+    )
+    return n > 0
+
+
+def _prune_unmigrated_profile_seed(session, recipe: OverlayRecipe, profile_key: str) -> bool:
+    """Remove auto-seeded empty slot rows (no labels, grayscale off) with no library attachments."""
+    if _recipe_has_library_attachments(session, int(recipe.id)):
+        return False
+    body = recipe.layout_json if isinstance(recipe.layout_json, dict) else {}
+    labels = body.get("labels") if isinstance(body.get("labels"), list) else []
+    if labels or bool(body.get("grayscale")):
+        return False
+    legacy = str(recipe.legacy_profile_key or "").strip()
+    if legacy != profile_key:
+        return False
+    session.query(OverlayLibraryAttachment).filter(
+        OverlayLibraryAttachment.recipe_id == int(recipe.id)
+    ).delete()
+    session.delete(recipe)
+    return True
 
 
 def ensure_overlay_recipes_migrated() -> dict[str, Any]:
@@ -92,25 +123,36 @@ def ensure_overlay_recipes_migrated() -> dict[str, Any]:
         if _flag_is_true(session, MIGRATED_KEY):
             count = session.query(OverlayRecipe).count()
             return {"ok": True, "migrated": False, "recipe_count": count}
-        prior_v1 = _flag_is_true(session, MIGRATED_KEY_V1)
-        if prior_v1 or session.query(OverlayRecipe).count() > 0:
-            logger.info(
-                "Overlay migration V2: clearing prior overlay rows for selective re-migration",
-                extra={"emoji_type": "info"},
-            )
-            _wipe_overlay_recipes(session)
         doc = get_layout_doc()
         profiles = doc.get("profiles") if isinstance(doc.get("profiles"), dict) else {}
         created = 0
+        updated = 0
         skipped = 0
-        recipe_by_key: dict[str, OverlayRecipe] = {}
+        pruned = 0
+        recipe_by_key: dict[str, OverlayRecipe] = _recipe_index_by_profile_key(session)
         for key in PROFILE_KEYS:
             media, lane, variant = parse_profile_key(key)
             prof = profiles.get(key) if isinstance(profiles.get(key), dict) else {"labels": [], "grayscale": False}
+            existing = recipe_by_key.get(key)
             if not should_migrate_profile_to_overlay(key, prof):
+                if existing is not None and _prune_unmigrated_profile_seed(session, existing, key):
+                    pruned += 1
+                    recipe_by_key.pop(key, None)
                 skipped += 1
                 continue
             name = _DEFAULT_RECIPE_NAMES.get(key, f"{lane} {media} {variant}")
+            if existing is not None:
+                existing.layout_json = dict(prof)
+                existing.lane = lane
+                existing.media_type = media
+                existing.variant = variant
+                existing.legacy_profile_key = key
+                if not str(existing.name or "").strip():
+                    existing.name = name
+                session.add(existing)
+                recipe_by_key[key] = existing
+                updated += 1
+                continue
             row = OverlayRecipe(
                 name=name,
                 enabled=True,
@@ -133,10 +175,19 @@ def ensure_overlay_recipes_migrated() -> dict[str, Any]:
         _set_flag(session, MIGRATED_KEY_V1, True)
         session.commit()
         logger.info(
-            f"Overlays migrated: created={created} skipped_empty_slots={skipped} from PLACEHOLDER_POSTER_LAYOUTS",
+            f"Overlays migrated V2: created={created} updated={updated} pruned_empty={pruned} "
+            f"skipped_empty_slots={skipped} from PLACEHOLDER_POSTER_LAYOUTS",
             extra={"emoji_type": "info"},
         )
-        return {"ok": True, "migrated": True, "recipe_count": created, "skipped": skipped}
+        return {
+            "ok": True,
+            "migrated": True,
+            "recipe_count": session.query(OverlayRecipe).count(),
+            "created": created,
+            "updated": updated,
+            "skipped": skipped,
+            "pruned": pruned,
+        }
     except Exception:
         session.rollback()
         raise
@@ -196,11 +247,17 @@ def _attach_library_row(
     *,
     replace: bool,
 ) -> OverlayLibraryAttachment:
+    slot_lane = str(recipe.lane or "").strip().lower()
+    slot_media = str(recipe.media_type or "movie").strip().lower()
+    slot_variant = str(recipe.variant or "default").strip().lower()
     existing = (
         session.query(OverlayLibraryAttachment)
         .filter(
             OverlayLibraryAttachment.server_type == server_type,
             OverlayLibraryAttachment.section_id == section_id,
+            OverlayLibraryAttachment.lane == slot_lane,
+            OverlayLibraryAttachment.media_type == slot_media,
+            OverlayLibraryAttachment.variant == slot_variant,
         )
         .first()
     )
@@ -217,6 +274,9 @@ def _attach_library_row(
         section_id=section_id,
         section_type=section_type,
         library_title=str(library_title or "")[:256],
+        lane=slot_lane,
+        media_type=slot_media,
+        variant=slot_variant,
     )
     session.add(row)
     session.flush()
@@ -312,16 +372,17 @@ def attach_libraries(recipe_id: int, libraries: list[dict[str, Any]], *, replace
         for lib in libraries:
             if not isinstance(lib, dict):
                 continue
-            ok, err = _library_matches_recipe(recipe, lib)
+            enriched = _enrich_library_payload(lib)
+            ok, err = _library_matches_recipe(recipe, enriched)
             if not ok:
                 raise ValueError(err or "library does not match recipe type")
             att = _attach_library_row(
                 session,
                 recipe,
-                str(lib.get("server_type") or "plex").strip().lower(),
-                _section_id_str(lib.get("section_id")),
-                str(lib.get("section_type") or "movie").strip().lower(),
-                str(lib.get("title") or lib.get("library_title") or ""),
+                str(enriched.get("server_type") or "plex").strip().lower(),
+                _section_id_str(enriched.get("section_id")),
+                str(enriched.get("section_type") or "movie").strip().lower(),
+                str(enriched.get("title") or enriched.get("library_title") or ""),
                 replace=replace,
             )
             attached.append(_serialize_attachment(att))
@@ -334,19 +395,94 @@ def attach_libraries(recipe_id: int, libraries: list[dict[str, Any]], *, replace
         session.close()
 
 
-def detach_library(server_type: str, section_id: int | str) -> bool:
+def sync_recipe_libraries(recipe_id: int, libraries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Set this recipe's library attachments to exactly ``libraries`` (validate + slot replace)."""
+    session = get_session()
+    try:
+        recipe = session.query(OverlayRecipe).filter(OverlayRecipe.id == int(recipe_id)).first()
+        if recipe is None:
+            raise KeyError(recipe_id)
+
+        def _lib_key(lib: dict[str, Any]) -> tuple[str, str]:
+            return (
+                str(lib.get("server_type") or "plex").strip().lower(),
+                _section_id_str(lib.get("section_id")),
+            )
+
+        validated: list[dict[str, Any]] = []
+        desired_keys: set[tuple[str, str]] = set()
+        for lib in libraries:
+            if not isinstance(lib, dict):
+                continue
+            enriched = _enrich_library_payload(lib)
+            ok, err = _library_matches_recipe(recipe, enriched)
+            if not ok:
+                raise ValueError(err or "library does not match recipe type")
+            key = _lib_key(enriched)
+            if key in desired_keys:
+                continue
+            desired_keys.add(key)
+            validated.append(enriched)
+
+        current = (
+            session.query(OverlayLibraryAttachment)
+            .filter(OverlayLibraryAttachment.recipe_id == int(recipe_id))
+            .all()
+        )
+        for att in current:
+            key = (str(att.server_type or "").strip().lower(), _section_id_str(att.section_id))
+            if key not in desired_keys:
+                session.delete(att)
+
+        for lib in validated:
+            st, sid = _lib_key(lib)
+            _attach_library_row(
+                session,
+                recipe,
+                st,
+                sid,
+                str(lib.get("section_type") or "movie").strip().lower(),
+                str(lib.get("title") or lib.get("library_title") or ""),
+                replace=True,
+            )
+
+        attachments = (
+            session.query(OverlayLibraryAttachment)
+            .filter(OverlayLibraryAttachment.recipe_id == int(recipe_id))
+            .all()
+        )
+        session.commit()
+        return _serialize_recipe(recipe, [_serialize_attachment(a) for a in attachments])
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+def detach_library(
+    server_type: str,
+    section_id: int | str,
+    *,
+    recipe_id: int | None = None,
+) -> bool:
     session = get_session()
     try:
         sid = _section_id_str(section_id)
         st = str(server_type or "plex").strip().lower()
-        row = (
-            session.query(OverlayLibraryAttachment)
-            .filter(
-                OverlayLibraryAttachment.server_type == st,
-                OverlayLibraryAttachment.section_id == sid,
-            )
-            .first()
+        q = session.query(OverlayLibraryAttachment).filter(
+            OverlayLibraryAttachment.server_type == st,
+            OverlayLibraryAttachment.section_id == sid,
         )
+        if recipe_id is None:
+            matches = q.all()
+            if len(matches) > 1:
+                raise ValueError(
+                    "recipe_id is required when multiple overlay slots are attached to this library"
+                )
+            row = matches[0] if matches else None
+        else:
+            row = q.filter(OverlayLibraryAttachment.recipe_id == int(recipe_id)).first()
         if row is None:
             return False
         session.delete(row)
@@ -397,6 +533,8 @@ def enabled_real_libraries_from_recipes() -> list[dict[str, Any]]:
                     "overlay_scope": str(recipe.overlay_scope or "arr_catalog"),
                     "overwrite_manual": bool(recipe.overwrite_manual),
                     "profile_key": recipe_profile_key(recipe),
+                    "media_type": str(recipe.media_type or "movie"),
+                    "variant": str(recipe.variant or "default"),
                 }
             )
         return out
@@ -434,7 +572,36 @@ def placeholder_layout_art_for_recipe(recipe: OverlayRecipe) -> dict[str, Any]:
     }
 
 
+def _catalog_library_row(server_type: str, section_id: int | str) -> dict[str, Any] | None:
+    from services.real_art_library_catalog import list_selectable_real_libraries
+
+    st = str(server_type or "plex").strip().lower()
+    sid = _section_id_str(section_id)
+    for row in list_selectable_real_libraries():
+        if str(row.get("server_type") or "").strip().lower() != st:
+            continue
+        if _section_id_str(row.get("section_id")) == sid:
+            return dict(row)
+    return None
+
+
+def _enrich_library_payload(lib: dict[str, Any]) -> dict[str, Any]:
+    """Merge catalog flags (e.g. placeholder section) when the UI omits them."""
+    if "is_placeholder_section" in lib:
+        return lib
+    row = _catalog_library_row(
+        str(lib.get("server_type") or "plex"),
+        lib.get("section_id"),
+    )
+    if row is None:
+        return lib
+    merged = dict(row)
+    merged.update(lib)
+    return merged
+
+
 def _library_matches_recipe(recipe: OverlayRecipe, lib: dict[str, Any]) -> tuple[bool, str | None]:
+    lib = _enrich_library_payload(lib)
     lane = str(recipe.lane or "").strip().lower()
     is_ph = bool(lib.get("is_placeholder_section"))
     if lane == "real" and is_ph:
@@ -571,15 +738,15 @@ def run_overlay_recipe(recipe_id: int, *, trigger: str = "manual") -> dict[str, 
 
     summary: dict[str, Any] = {"attachments": len(attachments), "lane": recipe.lane}
     if str(recipe.lane or "").strip().lower() == "placeholder":
-        sync_recipe_layout_to_legacy_doc(recipe)
         layout_art = placeholder_layout_art_for_recipe(recipe)
         from services.source_of_truth.placeholder_art_reconciler import enqueue_placeholder_art_backfill_all
 
         summary["placeholder"] = enqueue_placeholder_art_backfill_all(
             source=f"overlay_recipe:{recipe_id}",
             layout_art=layout_art,
-            skip_determination=(trigger == "manual"),
+            skip_determination=False,
             art_scope="all",
+            recipe_attachments=attachments,
         )
     else:
         from services.source_of_truth.real_art_reconciler import enqueue_real_art_refresh
@@ -657,31 +824,208 @@ def revert_overlay_recipe(recipe_id: int) -> dict[str, Any]:
     return {"ok": True, "recipe_id": int(recipe_id), "reverts": results}
 
 
-def run_all_enabled_overlay_recipes(*, force: bool = False) -> dict[str, Any]:
-    """Run every enabled recipe that has library attachments."""
-    recipes = list_recipes()
-    ran = 0
-    failed = 0
-    skipped = 0
+def _overlay_phase_metrics(succeeded: int, failed: int) -> list[dict[str, Any]]:
+    return [
+        {"label": "Succeeded", "value": int(succeeded)},
+        {"label": "Failed", "value": int(failed)},
+    ]
+
+
+def _overlay_run_unit(row: dict[str, Any], out: dict[str, Any]) -> dict[str, Any]:
+    """One nested bar under placeholder/real phases (expand for per-library counts)."""
+    rid = int(row["id"])
+    name = str(row.get("name") or f"Overlay {rid}").strip() or f"Overlay {rid}"
+    key = f"recipe_{rid}"
+    ok = bool(out.get("ok"))
+    status = "done" if ok else "failed"
+    summary = out.get("summary") if isinstance(out.get("summary"), dict) else {}
+    metrics: list[dict[str, Any]] = [
+        {"label": "Libraries attached", "value": int(summary.get("attachments") or 0)},
+    ]
+    placeholder = summary.get("placeholder") if isinstance(summary.get("placeholder"), dict) else None
+    if placeholder is not None:
+        metrics.extend(
+            [
+                {"label": "Placeholders in scope", "value": int(placeholder.get("placeholder_count") or 0)},
+                {
+                    "label": "Skipped (already determined)",
+                    "value": int(placeholder.get("skipped_determination") or 0),
+                },
+                {
+                    "label": "Art refresh jobs",
+                    "value": int(placeholder.get("jobs_created") or 0) + int(placeholder.get("jobs_updated") or 0),
+                },
+                {"label": "Batches", "value": int(placeholder.get("batch_count") or 0)},
+                {"label": "Work queued", "value": "Yes" if placeholder.get("enqueued") else "No"},
+            ]
+        )
+    real_rows = summary.get("real") if isinstance(summary.get("real"), list) else []
+    if real_rows:
+        targets = 0
+        queued_jobs = 0
+        for item in real_rows:
+            if not isinstance(item, dict):
+                continue
+            targets += int(item.get("target_count") or 0)
+            queued_jobs += int(item.get("jobs_created") or 0)
+        metrics.append({"label": "Upload targets scanned", "value": targets})
+        metrics.append({"label": "Upload jobs queued", "value": queued_jobs})
+        for item in real_rows:
+            if not isinstance(item, dict):
+                continue
+            server = str(item.get("server_type") or "plex").strip().title()
+            sid = item.get("section_id")
+            title = str(item.get("library_title") or item.get("section_title") or sid or "Library")
+            reason = str(item.get("reason") or "").strip()
+            if item.get("enqueued"):
+                detail = f"{int(item.get('target_count') or 0)} target(s) queued"
+            elif reason:
+                detail = reason.replace("_", " ")
+            else:
+                detail = "No upload needed"
+            metrics.append({"label": f"{server} · {title}", "value": detail})
+    if not ok:
+        err = str(out.get("error") or out.get("reason") or "failed").strip()
+        if err:
+            metrics.append({"label": "Error", "value": err})
+    return {
+        "key": key,
+        "label": name,
+        "done": 1 if ok else 0,
+        "total": 1,
+        "status": status,
+        "metrics": metrics,
+    }
+
+
+def _run_overlay_recipe_group(
+    rows: list[dict[str, Any]],
+    *,
+    force: bool,
+    phase_key: str,
+    phase_name: str,
+    phases: Any | None,
+) -> tuple[int, int, list[dict[str, Any]]]:
+    """Run a lane group; return (succeeded, failed, per-recipe results)."""
     results: list[dict[str, Any]] = []
-    for row in recipes:
-        if not row.get("enabled"):
-            skipped += 1
-            continue
-        if not row.get("attachments"):
-            skipped += 1
-            continue
+    overlay_units: list[dict[str, Any]] = []
+    if not rows:
+        if phases is not None:
+            phases.begin(phase_key, phase_name)
+            phases.end(
+                phase_key,
+                status="skipped",
+                done=0,
+                total=0,
+                metrics=_overlay_phase_metrics(0, 0),
+                units=[],
+                unit_label="overlays",
+            )
+        return 0, 0, results
+
+    succeeded = 0
+    failed = 0
+    total = len(rows)
+    if phases is not None:
+        phases.begin(phase_key, phase_name)
+        overlay_units = [
+            {
+                "key": f"recipe_{int(row['id'])}",
+                "label": str(row.get("name") or f"Overlay {row['id']}"),
+                "done": 0,
+                "total": 1,
+                "status": "pending",
+            }
+            for row in rows
+        ]
+        phases.progress(phase_key, done=0, total=total, units=list(overlay_units), unit_label="overlays")
+    for idx, row in enumerate(rows, start=1):
         rid = int(row["id"])
         try:
             out = run_overlay_recipe(rid, trigger="manual" if force else "scheduled")
             results.append(out)
-            if not out.get("ok"):
-                failed += 1
+            if out.get("ok"):
+                succeeded += 1
             else:
-                ran += 1
+                failed += 1
         except Exception as exc:
             failed += 1
-            results.append({"ok": False, "recipe_id": rid, "error": str(exc)})
+            out = {"ok": False, "recipe_id": rid, "error": str(exc)}
+            results.append(out)
+        unit = _overlay_run_unit(row, out)
+        overlay_units = [unit if str(u.get("key")) == unit["key"] else u for u in overlay_units]
+        if phases is not None:
+            phases.progress(
+                phase_key,
+                done=idx,
+                total=total,
+                metrics=_overlay_phase_metrics(succeeded, failed),
+                units=list(overlay_units),
+                unit_label="overlays",
+            )
+    if phases is not None:
+        phases.end(
+            phase_key,
+            done=total,
+            total=total,
+            failed=failed > 0 and succeeded == 0,
+            metrics=_overlay_phase_metrics(succeeded, failed),
+            units=list(overlay_units),
+            unit_label="overlays",
+        )
+    return succeeded, failed, results
+
+
+def run_all_enabled_overlay_recipes(*, force: bool = False, phases: Any | None = None) -> dict[str, Any]:
+    """Run every enabled recipe that has library attachments."""
+    recipes = list_recipes()
+    disabled = 0
+    no_libraries = 0
+    eligible: list[dict[str, Any]] = []
+    for row in recipes:
+        if not row.get("enabled"):
+            disabled += 1
+            continue
+        if not row.get("attachments"):
+            no_libraries += 1
+            continue
+        eligible.append(row)
+    skipped = disabled + no_libraries
+
+    if phases is not None:
+        phases.begin("plan", "Plan overlay runs")
+        phases.end(
+            "plan",
+            done=1,
+            total=1,
+            metrics=[
+                {"label": "Overlays to run", "value": len(eligible)},
+                {"label": "Disabled", "value": disabled},
+                {"label": "No libraries attached", "value": no_libraries},
+            ],
+        )
+
+    placeholder_rows = [r for r in eligible if str(r.get("lane") or "").strip().lower() == "placeholder"]
+    real_rows = [r for r in eligible if str(r.get("lane") or "").strip().lower() == "real"]
+
+    ph_ok, ph_fail, ph_results = _run_overlay_recipe_group(
+        placeholder_rows,
+        force=force,
+        phase_key="placeholder",
+        phase_name="Placeholder libraries",
+        phases=phases,
+    )
+    real_ok, real_fail, real_results = _run_overlay_recipe_group(
+        real_rows,
+        force=force,
+        phase_key="real",
+        phase_name="Real libraries",
+        phases=phases,
+    )
+
+    ran = ph_ok + real_ok
+    failed = ph_fail + real_fail
+    results = ph_results + real_results
     return {
         "total": ran + failed,
         "ran": ran,

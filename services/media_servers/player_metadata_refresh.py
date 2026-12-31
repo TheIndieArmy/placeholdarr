@@ -10,7 +10,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from core.config import settings
 from core.logger import logger
@@ -199,13 +199,14 @@ def _find_jellyfin_movie_item_id(movie: Movie, *, parent_id: str | None = None) 
 
 def _find_emby_movie_item_id(
     movie: Movie,
-    placeholder: Placeholder,
+    placeholder: Placeholder | None = None,
     *,
     parent_id: str | None = None,
 ) -> str | None:
-    cached_ph = str(getattr(placeholder, "emby_placeholder_id", "") or "").strip()
-    if cached_ph:
-        return cached_ph
+    if placeholder is not None:
+        cached_ph = str(getattr(placeholder, "emby_placeholder_id", "") or "").strip()
+        if cached_ph:
+            return cached_ph
     tmdb = int(getattr(movie, "tmdbid", 0) or 0)
     if not tmdb:
         return None
@@ -306,7 +307,13 @@ def _find_emby_series_item_id(series: Series, *, parent_id: str | None = None) -
     return None
 
 
-def _find_jellyfin_episode_item_id(series: Series, season: Season, episode: Episode) -> str | None:
+def _find_jellyfin_episode_item_id(
+    series: Series,
+    season: Season,
+    episode: Episode,
+    *,
+    scope: Literal["real", "placeholder"] = "placeholder",
+) -> str | None:
     cached = str(getattr(episode, "jellyfin_id", "") or "").strip()
     if cached:
         cached_item = jellyfin_get_item_fields(
@@ -325,7 +332,11 @@ def _find_jellyfin_episode_item_id(series: Series, season: Season, episode: Epis
             f"Jellyfin cached episode id mismatch episode_id={getattr(episode, 'id', None)} cached_item_id={cached}; re-resolving",
             extra={"emoji_type": "debug"},
         )
-    jf_lib = _placeholder_library_parent_id(getattr(series, "placeholder_folder", None), "jellyfin")
+    jf_lib: str | None
+    if scope == "placeholder":
+        jf_lib = _placeholder_library_parent_id(getattr(series, "placeholder_folder", None), "jellyfin")
+    else:
+        jf_lib = None
     parent_series_id = _find_jellyfin_series_item_id(series, parent_id=jf_lib)
     if not parent_series_id:
         return None
@@ -360,10 +371,18 @@ def _find_jellyfin_episode_item_id(series: Series, season: Season, episode: Epis
     return None
 
 
-def _find_emby_episode_item_id(series: Series, season: Season, episode: Episode, placeholder: Placeholder) -> str | None:
-    cached_ph = str(getattr(placeholder, "emby_placeholder_id", "") or "").strip()
-    if cached_ph:
-        return cached_ph
+def _find_emby_episode_item_id(
+    series: Series,
+    season: Season,
+    episode: Episode,
+    placeholder: Placeholder | None = None,
+    *,
+    scope: Literal["real", "placeholder"] = "placeholder",
+) -> str | None:
+    if placeholder is not None:
+        cached_ph = str(getattr(placeholder, "emby_placeholder_id", "") or "").strip()
+        if cached_ph:
+            return cached_ph
     etvdb = getattr(episode, "sonarr_episode_tvdbid", None)
     if etvdb is not None:
         try:
@@ -383,7 +402,11 @@ def _find_emby_episode_item_id(series: Series, season: Season, episode: Episode,
         except (TypeError, ValueError):
             pass
 
-    em_lib = _placeholder_library_parent_id(getattr(series, "placeholder_folder", None), "emby")
+    em_lib: str | None
+    if scope == "placeholder":
+        em_lib = _placeholder_library_parent_id(getattr(series, "placeholder_folder", None), "emby")
+    else:
+        em_lib = None
     parent_series_id = _find_emby_series_item_id(series, parent_id=em_lib)
     if not parent_series_id:
         return None

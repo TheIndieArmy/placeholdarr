@@ -392,9 +392,29 @@ def _layout_compose_kwargs(
         resolve_label_tokens,
     )
 
-    ensure_layouts_persisted(art_ctx=art_ctx)
     profile_key = pick_profile_key(media_kind, coming_soon=coming_soon)
-    profile = get_profile(profile_key)
+    profile: dict[str, Any]
+    recipe_id = getattr(art_ctx, "overlay_recipe_id", None) if art_ctx is not None else None
+    if recipe_id is None:
+        from services.placeholder_overlay_recipe import active_overlay_recipe_id
+
+        recipe_id = active_overlay_recipe_id()
+    if recipe_id is not None:
+        from services.overlay_recipes import get_recipe, profile_body_for_recipe, recipe_profile_key
+
+        recipe = get_recipe(int(recipe_id))
+        if recipe is not None:
+            profile_key = recipe_profile_key(recipe)
+            profile = profile_body_for_recipe(recipe)
+        else:
+            ensure_layouts_persisted(art_ctx=art_ctx)
+            profile = get_profile(profile_key)
+    elif art_ctx is not None and getattr(art_ctx, "overlay_profile_body", None) is not None:
+        profile_key = str(getattr(art_ctx, "overlay_profile_key", None) or profile_key)
+        profile = dict(art_ctx.overlay_profile_body or {"labels": [], "grayscale": False})
+    else:
+        ensure_layouts_persisted(art_ctx=art_ctx)
+        profile = get_profile(profile_key)
     labels = list(profile.get("labels") or [])
     cols, rows = grid_size_for_profile(profile_key)
     tokens = resolve_label_tokens(
@@ -436,12 +456,11 @@ def _season_poster_candidates(
     output_path: str,
     series_folder: str,
 ) -> list[tuple[str, str]]:
-    """Season poster sources: season → series → fanart → local → branded (#226)."""
-    from services.poster_language import effective_poster_url
+    """Season poster sources: primary → fanart → local → branded (#226)."""
+    from services.poster_primary_source import append_primary_poster_candidates
 
     candidates: list[tuple[str, str]] = []
-    _append_unique_candidate(candidates, effective_poster_url(season), "season")
-    _append_unique_candidate(candidates, effective_poster_url(series), "series_fallback")
+    append_primary_poster_candidates(candidates, season=season, series=series)
     _append_unique_candidate(candidates, getattr(series, "remote_fanart", None), "fanart")
     folder = os.path.abspath(series_folder)
     _append_unique_candidate(
@@ -465,23 +484,21 @@ def _season_poster_candidates(
 
 
 def _season_poster_source(season: Any, series: Any) -> tuple[str, str]:
-    from services.poster_language import effective_poster_url
+    from services.poster_primary_source import iter_catalog_primary_poster_urls
 
-    season_url = _normalize_art_url(effective_poster_url(season))
-    series_url = _normalize_art_url(effective_poster_url(series))
-    if season_url:
-        return season_url, "season"
-    if series_url:
-        return series_url, "series_fallback"
+    for url, kind in iter_catalog_primary_poster_urls(season=season, series=series):
+        norm = _normalize_art_url(url)
+        if norm:
+            return norm, str(kind or "primary")
     return "", "none"
 
 
 def _series_poster_candidates(series: Any, *, output_path: str, series_folder: str) -> list[tuple[str, str]]:
-    """Series poster sources: remote → fanart → local → branded (#226)."""
-    from services.poster_language import effective_poster_url
+    """Series poster sources: primary → fanart → local → branded (#226)."""
+    from services.poster_primary_source import append_primary_poster_candidates
 
     candidates: list[tuple[str, str]] = []
-    _append_unique_candidate(candidates, effective_poster_url(series), "series")
+    append_primary_poster_candidates(candidates, series=series)
     _append_unique_candidate(candidates, getattr(series, "remote_fanart", None), "fanart")
     folder = os.path.abspath(series_folder)
     _append_unique_candidate(
@@ -498,11 +515,11 @@ def _series_poster_candidates(series: Any, *, output_path: str, series_folder: s
 
 
 def _movie_poster_candidates(movie: Any, *, output_path: str) -> list[tuple[str, str]]:
-    """Movie poster sources: remote → fanart → local → branded (#226)."""
-    from services.poster_language import effective_poster_url
+    """Movie poster sources: primary → fanart → local → branded (#226)."""
+    from services.poster_primary_source import append_primary_poster_candidates
 
     candidates: list[tuple[str, str]] = []
-    _append_unique_candidate(candidates, effective_poster_url(movie), "movie")
+    append_primary_poster_candidates(candidates, movie=movie)
     _append_unique_candidate(candidates, getattr(movie, "remote_fanart", None), "fanart")
     if _is_valid_art_file(output_path):
         _append_unique_candidate(candidates, local_file_source_url(output_path), "local_existing")
@@ -510,12 +527,12 @@ def _movie_poster_candidates(movie: Any, *, output_path: str) -> list[tuple[str,
     return candidates
 
 
-def _episode_thumb_candidates(episode: Any, series: Any) -> list[tuple[str, str]]:
-    """Ordered episode thumb sources: still → series fanart → branded fallback (#226)."""
+def _episode_thumb_candidates(episode: Any, series: Any, *, season: Any | None = None) -> list[tuple[str, str]]:
+    """Episode thumb sources: primary (arr/player/tmdb) → fanart → branded (#226)."""
+    from services.poster_primary_source import append_primary_poster_candidates
+
     candidates: list[tuple[str, str]] = []
-    still_url = _normalize_art_url(getattr(episode, "sonarr_episode_still", None))
-    if still_url:
-        candidates.append((still_url, "still"))
+    append_primary_poster_candidates(candidates, episode=episode, season=season, series=series)
     fanart_url = _normalize_art_url(getattr(series, "remote_fanart", None))
     if fanart_url:
         candidates.append((fanart_url, "fanart"))
@@ -523,9 +540,9 @@ def _episode_thumb_candidates(episode: Any, series: Any) -> list[tuple[str, str]
     return candidates
 
 
-def _episode_thumb_source(episode: Any, series: Any) -> tuple[str, str]:
+def _episode_thumb_source(episode: Any, series: Any, *, season: Any | None = None) -> tuple[str, str]:
     """Best preferred episode thumb source (first candidate; always includes branded)."""
-    return _episode_thumb_candidates(episode, series)[0]
+    return _episode_thumb_candidates(episode, series, season=season)[0]
 
 
 def _source_candidates_stored_priority(
@@ -1360,7 +1377,7 @@ def episode_still_art_needs_refresh(
     folder = os.path.dirname(os.path.abspath(media_path))
     thumb_name = episode_thumb_filename(media_path)
     thumb_path = os.path.join(folder, thumb_name)
-    candidates = _episode_thumb_candidates(episode, series)
+    candidates = _episode_thumb_candidates(episode, series, season=season)
     overlay_text, coming_soon, cs_label = _movie_or_episode_banner_state(
         mode, episode=episode, art_ctx=art_ctx
     )
@@ -1766,7 +1783,7 @@ def ensure_episode_still_art(
     folder = os.path.dirname(os.path.abspath(media_path))
     thumb_name = episode_thumb_filename(media_path)
     thumb_path = os.path.join(folder, thumb_name)
-    candidates = _episode_thumb_candidates(episode, series)
+    candidates = _episode_thumb_candidates(episode, series, season=season)
     meta_key = episode_thumb_meta_key(thumb_name)
     overlay_text, coming_soon, cs_label = _movie_or_episode_banner_state(mode, episode=episode)
     layout_kw = _layout_compose_kwargs(

@@ -23,6 +23,7 @@ export type LivePhaseUnitBar = {
   done: number;
   total: number;
   status: "working" | "done" | "pending" | "skipped" | "failed";
+  metrics?: LiveDetailMetric[];
 };
 
 /** Persistent phase row (Determination / Updating); unlike batch bars, these stay visible. */
@@ -351,6 +352,11 @@ export function TaskLiveProgress(props: {
     setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
+  const toggleUnit = (phaseKey: string, unitKey: string) => {
+    const composite = `${phaseKey}::${unitKey}`;
+    setExpandedKeys((prev) => ({ ...prev, [composite]: !prev[composite] }));
+  };
+
   return (
     <div className={`min-w-0 ${compact ? "space-y-2.5" : "space-y-3"}`}>
       <div className={`flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 ${compact ? "text-[12px]" : "text-[13px]"}`}>
@@ -447,6 +453,10 @@ export function TaskLiveProgress(props: {
                             : unitFailed
                               ? "stopped"
                               : null;
+                      const unitMetrics = unit.metrics ?? [];
+                      const unitCanExpand = unitMetrics.length > 0;
+                      const unitExpanded =
+                        unitCanExpand && Boolean(expandedKeys[`${phase.key}::${unit.key}`]);
                       const split = compact ? splitPhaseUnitLabel(unit.label) : null;
                       return (
                         <li key={unit.key} className="space-y-1 min-w-0">
@@ -467,6 +477,30 @@ export function TaskLiveProgress(props: {
                                 </span>
                               </div>
                             </div>
+                          ) : unitCanExpand ? (
+                            <button
+                              type="button"
+                              onClick={() => toggleUnit(phase.key, unit.key)}
+                              className={`flex w-full gap-x-2 gap-y-0.5 text-left ${compact ? "flex-col text-[10px]" : "items-center justify-between text-[11px]"}`}
+                              aria-expanded={unitExpanded}
+                            >
+                              <span
+                                className={`inline-flex min-w-0 items-center gap-1 font-headline uppercase tracking-wider ${unitWorking ? fg : muted}`}
+                              >
+                                <span className="material-symbols-outlined shrink-0 opacity-70" style={{ fontSize: 13 }}>
+                                  {unitExpanded ? "expand_less" : "expand_more"}
+                                </span>
+                                <span className="min-w-0 truncate">
+                                  {unit.label}
+                                  {unitNote ? (
+                                    <span className="ml-1.5 normal-case tracking-normal opacity-70">{unitNote}</span>
+                                  ) : null}
+                                </span>
+                              </span>
+                              <span className={`tabular-nums ${compact ? "self-end" : "shrink-0"} ${muted}`}>
+                                {phaseCountsLabel(unit)}
+                              </span>
+                            </button>
                           ) : (
                             <div
                               className={`flex gap-x-2 gap-y-0.5 ${compact ? "flex-col text-[10px]" : "items-center justify-between text-[11px]"}`}
@@ -490,6 +524,11 @@ export function TaskLiveProgress(props: {
                               style={{ width: `${unitPct}%` }}
                             />
                           </div>
+                          {unitExpanded ? (
+                            <div className={`rounded-lg border p-2 ${nestBorder}`}>
+                              <PhaseMetricTiles metrics={unitMetrics} density={density} glass={glass} />
+                            </div>
+                          ) : null}
                         </li>
                       );
                     })}

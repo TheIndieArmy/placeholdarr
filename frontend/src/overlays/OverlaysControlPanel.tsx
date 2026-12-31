@@ -2,22 +2,27 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import type { ThemeMode } from "../brandTypes";
 import { FG_ON_ACCENT_TEXT_CLASS, accentFilledStyle } from "../brandAccentUi";
 import { BrandCheckbox } from "../BrandCheckbox";
+import { ConfirmModal } from "../ConfirmModal";
 import { getCollectionTheme } from "../collections/collectionTheme";
 import {
-  attachLibraries,
   createOverlayRecipe,
-  detachOverlayLibrary,
   exportOverlays,
   getAttachableLibraries,
   getOverlayRecipes,
   importOverlays,
+  overlayLibraryKey,
   revertOverlayRecipe,
   runOverlayRecipe,
+  setOverlayLibraries,
   updateOverlayRecipe,
   type AttachableLibrary,
+  type OverlayLibraryAttachment,
   type OverlayRecipe,
 } from "../api/overlayRecipes";
 import { ToggleSwitch } from "../ToggleSwitch";
+import plexIcon from "../assets/services/plex.svg";
+import jellyfinIcon from "../assets/services/jellyfin.svg";
+import embyIcon from "../assets/services/emby.svg";
 
 const cardSelectedClass =
   "border-[var(--brand-accent)] bg-[#0b111b]/90 ring-1 ring-[var(--brand-accent)]/45 shadow-lg shadow-black/25";
@@ -51,7 +56,97 @@ function formatLastRun(recipe: OverlayRecipe): string {
 }
 
 const OVERLAYS_ROW_GRID =
-  "grid grid-cols-[2.25rem_minmax(0,1fr)_minmax(0,11rem)_minmax(0,8.5rem)_2.75rem_7.5rem] items-start gap-x-4";
+  "grid grid-cols-[2.25rem_minmax(0,1fr)_minmax(0,10rem)_minmax(0,8.5rem)_2.75rem_7.5rem] items-start gap-x-4";
+
+function overlayAppliesToLabels(recipe: OverlayRecipe): string[] {
+  const media =
+    recipe.media_type === "episode" ? "Episode thumbs" : recipe.media_type === "tv" ? "TV" : "Movies";
+  const timing = recipe.variant === "coming_soon" ? "Coming soon" : "Released";
+  return [laneLabel(recipe.lane), media, timing];
+}
+
+const LIBRARY_SERVER_SORT_ORDER = ["plex", "emby", "jellyfin"] as const;
+
+const MEDIA_SERVER_GROUPS: { id: string; label: string }[] = [
+  { id: "plex", label: "Plex" },
+  { id: "emby", label: "Emby" },
+  { id: "jellyfin", label: "Jellyfin" },
+];
+
+function libraryServerRank(serverType: string): number {
+  const st = String(serverType || "plex")
+    .trim()
+    .toLowerCase();
+  const idx = LIBRARY_SERVER_SORT_ORDER.indexOf(st as (typeof LIBRARY_SERVER_SORT_ORDER)[number]);
+  return idx === -1 ? LIBRARY_SERVER_SORT_ORDER.length : idx;
+}
+
+function sortLibrariesByServerAndName<T extends { server_type: string }>(
+  items: T[],
+  nameOf: (item: T) => string,
+): T[] {
+  return [...items].sort((a, b) => {
+    const byServer = libraryServerRank(a.server_type) - libraryServerRank(b.server_type);
+    if (byServer !== 0) return byServer;
+    return nameOf(a).localeCompare(nameOf(b), undefined, { sensitivity: "base" });
+  });
+}
+
+const MEDIA_SERVER_CHIP: Record<
+  string,
+  { icon: string; chipClass: string; wellClass: string }
+> = {
+  plex: {
+    icon: plexIcon,
+    chipClass: "border-amber-400/50 bg-amber-500/12",
+    wellClass: "bg-[#1e2430] ring-1 ring-amber-400/35",
+  },
+  jellyfin: {
+    icon: jellyfinIcon,
+    chipClass: "border-cyan-400/50 bg-cyan-500/12",
+    wellClass: "bg-[#1e2430] ring-1 ring-cyan-400/40",
+  },
+  emby: {
+    icon: embyIcon,
+    chipClass: "border-green-400/50 bg-green-500/12",
+    wellClass: "bg-[#1e2430] ring-1 ring-green-400/40",
+  },
+};
+
+function LibraryAttachmentChip(props: { att: OverlayLibraryAttachment; isLight: boolean }) {
+  const server = String(props.att.server_type || "plex").toLowerCase();
+  const vis =
+    MEDIA_SERVER_CHIP[server] ??
+    ({
+      icon: plexIcon,
+      chipClass: props.isLight ? "border-slate-300 bg-slate-100" : "border-[#424753]/50 bg-[#11161d]",
+      wellClass: props.isLight ? "bg-white ring-1 ring-slate-200" : "bg-[#1e2430] ring-1 ring-[#424753]/50",
+    } as const);
+  const title = props.att.library_title || props.att.section_id;
+  return (
+    <span
+      className={`inline-flex max-w-full items-center gap-1.5 rounded-lg border py-0.5 pl-0.5 pr-2.5 ${vis.chipClass}`}
+      title={`${title} (${server})`}
+    >
+      <span className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md ${vis.wellClass}`}>
+        <img src={vis.icon} alt="" className="h-4 w-4 object-contain" draggable={false} />
+      </span>
+      <span
+        className={`truncate text-[13px] font-medium ${props.isLight ? "text-slate-800" : "text-slate-100"}`}
+      >
+        {title}
+      </span>
+    </span>
+  );
+}
+
+function libraryDisplayName(lib: AttachableLibrary): string {
+  return (lib.title || lib.library_title || String(lib.section_id)).trim();
+}
+
+function attachmentDisplayName(att: OverlayLibraryAttachment): string {
+  return String(att.library_title || att.section_id).trim();
+}
 
 function OptionCards<K extends string>(props: {
   legend: string;
@@ -109,7 +204,15 @@ export function OverlaysControlPanel(props: {
   const [ioBusy, setIoBusy] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
-  const [attachOptions, setAttachOptions] = useState<Record<number, AttachableLibrary[]>>({});
+  const [libraryModal, setLibraryModal] = useState<{
+    recipe: OverlayRecipe;
+    options: AttachableLibrary[];
+    selected: Set<string>;
+    loading: boolean;
+    saving: boolean;
+    saveError: string | null;
+  } | null>(null);
+  const [librariesRunPrompt, setLibrariesRunPrompt] = useState<{ recipeId: number; name: string } | null>(null);
   const [newOpen, setNewOpen] = useState(false);
   const [newName, setNewName] = useState("");
   const [newLane, setNewLane] = useState<"placeholder" | "real">("placeholder");
@@ -211,44 +314,72 @@ export function OverlaysControlPanel(props: {
     }
   };
 
-  const loadAttachOptions = async (recipeId: number) => {
-    setBusyId(recipeId);
+  const refreshRecipesQuiet = useCallback(async () => {
     try {
-      const libs = await getAttachableLibraries(recipeId);
-      setAttachOptions((prev) => ({ ...prev, [recipeId]: libs }));
+      setRecipes(await getOverlayRecipes());
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusyId(null);
+    }
+  }, []);
+
+  const openLibrariesModal = async (recipe: OverlayRecipe) => {
+    setLibraryModal({
+      recipe,
+      options: [],
+      selected: new Set(),
+      loading: true,
+      saving: false,
+      saveError: null,
+    });
+    setError(null);
+    try {
+      const fetched = await getAttachableLibraries(recipe.id);
+      const byKey = new Map(fetched.map((lib) => [overlayLibraryKey(lib), lib]));
+      for (const att of recipe.attachments ?? []) {
+        const key = overlayLibraryKey(att);
+        if (!byKey.has(key)) {
+          byKey.set(key, {
+            server_type: att.server_type,
+            section_id: att.section_id,
+            section_type: att.section_type,
+            library_title: att.library_title ?? undefined,
+            title: att.library_title ?? undefined,
+          });
+        }
+      }
+      const options = sortLibrariesByServerAndName([...byKey.values()], libraryDisplayName);
+      const selected = new Set((recipe.attachments ?? []).map(overlayLibraryKey));
+      setLibraryModal({ recipe, options, selected, loading: false, saving: false, saveError: null });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setLibraryModal(null);
     }
   };
 
-  const onAttach = async (recipeId: number, lib: AttachableLibrary) => {
-    setBusyId(recipeId);
-    try {
-      await attachLibraries(recipeId, [lib]);
-      await reload();
-      setAttachOptions((prev) => {
-        const next = { ...prev };
-        delete next[recipeId];
-        return next;
-      });
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusyId(null);
-    }
+  const toggleLibraryModalSelection = (key: string) => {
+    setLibraryModal((prev) => {
+      if (!prev) return prev;
+      const next = new Set(prev.selected);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return { ...prev, selected: next };
+    });
   };
 
-  const onDetach = async (serverType: string, sectionId: string | number) => {
-    setBusyId(-1);
+  const saveLibrariesModal = async () => {
+    if (!libraryModal) return;
+    setLibraryModal((prev) => (prev ? { ...prev, saving: true, saveError: null } : prev));
     try {
-      await detachOverlayLibrary(serverType, sectionId);
-      await reload();
+      const chosen = libraryModal.options.filter((lib) => libraryModal.selected.has(overlayLibraryKey(lib)));
+      await setOverlayLibraries(libraryModal.recipe, chosen);
+      const name = libraryModal.recipe.name;
+      const recipeId = libraryModal.recipe.id;
+      setLibraryModal(null);
+      await refreshRecipesQuiet();
+      setLibrariesRunPrompt({ recipeId, name });
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusyId(null);
+      const message = e instanceof Error ? e.message : String(e);
+      setLibraryModal((prev) => (prev ? { ...prev, saving: false, saveError: message } : prev));
     }
   };
 
@@ -394,24 +525,6 @@ export function OverlaysControlPanel(props: {
     }
   };
 
-  const laneBadge = (recipe: OverlayRecipe) => {
-    const isReal = recipe.lane === "real";
-    const color = isReal
-      ? isLight
-        ? "border-violet-300 bg-violet-100 text-violet-900"
-        : "border-violet-400/45 bg-violet-500/15 text-violet-200"
-      : isLight
-        ? "border-slate-300 bg-slate-100 text-slate-700"
-        : "border-slate-400/40 bg-[#252b36] text-slate-200";
-    return (
-      <span
-        className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-headline uppercase tracking-wider ${color}`}
-      >
-        {laneLabel(recipe.lane)}
-      </span>
-    );
-  };
-
   if (loading) {
     return <p className={`text-[14px] ${theme.muted}`}>Loading overlays…</p>;
   }
@@ -428,7 +541,7 @@ export function OverlaysControlPanel(props: {
         >
           Overlays
         </h1>
-        <div className="flex flex-wrap items-center justify-end gap-2">
+        <div className="flex flex-wrap items-start justify-end gap-2">
           <input
             ref={importInputRef}
             type="file"
@@ -455,36 +568,41 @@ export function OverlaysControlPanel(props: {
             </span>
             Import
           </button>
-          <button
-            type="button"
-            className={`flex items-center gap-1.5 rounded-lg px-4 py-2 text-[14px] font-headline uppercase tracking-wider ${FG_ON_ACCENT_TEXT_CLASS}`}
-            style={accentFilledStyle(accentHex)}
-            onClick={() => setNewOpen(true)}
-          >
-            <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
-              add
-            </span>
-            New overlay
-          </button>
+          <div className="flex flex-col items-stretch gap-2">
+            <button
+              type="button"
+              className={`flex items-center justify-center gap-1.5 rounded-lg px-4 py-2 text-[14px] font-headline uppercase tracking-wider ${FG_ON_ACCENT_TEXT_CLASS}`}
+              style={accentFilledStyle(accentHex)}
+              onClick={() => setNewOpen(true)}
+            >
+              <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
+                add
+              </span>
+              New overlay
+            </button>
+            {props.onOpenPosterLanguageSettings ? (
+              <button
+                type="button"
+                className={`flex items-center justify-center gap-1.5 rounded-lg border px-4 py-2 text-[14px] font-headline uppercase tracking-wider ${
+                  isLight
+                    ? "border-slate-200 text-slate-700 hover:bg-slate-50"
+                    : "border-[#424753]/60 text-slate-200 hover:bg-[#1e2430]"
+                }`}
+                onClick={props.onOpenPosterLanguageSettings}
+              >
+                <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
+                  translate
+                </span>
+                Poster language
+              </button>
+            ) : null}
+          </div>
         </div>
       </div>
 
       <p className={`mb-5 max-w-3xl text-[14px] leading-relaxed ${theme.muted}`}>
         Saved layouts and which libraries they apply to. Edit designs in Studio, attach libraries here, then Run now.
         Enabled overlays follow the overlay sync schedule (Settings → Library sync).
-        {props.onOpenPosterLanguageSettings ? (
-          <>
-            {" "}
-            <button
-              type="button"
-              className="underline hover:opacity-90"
-              onClick={props.onOpenPosterLanguageSettings}
-            >
-              Poster language
-            </button>{" "}
-            is under Settings.
-          </>
-        ) : null}
       </p>
 
       {error ? <p className="mb-3 text-[14px] text-red-400">{error}</p> : null}
@@ -558,19 +676,19 @@ export function OverlaysControlPanel(props: {
           <div className={`${OVERLAYS_ROW_GRID} px-4 py-2 text-[11px] font-headline uppercase tracking-widest ${theme.muted}`}>
             <span className="w-4" />
             <span>Overlay</span>
-            <span>Libraries</span>
+            <span>Applies to</span>
             <span>Last run</span>
             <span>On</span>
             <span className="w-[7.5rem]" />
           </div>
           <ul className={isLight ? "divide-y divide-slate-200/80" : "divide-y divide-[#424753]/15"}>
             {visibleRecipes.map((recipe) => {
-              const attachments = recipe.attachments ?? [];
+              const attachments = sortLibrariesByServerAndName(
+                recipe.attachments ?? [],
+                attachmentDisplayName,
+              );
               const running = busyId === recipe.id;
               const rowBusy = busyId === recipe.id;
-              const libNames = attachments
-                .map((a) => `${a.library_title || a.section_id} (${a.server_type})`)
-                .join(", ");
               return (
                 <li
                   key={recipe.id}
@@ -583,79 +701,47 @@ export function OverlaysControlPanel(props: {
                     ariaLabel={`Select ${recipe.name}`}
                     onChange={() => toggleSelected(recipe.id)}
                   />
-                  <button type="button" onClick={() => props.onEditStudio(recipe.id)} className="min-w-0 text-left">
-                    <span className="flex min-w-0 items-center gap-2">
+                  <div className="min-w-0 space-y-2">
+                    <button type="button" onClick={() => props.onEditStudio(recipe.id)} className="min-w-0 text-left">
                       <span
-                        className={`truncate text-[15px] ${isLight ? "text-slate-900 hover:text-sky-800" : "text-slate-100 hover:text-white"}`}
+                        className={`block truncate text-[15px] ${isLight ? "text-slate-900 hover:text-sky-800" : "text-slate-100 hover:text-white"}`}
                       >
                         {recipe.name}
                       </span>
-                      {laneBadge(recipe)}
-                    </span>
-                    <span className={`mt-0.5 block truncate text-[12px] ${theme.muted}`}>
-                      {typeLabel(recipe)} · {recipe.profile_key}
-                    </span>
-                  </button>
-                  <div className="min-w-0 space-y-1.5 pt-0.5">
-                    {attachments.length === 0 ? (
-                      <span className={`text-[12px] ${theme.muted}`}>None attached</span>
-                    ) : (
-                      <span
-                        className={`block truncate text-[13px] ${isLight ? "text-slate-600" : "text-slate-400"}`}
-                        title={libNames}
-                      >
-                        {libNames}
+                      <span className={`mt-0.5 block truncate text-[11px] font-mono ${theme.muted}`} title={recipe.profile_key}>
+                        {recipe.profile_key}
                       </span>
-                    )}
+                    </button>
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {attachments.map((att) => (
-                        <span key={att.id} className={theme.pinTag}>
-                          <span className={`max-w-[8rem] truncate ${theme.pinTitle}`}>
-                            {att.library_title || att.section_id}
-                          </span>
-                          <button
-                            type="button"
-                            className={theme.iconAction}
-                            title="Detach library"
-                            disabled={busyId !== null}
-                            onClick={() => void onDetach(att.server_type, att.section_id)}
-                          >
-                            <span className="material-symbols-outlined" style={{ fontSize: 16 }}>
-                              close
-                            </span>
-                          </button>
+                      {attachments.length === 0 ? (
+                        <span className={`text-[13px] ${isLight ? "text-slate-600" : "text-slate-300"}`}>
+                          No libraries attached
                         </span>
-                      ))}
+                      ) : (
+                        attachments.map((att) => (
+                          <LibraryAttachmentChip key={att.id} att={att} isLight={isLight} />
+                        ))
+                      )}
                       <button
                         type="button"
                         disabled={rowBusy}
-                        onClick={() => void loadAttachOptions(recipe.id)}
-                        className={`rounded-md border border-dashed px-2 py-0.5 text-[11px] font-headline uppercase tracking-wider disabled:opacity-40 ${theme.chipInactive}`}
+                        onClick={() => void openLibrariesModal(recipe)}
+                        className={`rounded-md border border-dashed px-2 py-1 text-[11px] font-headline uppercase tracking-wider disabled:opacity-40 ${theme.chipInactive}`}
                       >
-                        Attach
+                        {attachments.length === 0 ? "Attach libraries" : "Manage libraries"}
                       </button>
                     </div>
-                    {attachOptions[recipe.id]?.length ? (
-                      <select
-                        className={`${theme.selectField} mt-1 max-w-full text-[12px]`}
-                        defaultValue=""
-                        onChange={(e) => {
-                          const idx = Number(e.target.value);
-                          const lib = attachOptions[recipe.id]?.[idx];
-                          if (lib) void onAttach(recipe.id, lib);
-                          e.target.value = "";
-                        }}
+                  </div>
+                  <div className="flex min-w-0 flex-col items-start gap-1 pt-0.5">
+                    {overlayAppliesToLabels(recipe).map((label) => (
+                      <span
+                        key={label}
+                        className="rounded-full px-2 py-0.5 text-[11px] font-medium leading-snug"
+                        style={{ backgroundColor: `${accentHex}26`, color: accentHex }}
                       >
-                        <option value="" disabled>
-                          Choose library
-                        </option>
-                        {attachOptions[recipe.id].map((lib, i) => (
-                          <option key={`${lib.server_type}-${lib.section_id}`} value={String(i)}>
-                            {(lib.title || lib.library_title || lib.section_id) + ` (${lib.server_type})`}
-                          </option>
-                        ))}
-                      </select>
-                    ) : null}
+                        {label}
+                      </span>
+                    ))}
                   </div>
                   <div className={`min-w-0 pt-0.5 text-[13px] ${isLight ? "text-slate-600" : "text-slate-400"}`}>
                     {formatLastRun(recipe)}
@@ -724,6 +810,115 @@ export function OverlaysControlPanel(props: {
         Run now applies the layout to attached libraries. Real file overlays upload via your media server API and do not
         change files on disk.
       </p>
+
+      {librariesRunPrompt ? (
+        <ConfirmModal
+          title="Libraries saved"
+          message={`"${librariesRunPrompt.name}" is linked to your selected libraries. Run it now, or wait for the overlay sync schedule.`}
+          accentHex={accentHex}
+          themeMode={themeMode}
+          cancelLabel="Wait"
+          confirmLabel="Run now"
+          onCancel={() => setLibrariesRunPrompt(null)}
+          onConfirm={() => {
+            const id = librariesRunPrompt.recipeId;
+            setLibrariesRunPrompt(null);
+            void onRun(id);
+          }}
+        />
+      ) : null}
+
+      {libraryModal ? (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/70 backdrop-blur-sm px-4 py-8 overflow-y-auto">
+          <div className={`w-full max-w-lg ${theme.blockCard} my-auto overflow-hidden`}>
+            <div className={`border-b px-5 py-4 ${theme.divider}`}>
+              <h3 className={`text-[18px] font-bold font-headline ${isLight ? "text-slate-900" : "text-white"}`}>
+                Libraries for {libraryModal.recipe.name}
+              </h3>
+              <p className={`mt-1 text-[14px] leading-relaxed ${theme.muted}`}>
+                Choose which libraries use this overlay. Changes apply when you save.
+              </p>
+            </div>
+            <div className="max-h-[min(28rem,60vh)] overflow-y-auto px-5 py-4 space-y-4">
+              {libraryModal.loading ? (
+                <p className={`text-[14px] ${theme.muted}`}>Loading libraries…</p>
+              ) : libraryModal.options.length === 0 ? (
+                <p className={`text-[14px] ${theme.muted}`}>No matching libraries are configured for this overlay.</p>
+              ) : (
+                MEDIA_SERVER_GROUPS.map((group) => {
+                  const libs = libraryModal.options.filter(
+                    (lib) => String(lib.server_type).toLowerCase() === group.id,
+                  );
+                  if (!libs.length) return null;
+                  return (
+                    <div key={group.id} className="space-y-2">
+                      <p className={theme.sectionLabel}>{group.label}</p>
+                      <ul className="space-y-2">
+                        {libs.map((lib) => {
+                          const key = overlayLibraryKey(lib);
+                          return (
+                            <li key={key}>
+                              <label
+                                className={`flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2 ${
+                                  isLight ? "border-slate-200/80" : "border-[#424753]/40"
+                                }`}
+                              >
+                                <BrandCheckbox
+                                  checked={libraryModal.selected.has(key)}
+                                  size="sm"
+                                  accentHex={accentHex}
+                                  themeMode={themeMode}
+                                  align="start"
+                                  ariaLabel={`Attach ${libraryDisplayName(lib)}`}
+                                  onChange={() => toggleLibraryModalSelection(key)}
+                                />
+                                <span className="min-w-0 pt-0.5">
+                                  <span
+                                    className={`block text-[14px] ${isLight ? "text-slate-900" : "text-slate-100"}`}
+                                  >
+                                    {libraryDisplayName(lib)}
+                                  </span>
+                                  <span className={`text-[12px] capitalize ${theme.muted}`}>{lib.section_type}</span>
+                                </span>
+                              </label>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+            <div className={`border-t px-5 py-4 space-y-3 ${theme.divider}`}>
+              {libraryModal.saveError ? (
+                <p className="text-[14px] leading-snug text-red-400" role="alert">
+                  {libraryModal.saveError}
+                </p>
+              ) : null}
+              <div className="flex flex-wrap justify-end gap-3">
+              <button
+                type="button"
+                disabled={libraryModal.saving}
+                onClick={() => setLibraryModal(null)}
+                className={theme.cancelButton}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={libraryModal.loading || libraryModal.saving}
+                className={`px-4 py-2 rounded-lg text-[13px] font-headline uppercase tracking-wider disabled:opacity-45 ${FG_ON_ACCENT_TEXT_CLASS}`}
+                style={accentFilledStyle(accentHex)}
+                onClick={() => void saveLibrariesModal()}
+              >
+                {libraryModal.saving ? "Saving…" : "Save libraries"}
+              </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {newOpen ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm px-4 py-8 overflow-y-auto">

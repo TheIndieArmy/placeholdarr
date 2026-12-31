@@ -115,11 +115,19 @@ export async function importOverlays(
   return { created_count: data.created_count ?? 0, errors: data.errors ?? [] };
 }
 
-export async function detachOverlayLibrary(serverType: string, sectionId: string | number): Promise<void> {
-  await postJson(
-    `/api/overlay-recipes/detach?server_type=${encodeURIComponent(serverType)}&section_id=${encodeURIComponent(String(sectionId))}`,
-    {},
-  );
+export async function detachOverlayLibrary(
+  serverType: string,
+  sectionId: string | number,
+  recipeId?: number,
+): Promise<void> {
+  const params = new URLSearchParams({
+    server_type: serverType,
+    section_id: String(sectionId),
+  });
+  if (recipeId != null) {
+    params.set("recipe_id", String(recipeId));
+  }
+  await postJson(`/api/overlay-recipes/detach?${params.toString()}`, {});
 }
 
 export type AttachableLibrary = {
@@ -137,7 +145,20 @@ export async function getAttachableLibraries(recipeId: number): Promise<Attachab
   return data.libraries ?? [];
 }
 
-export async function attachLibraries(recipeId: number, libraries: AttachableLibrary[]): Promise<OverlayRecipe> {
+export function overlayLibraryKey(lib: { server_type: string; section_id: string | number }): string {
+  const st = String(lib.server_type || "plex")
+    .trim()
+    .toLowerCase();
+  const raw = String(lib.section_id ?? "").trim();
+  const sid = /^\d+$/.test(raw) ? String(parseInt(raw, 10)) : raw;
+  return `${st}:${sid}`;
+}
+
+export async function attachLibraries(
+  recipeId: number,
+  libraries: AttachableLibrary[],
+  options?: { replace?: boolean },
+): Promise<OverlayRecipe> {
   const data = await postJson<{ recipe: OverlayRecipe }>(`/api/overlay-recipes/${recipeId}/attach`, {
     libraries: libraries.map((lib) => ({
       server_type: lib.server_type,
@@ -145,7 +166,28 @@ export async function attachLibraries(recipeId: number, libraries: AttachableLib
       section_type: lib.section_type,
       title: lib.title ?? lib.library_title,
     })),
-    replace: false,
+    replace: options?.replace ?? false,
+  });
+  return data.recipe;
+}
+
+function attachableLibraryPayload(lib: AttachableLibrary): AttachableLibrary {
+  return {
+    server_type: lib.server_type,
+    section_id: lib.section_id,
+    section_type: lib.section_type,
+    title: lib.title ?? lib.library_title,
+    library_title: lib.library_title ?? lib.title,
+  };
+}
+
+/** Set attachments to exactly the selected libraries (one validated API sync). */
+export async function setOverlayLibraries(
+  recipe: OverlayRecipe,
+  libraries: AttachableLibrary[],
+): Promise<OverlayRecipe> {
+  const data = await putJson<{ recipe: OverlayRecipe }>(`/api/overlay-recipes/${recipe.id}/libraries`, {
+    libraries: libraries.map(attachableLibraryPayload),
   });
   return data.recipe;
 }

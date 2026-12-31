@@ -1036,7 +1036,7 @@ def run_lite_sync(*, trigger: TaskTrigger = "scheduled", task_run_id: int | None
         result["orphan_placeholders"] = run_orphan_placeholder_cleanup()
 
         try:
-            from services.source_of_truth.placeholder_art_reconciler import enqueue_placeholder_art_refresh
+            from services.placeholder_overlay_recipe import enqueue_placeholder_overlays_for_ids
 
             ph_ids = _placeholder_ids_for_entity_rows(
                 movie_row_ids=movie_row_ids,
@@ -1044,7 +1044,11 @@ def run_lite_sync(*, trigger: TaskTrigger = "scheduled", task_run_id: int | None
             )
             if ph_ids:
                 # Lite art enqueue has no task_run_id; leave art off this run's live (plan v1).
-                result["placeholder_art_refresh"] = enqueue_placeholder_art_refresh(ph_ids)
+                result["placeholder_art_refresh"] = enqueue_placeholder_overlays_for_ids(
+                    ph_ids,
+                    source="full_sync",
+                    skip_determination=False,
+                )
         except Exception as art_exc:
             logger.warning(f"Lite sync art refresh enqueue failed: {art_exc}", extra={"emoji_type": "warning"})
 

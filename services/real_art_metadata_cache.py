@@ -228,14 +228,108 @@ def resolve_non_arr_source_art(
     existing_backup_path: str | None = None,
     archive_poster: bool = True,
     overlay_sha256: str | None = None,
+    arr_movie: Any = None,
+    arr_series: Any = None,
+    arr_season: Any = None,
 ) -> tuple[str | None, str | None]:
-    """Return (compose_source_url, original_backup_path).
+    """Return (compose_source_url, original_backup_path)."""
+    from services.poster_primary_source import (
+        arr_catalog_poster_url,
+        poster_primary_source,
+        primary_poster_fallback_kinds,
+    )
 
-    Overlay base art is whatever is on the media server before upload, archived once.
-    TMDB catalog URLs are used only when no safe player or backup art is available.
-    """
     row = get_or_fetch_metadata_row(session, item, fetch_if_missing=archive_poster)
     backup: str | None = str(existing_backup_path or "").strip() or None
+
+    arr_url = arr_catalog_poster_url(arr_movie or arr_season or arr_series)
+    catalog = _catalog_poster_fallback_url(row)
+
+    for kind in primary_poster_fallback_kinds():
+        if kind == "arr" and arr_url:
+            return arr_url, backup
+        if kind == "tmdb" and catalog:
+            if poster_primary_source() == POSTER_PRIMARY_PLAYER:
+                logger.info(
+                    f"Real art compose fallback to TMDB catalog item_id={item.item_id} "
+                    f"(no clean player snapshot)",
+                    extra={"emoji_type": "info"},
+                )
+            return catalog, backup
+        if kind == "player":
+            player_url, backup = _resolve_player_live_source_art(
+                item,
+                backup=backup,
+                archive_poster=archive_poster,
+                overlay_sha256=overlay_sha256,
+            )
+            if player_url:
+                return player_url, backup
+
+    file_url = backup_file_url(backup)
+    if file_url and backup and not backup_matches_overlay_sha(backup, overlay_sha256):
+        return file_url, backup
+    return None, backup
+
+
+def iter_clean_revert_source_candidates(
+    session,
+    item: ServerLibraryItem,
+    *,
+    existing_backup_path: str | None = None,
+    overlay_sha256: str | None = None,
+    arr_movie: Any = None,
+    arr_series: Any = None,
+    arr_season: Any = None,
+) -> list[tuple[str, str]]:
+    """Ordered clean art URLs for revert (current poster-source policy, snapshot first)."""
+    from services.poster_primary_source import arr_catalog_poster_url, primary_poster_fallback_kinds
+
+    seen: set[str] = set()
+    ordered: list[tuple[str, str]] = []
+
+    def _add(label: str, url: str | None) -> None:
+        text = str(url or "").strip()
+        if not text or text in seen:
+            return
+        seen.add(text)
+        ordered.append((label, text))
+
+    backup: str | None = str(existing_backup_path or "").strip() or None
+    if backup and not backup_matches_overlay_sha(backup, overlay_sha256):
+        _add("archived snapshot", backup_file_url(backup))
+
+    row = get_or_fetch_metadata_row(session, item, fetch_if_missing=False)
+    arr_url = arr_catalog_poster_url(arr_movie or arr_season or arr_series)
+    catalog = _catalog_poster_fallback_url(row)
+
+    for kind in primary_poster_fallback_kinds():
+        if kind == "arr":
+            if arr_url:
+                _add("revert arr sync poster", arr_url)
+        elif kind == "tmdb":
+            if catalog:
+                _add("revert tmdb catalog", catalog)
+        elif kind == "player":
+            player_url, _backup_after = _resolve_player_live_source_art(
+                item,
+                backup=backup,
+                archive_poster=False,
+                overlay_sha256=overlay_sha256,
+            )
+            if player_url:
+                _add("revert media server poster", player_url)
+
+    return ordered
+
+
+def _resolve_player_live_source_art(
+    item: ServerLibraryItem,
+    *,
+    backup: str | None,
+    archive_poster: bool,
+    overlay_sha256: str | None,
+) -> tuple[str | None, str | None]:
     live_url = str(item.poster_fetch_url or "").strip()
     if archive_poster and live_url:
         archive_existing = backup
@@ -271,15 +365,6 @@ def resolve_non_arr_source_art(
                     return live_url, backup
             elif not backup_ok:
                 return live_url, backup
-
-    catalog = _catalog_poster_fallback_url(row)
-    if catalog:
-        logger.info(
-            f"Real art compose fallback to TMDB catalog item_id={item.item_id} "
-            f"(no clean player snapshot)",
-            extra={"emoji_type": "info"},
-        )
-        return catalog, backup
 
     file_url = backup_file_url(backup)
     if file_url and backup and not backup_matches_overlay_sha(backup, overlay_sha256):

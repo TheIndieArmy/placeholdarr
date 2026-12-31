@@ -205,6 +205,9 @@ def _compose_player_first_overlay(
         existing_backup_path=prior_backup or None,
         archive_poster=not fingerprint_only,
         overlay_sha256=overlay_sha or None,
+        arr_movie=arr_movie,
+        arr_series=arr_series,
+        arr_season=arr_season,
     )
     if not source_url:
         return _PlayerFirstComposeResult(
@@ -273,6 +276,7 @@ def _target_dict(
     profile_key: str,
     coming_soon_label: str | None = None,
     recipe_id: int | None = None,
+    overwrite_manual: bool | None = None,
 ) -> dict[str, Any]:
     sid = int(section_id) if str(section_id).isdigit() else section_id
     out: dict[str, Any] = {
@@ -286,7 +290,123 @@ def _target_dict(
     }
     if recipe_id is not None:
         out["recipe_id"] = int(recipe_id)
+    if overwrite_manual is not None:
+        out["overwrite_manual"] = bool(overwrite_manual)
     return out
+
+
+def _real_recipe_attachment_from_row(row: dict[str, Any]) -> dict[str, Any]:
+    pk = str(row.get("profile_key") or "")
+    if pk:
+        media, _availability, variant = parse_profile_key(pk)
+    else:
+        media = str(row.get("media_type") or "movie")
+        variant = str(row.get("variant") or "default")
+    rid = row.get("recipe_id")
+    try:
+        recipe_id = int(rid) if rid is not None else None
+    except (TypeError, ValueError):
+        recipe_id = None
+    return {
+        "recipe_id": recipe_id,
+        "profile_key": pk,
+        "media_type": str(media or "movie").strip().lower(),
+        "variant": str(variant or "default").strip().lower(),
+        "overwrite_manual": bool(row.get("overwrite_manual")),
+        "include_seasons": bool(row.get("include_seasons")),
+    }
+
+
+def _pick_real_recipe_attachment(
+    attachments: list[dict[str, Any]],
+    *,
+    media_type: str,
+    coming_soon: bool = False,
+) -> dict[str, Any] | None:
+    """Choose the overlay recipe slot for a title (default vs coming soon, movie vs tv)."""
+    want_variant = "coming_soon" if coming_soon else "default"
+    media = str(media_type or "").strip().lower()
+    pool = [a for a in attachments if str(a.get("media_type") or "").strip().lower() == media]
+    if not pool:
+        pool = list(attachments)
+    for att in pool:
+        if str(att.get("variant") or "default").strip().lower() == want_variant:
+            return att
+    for att in pool:
+        if str(att.get("variant") or "default").strip().lower() == "default":
+            return att
+    return pool[0] if pool else None
+
+
+@dataclass(frozen=True)
+class _RealLibRecipeCtx:
+    recipe_id: int | None
+    overwrite_manual: bool | None
+    profile_key: str
+    variants: frozenset[str]
+
+
+def _real_lib_recipe_context(
+    lib: dict[str, Any],
+    *,
+    media_type: str,
+    coming_soon: bool = False,
+) -> _RealLibRecipeCtx:
+    attachments = lib.get("recipe_attachments")
+    if isinstance(attachments, list) and attachments:
+        picked = _pick_real_recipe_attachment(
+            attachments, media_type=media_type, coming_soon=coming_soon
+        )
+        att = picked or _real_recipe_attachment_from_row(lib)
+    else:
+        att = _real_recipe_attachment_from_row(lib)
+    pk = str(att.get("profile_key") or lib.get("profile_key") or "")
+    variant = parse_profile_variant(pk)
+    rid = att.get("recipe_id")
+    if rid is None:
+        rid = lib.get("recipe_id")
+    try:
+        recipe_id = int(rid) if rid is not None else None
+    except (TypeError, ValueError):
+        recipe_id = None
+    ow = att.get("overwrite_manual")
+    if ow is not None:
+        overwrite_manual = bool(ow)
+    else:
+        lib_ow = lib.get("overwrite_manual")
+        overwrite_manual = bool(lib_ow) if lib_ow is not None else None
+    return _RealLibRecipeCtx(
+        recipe_id=recipe_id,
+        overwrite_manual=overwrite_manual,
+        profile_key=pk,
+        variants=frozenset({variant}),
+    )
+
+
+def _merge_real_library_attachments(libraries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One library scan per section; keep every attached overlay recipe."""
+    merged: dict[tuple[str, str], dict[str, Any]] = {}
+    order: list[tuple[str, str]] = []
+    for row in libraries:
+        st = normalize_server_type(str(row.get("server_type") or "plex"))
+        sid_key = _section_id_key(row.get("section_id"))
+        key = (st, sid_key)
+        att = _real_recipe_attachment_from_row(row)
+        if key not in merged:
+            base = dict(row)
+            base["recipe_attachments"] = [att]
+            if att.get("recipe_id") is not None:
+                base["recipe_id"] = att["recipe_id"]
+            merged[key] = base
+            order.append(key)
+            continue
+        base = merged[key]
+        base.setdefault("recipe_attachments", [])
+        base["recipe_attachments"].append(att)
+        base["include_seasons"] = bool(base.get("include_seasons")) or bool(row.get("include_seasons"))
+        if row.get("overwrite_manual"):
+            base["overwrite_manual"] = True
+    return [merged[k] for k in order]
 
 
 def _lookup_state(
@@ -712,7 +832,7 @@ def _real_art_log_item(
 ) -> None:
     if phase == "collect":
         _record_real_art_collect_stat(collect_stats, decision=decision, reason=reason)
-    logger.info(
+    logger.debug(
         f"Real art {phase}: section={section_id} ({section_title}) "
         f'{entity_type} "{title}" rating_key={rating_key or "-"} -> {decision} ({reason})',
         extra={"emoji_type": "refresh"},
@@ -873,6 +993,7 @@ def _decide_movie_target(
                 entity_id=int(movie.id),
                 profile_key=pk,
                 recipe_id=recipe_id,
+                overwrite_manual=overwrite_manual,
             ),
             "title": title,
             "source_mode": "arr",
@@ -947,6 +1068,7 @@ def _decide_series_target(
                 entity_id=int(series.id),
                 profile_key=pk,
                 recipe_id=recipe_id,
+                overwrite_manual=overwrite_manual,
             ),
             "title": title,
             "source_mode": "arr",
@@ -1013,6 +1135,7 @@ def _decide_server_library_target(
                 entity_id=0,
                 profile_key=pk,
                 recipe_id=recipe_id,
+                overwrite_manual=overwrite_manual,
             ),
             "title": item.title if item is not None else str(hit.get("title") or rk),
             "source_mode": "server",
@@ -1071,14 +1194,10 @@ def _collect_season_targets_for_series(
     if not lib.get("include_seasons"):
         return
     server_type = str(lib.get("server_type") or "plex")
-    lib_recipe_id = lib.get("recipe_id")
-    try:
-        lib_recipe_id = int(lib_recipe_id) if lib_recipe_id is not None else None
-    except (TypeError, ValueError):
-        lib_recipe_id = None
-    lib_overwrite = lib.get("overwrite_manual")
-    if lib_overwrite is not None:
-        lib_overwrite = bool(lib_overwrite)
+    recipe_ctx = _real_lib_recipe_context(lib, media_type="tv")
+    lib_recipe_id = recipe_ctx.recipe_id
+    lib_overwrite = recipe_ctx.overwrite_manual
+    season_variants = set(recipe_ctx.variants)
     eps = _series_episodes_with_files(session, int(series.id))
     show_item = fetch_server_library_item(
         server_type,
@@ -1130,7 +1249,7 @@ def _collect_season_targets_for_series(
                 show_meta_json=show_meta_json,
                 show_guid_keys=guid_keys,
                 tmdb_id=tmdb_id,
-                variants=variants,
+                variants=season_variants,
                 fingerprint_only=fingerprint_only,
                 season_entity_id=int(season_row.id),
                 arr_series=series,
@@ -1198,14 +1317,10 @@ def _collect_server_season_targets_for_show(
     if not lib.get("include_seasons"):
         return
     server_type = str(lib.get("server_type") or "plex")
-    lib_recipe_id = lib.get("recipe_id")
-    try:
-        lib_recipe_id = int(lib_recipe_id) if lib_recipe_id is not None else None
-    except (TypeError, ValueError):
-        lib_recipe_id = None
-    lib_overwrite = lib.get("overwrite_manual")
-    if lib_overwrite is not None:
-        lib_overwrite = bool(lib_overwrite)
+    recipe_ctx = _real_lib_recipe_context(lib, media_type="tv")
+    lib_recipe_id = recipe_ctx.recipe_id
+    lib_overwrite = recipe_ctx.overwrite_manual
+    season_variants = set(recipe_ctx.variants)
     show_item = fetch_server_library_item(
         server_type,
         section_id=sid,
@@ -1239,7 +1354,7 @@ def _collect_server_season_targets_for_show(
             show_meta_json=show_meta_json,
             show_guid_keys=guid_keys,
             tmdb_id=tmdb_id,
-            variants=variants,
+            variants=season_variants,
             fingerprint_only=fingerprint_only,
             recipe_id=lib_recipe_id,
             overwrite_manual=lib_overwrite,
@@ -1348,6 +1463,7 @@ def _decide_server_season_target(
                 entity_id=eid,
                 profile_key=pk,
                 recipe_id=recipe_id,
+                overwrite_manual=overwrite_manual,
             ),
             "title": season_title,
             "show_title": show_title,
@@ -1481,14 +1597,6 @@ def _collect_full_library_section(
     movie_filter = {int(x) for x in (movie_ids or [])}
     series_filter = {int(x) for x in (series_ids or [])}
     server_type = str(lib.get("server_type") or "plex")
-    lib_recipe_id = lib.get("recipe_id")
-    try:
-        lib_recipe_id = int(lib_recipe_id) if lib_recipe_id is not None else None
-    except (TypeError, ValueError):
-        lib_recipe_id = None
-    lib_overwrite = lib.get("overwrite_manual")
-    if lib_overwrite is not None:
-        lib_overwrite = bool(lib_overwrite)
     unique = unique_items_for_section(server_type, index)
     queued_rks: set[str] = set()
     etype = "movie" if stype == "movie" else "series"
@@ -1507,6 +1615,11 @@ def _collect_full_library_section(
         if stype == "show" and series_filter:
             if not isinstance(arr_row, Series) or int(arr_row.id) not in series_filter:
                 continue
+        media_kind = "movie" if stype == "movie" else "tv"
+        recipe_ctx = _real_lib_recipe_context(lib, media_type=media_kind)
+        item_variants = set(recipe_ctx.variants)
+        lib_recipe_id = recipe_ctx.recipe_id
+        lib_overwrite = recipe_ctx.overwrite_manual
         if stype == "movie" and isinstance(arr_row, Movie):
             item_target, reason = _decide_movie_target(
                 session,
@@ -1514,7 +1627,7 @@ def _collect_full_library_section(
                 section_id=sid,
                 movie=arr_row,
                 hit=hit,
-                variants=variants,
+                variants=item_variants,
                 scope=scope,
                 fingerprint_only=fingerprint_only,
                 placeholder_path_keys=ph_paths,
@@ -1528,7 +1641,7 @@ def _collect_full_library_section(
                 section_id=sid,
                 series=arr_row,
                 hit=hit,
-                variants=variants,
+                variants=item_variants,
                 scope=scope,
                 fingerprint_only=fingerprint_only,
                 placeholder_path_keys=ph_paths,
@@ -1542,7 +1655,7 @@ def _collect_full_library_section(
                 section_id=sid,
                 hit=hit,
                 guid_keys=guid_keys,
-                variants=variants,
+                variants=item_variants,
                 entity_type=etype,
                 fingerprint_only=fingerprint_only,
                 placeholder_path_keys=ph_paths,
@@ -1590,7 +1703,7 @@ def _collect_full_library_section(
                 rk=rk,
                 title=title,
                 guid_keys=guid_keys,
-                variants=variants,
+                variants=item_variants,
                 targets=targets,
                 queued_rks=queued_rks,
                 fingerprint_only=fingerprint_only,
@@ -1615,7 +1728,7 @@ def _collect_full_library_section(
                 guid_keys=guid_keys,
                 targets=targets,
                 queued_rks=queued_rks,
-                variants=variants,
+                variants=item_variants,
                 fingerprint_only=fingerprint_only,
                 pending_batch=pending_batch,
                 on_batch=on_batch,
@@ -1679,6 +1792,7 @@ def collect_real_art_targets(
         for row in libraries
         if not _is_configured_placeholder_library(str(row.get("server_type") or "plex"), row.get("section_id"))
     ]
+    libraries = _merge_real_library_attachments(libraries)
     placeholder_path_keys = _load_placeholder_path_keys(session)
     kinds = set((layout_art or {}).get("kinds") or ["movie", "tv"])
     _layout_variants = (layout_art or {}).get("variants") if isinstance(layout_art, dict) else None
@@ -1698,17 +1812,9 @@ def collect_real_art_targets(
         stype = str(lib.get("section_type") or "movie")
         section_title = str(lib.get("title") or f"section_{sid}")
         scope = str(lib.get("overlay_scope") or real_overlay_scope()).strip().lower()
-        lib_recipe_id = lib.get("recipe_id")
-        try:
-            lib_recipe_id = int(lib_recipe_id) if lib_recipe_id is not None else None
-        except (TypeError, ValueError):
-            lib_recipe_id = None
-        lib_overwrite = lib.get("overwrite_manual")
-        if lib_overwrite is not None:
-            lib_overwrite = bool(lib_overwrite)
         index = section_provider_index(server_type, sid, stype)
         if scope == REAL_POSTER_SCOPE_FULL_LIBRARY:
-            logger.info(
+            logger.debug(
                 f"Real art scan: server={server_type} section={sid} ({section_title}) type={stype} "
                 f"provider_index={len(index)} scope=full_library (all library titles in section)",
                 extra={"emoji_type": "refresh"},
@@ -1743,7 +1849,7 @@ def collect_real_art_targets(
         logged_rks: set[str] = set()
         if collect_stats is not None:
             collect_stats["scan_total"] = int(collect_stats.get("scan_total") or 0) + len(index)
-        logger.info(
+        logger.debug(
             f"Real art scan: server={server_type} section={sid} ({section_title}) type={stype} "
             f"provider_index={len(index)} scope=arr_catalog (Arr titles with files in this section)",
             extra={"emoji_type": "refresh"},
@@ -1785,18 +1891,19 @@ def collect_real_art_targets(
                         collect_stats=collect_stats,
                     )
                     continue
+                movie_ctx = _real_lib_recipe_context(lib, media_type="movie")
                 item_target, reason = _decide_movie_target(
                     session,
                     server_type=server_type,
                     section_id=sid,
                     movie=movie,
                     hit=hit,
-                    variants=variants,
+                    variants=set(movie_ctx.variants),
                     scope=scope,
                     fingerprint_only=fingerprint_only,
                     placeholder_path_keys=placeholder_path_keys,
-                    recipe_id=lib_recipe_id,
-                    overwrite_manual=lib_overwrite,
+                    recipe_id=movie_ctx.recipe_id,
+                    overwrite_manual=movie_ctx.overwrite_manual,
                 )
                 rk = str(hit["rating_key"])
                 decision = "queue" if item_target else "skip"
@@ -1853,18 +1960,19 @@ def collect_real_art_targets(
                         collect_stats=collect_stats,
                     )
                     continue
+                tv_ctx = _real_lib_recipe_context(lib, media_type="tv")
                 item_target, reason = _decide_series_target(
                     session,
                     server_type=server_type,
                     section_id=sid,
                     series=series,
                     hit=hit,
-                    variants=variants,
+                    variants=set(tv_ctx.variants),
                     scope=scope,
                     fingerprint_only=fingerprint_only,
                     placeholder_path_keys=placeholder_path_keys,
-                    recipe_id=lib_recipe_id,
-                    overwrite_manual=lib_overwrite,
+                    recipe_id=tv_ctx.recipe_id,
+                    overwrite_manual=tv_ctx.overwrite_manual,
                 )
                 rk = str(hit["rating_key"])
                 decision = "queue" if item_target else "skip"
@@ -1904,7 +2012,7 @@ def collect_real_art_targets(
                     rk=rk,
                     title=title,
                     guid_keys=hit_guid_keys,
-                    variants=variants,
+                    variants=set(tv_ctx.variants),
                     targets=targets,
                     queued_rks=queued_rks,
                     fingerprint_only=fingerprint_only,
@@ -2226,6 +2334,14 @@ def _apply_target(session, target: dict[str, Any]) -> str:
             eps = _series_episodes_with_files(session, int(arr_series.id))
     sn_val = target.get("season_number")
     season_num = int(sn_val) if sn_val is not None else None
+    recipe_id_raw = target.get("recipe_id")
+    try:
+        recipe_id_apply = int(recipe_id_raw) if recipe_id_raw is not None else None
+    except (TypeError, ValueError):
+        recipe_id_apply = None
+    overwrite_apply = target.get("overwrite_manual")
+    if overwrite_apply is not None:
+        overwrite_apply = bool(overwrite_apply)
     composed = _compose_player_first_overlay(
         session,
         server_type=server_type,
@@ -2243,6 +2359,8 @@ def _apply_target(session, target: dict[str, Any]) -> str:
         arr_series=arr_series,
         arr_season=arr_season,
         episodes_with_files=eps,
+        recipe_id=recipe_id_apply,
+        overwrite_manual=overwrite_apply,
     )
     jpeg = composed.jpeg
     pk = composed.profile_key
@@ -2314,6 +2432,9 @@ def _apply_target(session, target: dict[str, Any]) -> str:
 
 
 def _revert_target(session, target: dict[str, Any]) -> str:
+    from services.real_art_compose import compose_clean_jpeg_from_url
+    from services.real_art_metadata_cache import iter_clean_revert_source_candidates
+
     rk = str(target.get("rating_key") or "")
     server_type = str(target.get("server_type") or "plex")
     sid = target.get("section_id")
@@ -2330,59 +2451,62 @@ def _revert_target(session, target: dict[str, Any]) -> str:
         or (str(state.original_backup_path or "").strip() if state else "")
     )
     overlay_sha = str(state.uploaded_jpeg_sha256 or "").strip() if state else ""
-    revert_candidates: list[tuple[str, str]] = []
-    if backup_path and not backup_matches_overlay_sha(backup_path, overlay_sha):
-        backup_url = backup_file_url(backup_path or None)
-        if backup_url:
-            revert_candidates.append(("revert archived snapshot", backup_url))
-    if state:
-        stored = str(state.source_art_url or "").strip()
-        if stored.startswith("file://"):
-            revert_candidates.append(("revert stored snapshot", stored))
     guid_keys = list(target.get("guid_keys") or [])
+    entity_type = str(target.get("entity_type") or "movie")
+    eid = int(target.get("entity_id") or 0)
+    arr_movie, arr_series, arr_season = None, None, None
+    if eid > 0:
+        arr_movie, arr_series, arr_season = _load_entity(session, target)
     item = fetch_server_library_item(
         server_type,
         section_id=sid,
         item_id=rk,
-        entity_type=str(target.get("entity_type") or "movie"),
+        entity_type=entity_type,
         guid_keys=guid_keys,
     )
-    if item:
+    revert_candidates: list[tuple[str, str]] = []
+    if item is not None:
+        revert_candidates = iter_clean_revert_source_candidates(
+            session,
+            item,
+            existing_backup_path=backup_path or None,
+            overlay_sha256=overlay_sha or None,
+            arr_movie=arr_movie,
+            arr_series=arr_series,
+            arr_season=arr_season,
+        )
         row = get_or_fetch_metadata_row(session, item, fetch_if_missing=False)
         if row:
             cat = str(row.localized_poster_url or row.poster_url or "").strip()
             if cat.startswith("http"):
                 catalog_poster_url = cat
-                revert_candidates.append(("revert catalog emergency", cat))
     for label, url in revert_candidates:
-        candidate, _url = compose_clean_catalog_jpeg(source_url=url)
+        candidate, _url = compose_clean_jpeg_from_url(url)
         if candidate and overlay_sha and jpeg_sha256(candidate) == overlay_sha:
-            logger.warning(
-                f"Real art revert: candidate matched overlay hash; skip rating_key={rk}",
-                extra={"emoji_type": "warning"},
+            logger.debug(
+                f"Real art revert: skip overlay hash match rating_key={rk} source={label}",
+                extra={"emoji_type": "debug"},
             )
             continue
         if candidate:
             jpeg = candidate
             clean_source = label
             break
-    if not jpeg:
-        movie, series, season = _load_entity(session, target)
-        if movie is not None or series is not None or season is not None:
-            candidate, _url = compose_clean_catalog_jpeg(movie=movie, series=series, season=season)
-            if candidate:
+    if not jpeg and item is None:
+        if arr_movie is not None or arr_series is not None or arr_season is not None:
+            candidate, _url = compose_clean_catalog_jpeg(
+                movie=arr_movie, series=arr_series, season=arr_season
+            )
+            if candidate and not (overlay_sha and jpeg_sha256(candidate) == overlay_sha):
                 jpeg = candidate
-                clean_source = (
-                    f"revert arr catalog fallback entity_type={target.get('entity_type')} "
-                    f"entity_id={target.get('entity_id')}"
-                )
+                clean_source = "revert arr catalog (server item unavailable)"
     if not jpeg and not revert_candidates:
         clean_source = f"revert no clean source backup={bool(backup_path)}"
         logger.warning(
-            f"Real art revert: no archived snapshot rating_key={rk} section={sid}",
+            f"Real art revert: no revert candidates rating_key={rk} section={sid}",
             extra={"emoji_type": "warning"},
         )
-    logger.info(
+    logger.debug(
         f'Real art revert target server={server_type} section={sid} rating_key={rk} '
         f'"{title}" mode={source_mode} {clean_source} clean_jpeg_bytes={len(jpeg) if jpeg else 0}',
         extra={"emoji_type": "refresh"},
@@ -2408,7 +2532,7 @@ def _revert_target(session, target: dict[str, Any]) -> str:
             row.last_error = None
             row.updated_at = func.now()
             session.add(row)
-        logger.info(
+        logger.debug(
             f"Real art revert ok server={server_type} rating_key={rk} "
             f"bytes={len(jpeg) if jpeg else 0}",
             extra={"emoji_type": "refresh"},
@@ -2435,7 +2559,7 @@ def process_real_art_job(session, job: Job) -> dict[str, Any]:
     mode = str(payload.get("mode") or "apply").strip().lower()
     targets = list(payload.get("targets") or [])
     if mode == "revert":
-        logger.info(
+        logger.debug(
             f"Real art revert batch job_id={job.id} targets={len(targets)} task_run_id={payload.get('task_run_id')}",
             extra={"emoji_type": "refresh"},
         )
@@ -2509,6 +2633,18 @@ def process_real_art_job(session, job: Job) -> dict[str, Any]:
             try_complete_real_art_task_run(session, int(task_run_id), exclude_job_id=int(job.id))
         except Exception as exc:
             logger.warning(f"Real art task completion after commit failed job_id={job.id}: {exc}")
+    if mode == "revert":
+        logger.info(
+            f"Real art revert batch done job_id={job.id} targets={total} reverted={stats.get('reverted', 0)} "
+            f"unlock_only={stats.get('unlock_only', 0)} failed={stats.get('failed', 0)} skipped={stats.get('skipped', 0)}",
+            extra={"emoji_type": "refresh"},
+        )
+    else:
+        logger.info(
+            f"Real art upload batch done job_id={job.id} targets={total} applied={stats.get('applied', 0)} "
+            f"skipped={stats.get('skipped', 0)} failed={stats.get('failed', 0)}",
+            extra={"emoji_type": "refresh"},
+        )
     return {"ok": True, **stats, "scanned": total}
 
 

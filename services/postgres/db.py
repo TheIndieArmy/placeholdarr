@@ -469,6 +469,14 @@ def init_db(engine=None, convert_ts: bool | None = None):
                         extra={'emoji_type': 'error'},
                     )
 
+                try:
+                    _migrate_overlay_library_attachment_slot(engine)
+                except Exception as ex:
+                    logger.error(
+                        f"Runtime overlay attachment slot migration failed: {ex}",
+                        extra={'emoji_type': 'error'},
+                    )
+
                 # Optionally perform timestamp conversions if configured
                 try:
                     if os.getenv('CONVERT_TS') == '1':
@@ -782,6 +790,59 @@ def _ensure_job_notify_trigger(engine):
         f"server_major={server_major or 'unknown'})",
         extra={'emoji_type': 'success'},
     )
+
+
+def _migrate_overlay_library_attachment_slot(engine) -> None:
+    """Drop legacy (server_type, section_id) uniqueness; allow one recipe per slot."""
+    inspector = inspect(engine)
+    if "overlay_library_attachment" not in inspector.get_table_names():
+        return
+
+    backfill = """
+        UPDATE overlay_library_attachment AS att
+        SET
+            lane = r.lane,
+            media_type = r.media_type,
+            variant = r.variant
+        FROM overlay_recipe AS r
+        WHERE r.id = att.recipe_id
+    """
+    try:
+        with engine.connect() as conn:
+            conn.execute(text(backfill.strip()))
+            conn.commit()
+    except Exception as ex:
+        logger.warning(
+            f"overlay attachment slot backfill skipped or partial: {ex}",
+            extra={"emoji_type": "warning"},
+        )
+
+    drop_legacy = "DROP INDEX IF EXISTS ux_overlay_library_attachment_server_section"
+    try:
+        with engine.connect() as conn:
+            conn.execute(text(drop_legacy))
+            conn.commit()
+            logger.info(
+                "Dropped legacy ux_overlay_library_attachment_server_section index (if present)",
+                extra={"emoji_type": "info"},
+            )
+    except Exception as ex:
+        logger.warning(f"Could not drop legacy overlay library index: {ex}", extra={"emoji_type": "warning"})
+
+    create_slot = (
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_overlay_library_attachment_slot "
+        "ON overlay_library_attachment (server_type, section_id, lane, media_type, variant)"
+    )
+    try:
+        with engine.connect() as conn:
+            conn = conn.execution_options(isolation_level="AUTOCOMMIT")
+            conn.execute(text(create_slot))
+            logger.info(
+                "Ensured ux_overlay_library_attachment_slot unique index",
+                extra={"emoji_type": "success"},
+            )
+    except Exception as ex:
+        logger.warning(f"Could not ensure overlay attachment slot index: {ex}", extra={"emoji_type": "warning"})
 
 
 def _migrate_instance_key_constraints(engine):

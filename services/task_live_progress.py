@@ -289,13 +289,16 @@ def _normalize_phase_unit(raw: dict[str, Any] | None) -> dict[str, Any] | None:
         done = max(0, min(done, total))
     else:
         done = max(0, done)
-    return {
+    out: dict[str, Any] = {
         "key": key,
         "label": label,
         "done": done,
         "total": max(0, total),
         "status": status,
     }
+    if isinstance(raw, dict) and "metrics" in raw:
+        out["metrics"] = _normalize_metrics(raw.get("metrics"))
+    return out
 
 
 def _normalize_phase_units(raw: Any) -> list[dict[str, Any]]:
@@ -337,6 +340,8 @@ def _merge_phase_units(
             unit["total"] = int(prev.get("total") or 0)
             if str(unit.get("status")) == "done":
                 unit["done"] = unit["total"]
+        if prev and "metrics" not in raw and prev.get("metrics"):
+            unit["metrics"] = list(prev.get("metrics") or [])
         by_key[key] = unit
         if key not in order:
             order.append(key)
@@ -760,6 +765,12 @@ WATCHLIST_SYNC_PHASES: list[tuple[str, str]] = [
     ("auto_add", "Auto-add to Arr"),
 ]
 
+OVERLAYS_SYNC_PHASES: list[tuple[str, str]] = [
+    ("plan", "Plan overlay runs"),
+    ("placeholder", "Placeholder libraries"),
+    ("real", "Real libraries"),
+]
+
 def _task_run_key_for_live(task_run_id: int) -> str:
     from services.postgres.db import get_session
     from services.postgres.models import ScheduledTaskRun
@@ -782,6 +793,8 @@ def _sync_kind_label(kind: str) -> tuple[str, str]:
         return "calendar_sync", "Calendar sync"
     if key == "watchlist_sync":
         return "watchlist_sync", "Watchlist sync"
+    if key == "overlays_sync":
+        return "overlays_sync", "Overlay sync"
     return key or "task", (key or "task").replace("_", " ").title()
 
 

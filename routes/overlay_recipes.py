@@ -20,6 +20,7 @@ from services.overlay_recipes import (
     revert_overlay_recipe,
     run_overlay_recipe,
     sync_recipe_layout_to_legacy_doc,
+    sync_recipe_libraries,
     update_recipe,
 )
 from services.postgres.models import OverlayRecipe
@@ -43,6 +44,10 @@ class RecipePayload(BaseModel):
 class AttachPayload(BaseModel):
     libraries: list[dict[str, Any]] = Field(default_factory=list)
     replace: bool = True
+
+
+class SyncLibrariesPayload(BaseModel):
+    libraries: list[dict[str, Any]] = Field(default_factory=list)
 
 
 @router.get("/api/overlay-recipes")
@@ -128,6 +133,31 @@ async def get_attachable_libraries(recipe_id: int):
     return {"ok": True, "libraries": libs}
 
 
+@router.put("/api/overlay-recipes/{recipe_id}/libraries")
+async def put_sync_recipe_libraries(recipe_id: int, body: SyncLibrariesPayload):
+    try:
+        recipe = sync_recipe_libraries(recipe_id, body.libraries)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        from sqlalchemy.exc import IntegrityError
+
+        if isinstance(exc, IntegrityError):
+            logger.warning(f"sync_recipe_libraries integrity error: {exc}", extra={"emoji_type": "warning"})
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "That library is already linked to another overlay on this server. "
+                    "If you use both released and coming soon on the same library, restart Placeholdarr "
+                    "so the database slot migration can finish, then try again."
+                ),
+            ) from exc
+        raise
+    return {"ok": True, "recipe": recipe}
+
+
 @router.post("/api/overlay-recipes/{recipe_id}/attach")
 async def post_attach_libraries(recipe_id: int, body: AttachPayload):
     try:
@@ -140,8 +170,12 @@ async def post_attach_libraries(recipe_id: int, body: AttachPayload):
 
 
 @router.post("/api/overlay-recipes/detach")
-async def post_detach_library(server_type: str, section_id: str):
-    if not detach_library(server_type, section_id):
+async def post_detach_library(server_type: str, section_id: str, recipe_id: int | None = None):
+    try:
+        detached = detach_library(server_type, section_id, recipe_id=recipe_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not detached:
         raise HTTPException(status_code=404, detail="No attachment for that library")
     return {"ok": True}
 

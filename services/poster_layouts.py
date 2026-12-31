@@ -1887,6 +1887,19 @@ def profile_layout_fingerprint(profile_key: str, doc: dict[str, Any] | None = No
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:24]
 
 
+def profile_layout_fingerprint_for_body(profile_key: str, profile: dict[str, Any] | None) -> str:
+    """Hash a profile body for overlay recipe art (without reading PLACEHOLDER_POSTER_LAYOUTS)."""
+    key = str(profile_key or "").strip() or "movie.placeholder.default"
+    prof = profile if isinstance(profile, dict) else {"labels": [], "grayscale": False}
+    payload = {
+        "version": int(LAYOUT_DOC_VERSION),
+        "profile_key": key,
+        "profile": prof,
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:24]
+
+
 def changed_profile_keys(prior: dict[str, Any] | None, current: dict[str, Any] | None) -> list[str]:
     """Return profile keys whose fingerprint differs between two layout docs."""
     prior_doc = prior if isinstance(prior, dict) else {}

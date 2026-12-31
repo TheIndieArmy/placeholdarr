@@ -88,33 +88,43 @@ async def put_poster_layouts(request: Request):
             )
             real_backfill = dict(real_out)
         if changed and layout_art.get("kinds"):
-            from services.source_of_truth.placeholder_refresh import (
-                execute_placeholder_refresh_apply_scope,
-            )
+            from services.overlay_recipes import ensure_overlay_recipes_migrated, list_recipes, run_overlay_recipe
 
-            # Skip determination (settings_save*). First layout art sync is full-library;
-            # later saves enqueue only changed media kinds / variants. Bake still
-            # no-ops via per-profile layout_hash when a queued title does not need work.
-            out = execute_placeholder_refresh_apply_scope(
-                apply_scope=apply_scope,
-                metadata=False,
-                art=True,
-                templates=False,
-                art_scope="all",
-                layout_art=layout_art,
-                source="settings_save:poster_layouts",
-                task_run_trigger="settings_change" if apply_scope == "now" else None,
-            )
-            art = out.get("art_backfill") if isinstance(out.get("art_backfill"), dict) else {}
-            backfill = {
-                "ok": bool(out.get("ok", True)),
-                "enqueued": bool(out.get("enqueued")),
-                "scope": out.get("scope") or apply_scope,
-                "pending": bool(out.get("pending")),
-                "changed_profiles": changed_keys,
-                "layout_art": layout_art,
-                **({} if not art else {"art": art}),
-            }
+            ensure_overlay_recipes_migrated()
+            changed_set = {str(k) for k in changed_keys}
+            recipe_runs: list[dict[str, Any]] = []
+            for row in list_recipes(lane="placeholder"):
+                if not row.get("enabled") or not row.get("attachments"):
+                    continue
+                legacy = str(row.get("legacy_profile_key") or "").strip()
+                if legacy and legacy not in changed_set:
+                    continue
+                if apply_scope == "future":
+                    continue
+                if apply_scope == "next_full_sync":
+                    from services.source_of_truth.placeholder_refresh import merge_pending_intent
+
+                    merge_pending_intent(art=True, art_scope="all", layout_art=layout_art, source="settings_save:poster_layouts")
+                    backfill = {
+                        "ok": True,
+                        "enqueued": False,
+                        "scope": apply_scope,
+                        "pending": True,
+                        "changed_profiles": changed_keys,
+                        "layout_art": layout_art,
+                    }
+                    break
+                recipe_runs.append(run_overlay_recipe(int(row["id"]), trigger="scheduled"))
+            else:
+                backfill = {
+                    "ok": True,
+                    "enqueued": bool(recipe_runs),
+                    "scope": apply_scope,
+                    "pending": apply_scope == "next_full_sync",
+                    "changed_profiles": changed_keys,
+                    "layout_art": layout_art,
+                    "recipe_runs": recipe_runs,
+                }
 
         return {
             "ok": True,

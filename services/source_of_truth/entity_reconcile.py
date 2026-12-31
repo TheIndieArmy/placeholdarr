@@ -33,6 +33,20 @@ from services.source_of_truth.status_reconciler import _refresh_episode_nfo, _re
 from services.source_of_truth.sync_runner import sync_radarr_movies_by_ids, sync_sonarr_series_by_ids
 
 ENTITY_RECONCILE_JOB_TYPE = "entity_reconcile"
+
+
+def _ensure_placeholder_art_with_recipes(placeholder_id: int, art_fn, *args, **kwargs):
+    from services.placeholder_overlay_recipe import (
+        bind_recipe_context_for_placeholder,
+        reset_active_overlay_recipe_id,
+    )
+
+    token = bind_recipe_context_for_placeholder(int(placeholder_id))
+    try:
+        return art_fn(*args, **kwargs)
+    finally:
+        if token is not None:
+            reset_active_overlay_recipe_id(token)
 ACTIVE_JOB_STATUSES = frozenset({"PENDING", "CLAIMED", "WORKING"})
 
 STEP_QUEUED = "queued"
@@ -258,23 +272,23 @@ def _apply_live_step(
         stage = STEP_QUEUED
         stage_label = _step_label_for(STEP_QUEUED, arr_label=arr_label)
     else:
-        reached = False
-        for key in order:
+        try:
+            active_idx = order.index(step)
+        except ValueError:
+            active_idx = -1
+        for i, key in enumerate(order):
             row = by_key[key]
             if key == step:
-                reached = True
                 total = int(phase_total) if phase_total is not None else max(1, int(row.get("total") or 1))
                 done = int(phase_done) if phase_done is not None else int(row.get("done") or 0)
                 row["total"] = max(1, total)
                 row["done"] = max(0, min(row["total"], done))
-                row["status"] = "working"
+                if row["done"] >= row["total"]:
+                    row["status"] = "done"
+                else:
+                    row["status"] = "working"
                 continue
-            if not reached:
-                total = max(1, int(row.get("total") or 1))
-                row["status"] = "done"
-                row["done"] = total
-                row["total"] = total
-            else:
+            if active_idx >= 0 and i > active_idx:
                 if str(row.get("status") or "").lower() == "working":
                     row["status"] = "pending"
                     row["done"] = 0
@@ -826,7 +840,7 @@ def _run_sidecars_and_collect_paths(
             path = str(getattr(placeholder, "path", "") or getattr(movie, "placeholder_filepath", "") or "").strip()
             if path and mid not in processed_movies:
                 processed_movies.add(mid)
-                result = ensure_movie_art(movie, path)
+                result = _ensure_placeholder_art_with_recipes(int(placeholder.id), ensure_movie_art, movie, path)
                 if result.wrote_any:
                     refresh_paths.add(os.path.dirname(os.path.abspath(path)))
                     rewritten_movies.append(movie)
@@ -859,11 +873,23 @@ def _run_sidecars_and_collect_paths(
         )
         if sid not in processed_series:
             processed_series.add(sid)
-            series_result = ensure_series_art(series, series_folder=series_folder)
+            series_result = _ensure_placeholder_art_with_recipes(
+                int(placeholder.id),
+                ensure_series_art,
+                series,
+                series_folder=series_folder,
+            )
             if series_result.wrote_any and series_folder:
                 refresh_paths.add(os.path.abspath(series_folder))
                 rewritten_series.append(series)
-        ensure_episode_still_art(episode, season, series, path)
+        _ensure_placeholder_art_with_recipes(
+            int(placeholder.id),
+            ensure_episode_still_art,
+            episode,
+            season,
+            series,
+            path,
+        )
         refresh_paths.add(os.path.dirname(os.path.abspath(path)))
 
         if getattr(placeholder, "has_placeholder", False) or getattr(episode, "has_placeholder", False):

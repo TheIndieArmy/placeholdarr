@@ -54,7 +54,12 @@ def prefer_original_poster_language() -> bool:
 
 def preferred_poster_language_feature_enabled() -> bool:
     """Master gate: when off, always use Arr remote_poster (no TMDB language resolve)."""
-    return bool(getattr(settings, "ENABLE_PREFERRED_POSTER_LANGUAGE", False))
+    try:
+        from services.poster_primary_source import poster_primary_uses_tmdb_language
+
+        return poster_primary_uses_tmdb_language()
+    except Exception:
+        return bool(getattr(settings, "ENABLE_PREFERRED_POSTER_LANGUAGE", False))
 
 
 def poster_language_resolve_enabled() -> bool:
@@ -63,7 +68,7 @@ def poster_language_resolve_enabled() -> bool:
 
 
 def effective_poster_url(entity: Any) -> str | None:
-    """Exact-language localized poster when the feature is on and stamped; otherwise Arr ``remote_poster``."""
+    """Exact-language localized poster when primary is TMDB; otherwise Arr ``remote_poster``."""
     if preferred_poster_language_feature_enabled():
         loc = str(getattr(entity, "localized_poster", None) or "").strip()
         lang = str(getattr(entity, "localized_poster_lang", None) or "").strip().lower()
@@ -441,6 +446,14 @@ def ensure_localized_poster_current(entity: Any, *, series: Any | None = None) -
         return
     # Arr remote_poster first: TMDB language resolve needs ids, and art write uses DB URLs only.
     ensure_arr_remote_poster_current(entity, series=series)
+    try:
+        from services.poster_primary_source import poster_primary_uses_tmdb_language
+
+        if not poster_primary_uses_tmdb_language():
+            return
+    except Exception:
+        if not preferred_poster_language_feature_enabled():
+            return
     if tmdb_poster_resolve_deferred():
         return
     if isinstance(entity, Movie) or getattr(entity, "__tablename__", None) == "movie":

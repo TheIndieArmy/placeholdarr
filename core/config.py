@@ -434,7 +434,11 @@ class Settings(BaseSettings):
         os.getenv("PLACEHOLDER_POSTER_SERIES_NEW_EP_BANNER", "false").split("#")[0].strip().lower()
         in {"1", "true", "yes", "on"}
     )
-    # Preferred TMDB poster language (ISO 639-1). Requires ENABLE_PREFERRED_POSTER_LANGUAGE.
+    # Primary clean poster before overlays: arr | tmdb | player
+    POSTER_PRIMARY_SOURCE: str = (
+        os.getenv("POSTER_PRIMARY_SOURCE", "arr").split("#")[0].strip().lower() or "arr"
+    )
+    # Preferred TMDB poster language (ISO 639-1). Requires primary source tmdb.
     ENABLE_PREFERRED_POSTER_LANGUAGE: bool = (
         os.getenv("ENABLE_PREFERRED_POSTER_LANGUAGE", "false").split("#")[0].strip().lower()
         in {"1", "true", "yes", "on"}
