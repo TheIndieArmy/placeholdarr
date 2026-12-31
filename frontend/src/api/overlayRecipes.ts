@@ -1,5 +1,15 @@
 import { fetchJson, postJson, putJson } from "./client";
 
+export type OverlayRecipeRemoveResult = {
+  ok?: boolean;
+  recipe_id?: number;
+  deleted?: boolean;
+  task_run_id?: number;
+  target_count?: number;
+  enqueued?: boolean;
+  reason?: string;
+};
+
 export type OverlayLibraryAttachment = {
   id: number;
   recipe_id: number;
@@ -60,12 +70,41 @@ export async function getOverlayRecipes(lane?: string): Promise<OverlayRecipe[]>
   return data.recipes ?? [];
 }
 
-export async function runOverlayRecipe(recipeId: number): Promise<void> {
-  await postJson(`/api/overlay-recipes/${recipeId}/run`, {});
+export type OverlayRecipeRunResult = {
+  ok?: boolean;
+  task_run_id?: number;
+  summary?: { task_run_id?: number };
+};
+
+export type OverlayRecipeRevertResult = {
+  ok?: boolean;
+  task_run_id?: number;
+  target_count?: number;
+  enqueued?: boolean;
+  skipped?: boolean;
+  reason?: string;
+  recipe_disabled?: boolean;
+};
+
+export async function runOverlayRecipe(recipeId: number): Promise<OverlayRecipeRunResult> {
+  return postJson<OverlayRecipeRunResult>(`/api/overlay-recipes/${recipeId}/run`, {});
 }
 
-export async function revertOverlayRecipe(recipeId: number): Promise<void> {
-  await postJson(`/api/overlay-recipes/${recipeId}/revert`, {});
+export async function deleteOverlayRecipe(recipeId: number): Promise<OverlayRecipeRemoveResult> {
+  return fetchJson<OverlayRecipeRemoveResult>(`/api/overlay-recipes/${recipeId}`, {
+    method: "DELETE",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ revert_overlays: true }),
+  });
+}
+
+export async function revertOverlayRecipe(
+  recipeId: number,
+  options?: { disable_recipe?: boolean },
+): Promise<OverlayRecipeRevertResult> {
+  return postJson<OverlayRecipeRevertResult>(`/api/overlay-recipes/${recipeId}/revert`, {
+    disable_recipe: Boolean(options?.disable_recipe),
+  });
 }
 
 export async function updateOverlayRecipe(

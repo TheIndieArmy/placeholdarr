@@ -233,7 +233,7 @@ export function RealLibraryOverlaysPanel(props: { accentHex: string; theme?: The
       {revertConfirmLib ? (
         <ConfirmModal
           title="Remove overlays?"
-          message={`Remove Placeholdarr overlays from "${revertConfirmLib.title || `Section ${revertConfirmLib.section_id}`}" on ${serverLabel(revertConfirmLib.server_type)} and restore each title's previous poster where a backup exists?`}
+          message={`Remove Placeholdarr overlays from "${revertConfirmLib.title || `Section ${revertConfirmLib.section_id}`}" on ${serverLabel(revertConfirmLib.server_type)} and restore poster art for titles that had real-library overlays applied. Only affected titles are changed.`}
           confirmLabel="Remove overlays"
           cancelLabel="Cancel"
           accentHex={props.accentHex}

@@ -5,18 +5,18 @@ from __future__ import annotations
 import threading
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from core.logger import logger
 from services.overlay_recipes import (
     attach_libraries,
     create_recipe,
-    delete_recipe,
     detach_library,
     get_recipe,
     list_attachable_libraries,
     list_recipes,
+    remove_overlay_recipe,
     revert_overlay_recipe,
     run_overlay_recipe,
     sync_recipe_layout_to_legacy_doc,
@@ -118,10 +118,35 @@ async def put_overlay_recipe(recipe_id: int, body: RecipePayload):
 
 
 @router.delete("/api/overlay-recipes/{recipe_id}")
-async def delete_overlay_recipe_route(recipe_id: int):
-    if not delete_recipe(recipe_id):
-        raise HTTPException(status_code=404, detail=f"Overlay recipe {recipe_id} not found")
-    return {"ok": True}
+async def delete_overlay_recipe_route(recipe_id: int, request: Request):
+    body: dict[str, Any] = {}
+    try:
+        raw = await request.json()
+        if isinstance(raw, dict):
+            body = raw
+    except Exception:
+        body = {}
+    revert_overlays = body.get("revert_overlays", True)
+    if isinstance(revert_overlays, str):
+        revert_overlays = revert_overlays.strip().lower() not in {"0", "false", "no"}
+    else:
+        revert_overlays = bool(revert_overlays)
+    try:
+        out = remove_overlay_recipe(recipe_id, revert_overlays=revert_overlays)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.error(f"overlay recipe remove failed id={recipe_id}: {exc}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail="Overlay recipe removal failed. Check server logs for details.",
+        ) from exc
+    if not out.get("ok"):
+        reason = str(out.get("reason") or "not_found")
+        if reason == "not_found":
+            raise HTTPException(status_code=404, detail=f"Overlay recipe {recipe_id} not found")
+        raise HTTPException(status_code=400, detail=reason)
+    return out
 
 
 @router.get("/api/overlay-recipes/{recipe_id}/attachable-libraries")
@@ -205,13 +230,27 @@ async def post_run_overlay_recipe(recipe_id: int):
 
 
 @router.post("/api/overlay-recipes/{recipe_id}/revert")
-async def post_revert_overlay_recipe(recipe_id: int):
+async def post_revert_overlay_recipe(recipe_id: int, request: Request):
+    body: dict[str, Any] = {}
+    try:
+        raw = await request.json()
+        if isinstance(raw, dict):
+            body = raw
+    except Exception:
+        body = {}
+    disable_recipe = bool(body.get("disable_recipe"))
     with session_scope() as session:
         row = session.query(OverlayRecipe).filter(OverlayRecipe.id == int(recipe_id)).first()
         if row is None:
             raise HTTPException(status_code=404, detail=f"Overlay recipe {recipe_id} not found")
     try:
-        out = revert_overlay_recipe(recipe_id)
+        out = revert_overlay_recipe(recipe_id, disable_recipe=disable_recipe)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.error(f"overlay recipe revert failed id={recipe_id}: {exc}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail="Overlay recipe revert failed. Check server logs for details.",
+        ) from exc
     return out

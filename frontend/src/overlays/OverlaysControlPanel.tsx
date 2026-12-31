@@ -6,6 +6,7 @@ import { ConfirmModal } from "../ConfirmModal";
 import { getCollectionTheme } from "../collections/collectionTheme";
 import {
   createOverlayRecipe,
+  deleteOverlayRecipe,
   exportOverlays,
   getAttachableLibraries,
   getOverlayRecipes,
@@ -19,6 +20,10 @@ import {
   type OverlayLibraryAttachment,
   type OverlayRecipe,
 } from "../api/overlayRecipes";
+import {
+  overlayRecipeDeleteConfirmMessage,
+  overlayRecipeRevertConfirmMessage,
+} from "./overlayRecipeRevertMessage";
 import { ToggleSwitch } from "../ToggleSwitch";
 import plexIcon from "../assets/services/plex.svg";
 import jellyfinIcon from "../assets/services/jellyfin.svg";
@@ -213,6 +218,13 @@ export function OverlaysControlPanel(props: {
     saveError: string | null;
   } | null>(null);
   const [librariesRunPrompt, setLibrariesRunPrompt] = useState<{ recipeId: number; name: string } | null>(null);
+  const [revertConfirm, setRevertConfirm] = useState<OverlayRecipe | null>(null);
+  const [revertConfirmError, setRevertConfirmError] = useState<string | null>(null);
+  const [revertDisableRecipe, setRevertDisableRecipe] = useState(false);
+  const [reverting, setReverting] = useState(false);
+  const [deleteConfirm, setDeleteConfirm] = useState<OverlayRecipe | null>(null);
+  const [deleteConfirmError, setDeleteConfirmError] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [newOpen, setNewOpen] = useState(false);
   const [newName, setNewName] = useState("");
   const [newLane, setNewLane] = useState<"placeholder" | "real">("placeholder");
@@ -294,8 +306,16 @@ export function OverlaysControlPanel(props: {
 
   const onRun = async (recipeId: number) => {
     setBusyId(recipeId);
+    setIoMessage(null);
+    setError(null);
+    window.dispatchEvent(new Event("placeholdarr:tasks-poke"));
     try {
-      await runOverlayRecipe(recipeId);
+      const out = await runOverlayRecipe(recipeId);
+      window.dispatchEvent(new Event("placeholdarr:tasks-poke"));
+      const taskRunId = out.task_run_id ?? out.summary?.task_run_id;
+      if (taskRunId) {
+        setIoMessage("Run queued. Watch the sidebar pill or Activity → Tasks for progress.");
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -303,13 +323,72 @@ export function OverlaysControlPanel(props: {
     }
   };
 
-  const onRevert = async (recipeId: number) => {
+  const confirmDelete = async () => {
+    if (!deleteConfirm) return;
+    const recipeId = deleteConfirm.id;
+    const recipeName = deleteConfirm.name;
+    const hadLibraries = (deleteConfirm.attachments ?? []).length > 0;
+    setDeleting(true);
     setBusyId(recipeId);
+    setIoMessage(null);
+    setError(null);
+    setDeleteConfirmError(null);
+    window.dispatchEvent(new Event("placeholdarr:tasks-poke"));
     try {
-      await revertOverlayRecipe(recipeId);
+      const out = await deleteOverlayRecipe(recipeId);
+      window.dispatchEvent(new Event("placeholdarr:tasks-poke"));
+      setDeleteConfirm(null);
+      if (out.task_run_id && hadLibraries) {
+        setIoMessage(
+          `Removed "${recipeName}". Revert queued for ${out.target_count ?? "attached"} item(s). Watch the sidebar pill or Activity → Tasks.`,
+        );
+      } else {
+        setIoMessage(`Removed "${recipeName}".`);
+      }
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(recipeId);
+        return next;
+      });
+      await reload();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setDeleteConfirmError(e instanceof Error ? e.message : String(e));
     } finally {
+      setDeleting(false);
+      setBusyId(null);
+    }
+  };
+
+  const confirmRevert = async () => {
+    if (!revertConfirm) return;
+    const recipeId = revertConfirm.id;
+    setReverting(true);
+    setBusyId(recipeId);
+    setIoMessage(null);
+    setError(null);
+    setRevertConfirmError(null);
+    window.dispatchEvent(new Event("placeholdarr:tasks-poke"));
+    try {
+      const out = await revertOverlayRecipe(recipeId, { disable_recipe: revertDisableRecipe });
+      window.dispatchEvent(new Event("placeholdarr:tasks-poke"));
+      setRevertConfirm(null);
+      setRevertConfirmError(null);
+      setRevertDisableRecipe(false);
+      if (out.recipe_disabled) {
+        await reload();
+      }
+      if (out.task_run_id) {
+        setIoMessage(
+          out.enqueued
+            ? `Revert queued for ${out.target_count ?? "attached"} item(s). Watch the sidebar pill or Activity → Tasks.`
+            : "Revert finished (nothing to remove).",
+        );
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setRevertConfirmError(msg);
+    } finally {
+      setReverting(false);
       setBusyId(null);
     }
   };
@@ -535,12 +614,18 @@ export function OverlaysControlPanel(props: {
         <div className="h-2 w-2 rounded-full bg-green-500" />
         <span className={`text-[12px] font-headline uppercase tracking-widest ${theme.iconMuted}`}>Poster layouts</span>
       </div>
-      <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
-        <h1
-          className={`text-[32px] font-black tracking-tight font-headline ${isLight ? "text-slate-900" : "text-white"}`}
-        >
-          Overlays
-        </h1>
+      <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 max-w-3xl">
+          <h1
+            className={`text-[32px] font-black tracking-tight font-headline ${isLight ? "text-slate-900" : "text-white"}`}
+          >
+            Overlays
+          </h1>
+          <p className={`mt-1.5 text-[13px] leading-relaxed ${theme.muted}`}>
+            Saved layouts and which libraries they apply to. Edit designs in Studio, attach libraries here, then Run now.
+            Enabled overlays follow the overlay sync schedule (Settings → Library sync).
+          </p>
+        </div>
         <div className="flex flex-wrap items-start justify-end gap-2">
           <input
             ref={importInputRef}
@@ -599,11 +684,6 @@ export function OverlaysControlPanel(props: {
           </div>
         </div>
       </div>
-
-      <p className={`mb-5 max-w-3xl text-[14px] leading-relaxed ${theme.muted}`}>
-        Saved layouts and which libraries they apply to. Edit designs in Studio, attach libraries here, then Run now.
-        Enabled overlays follow the overlay sync schedule (Settings → Library sync).
-      </p>
 
       {error ? <p className="mb-3 text-[14px] text-red-400">{error}</p> : null}
       {ioMessage ? <p className={`mb-3 text-[14px] ${theme.muted}`}>{ioMessage}</p> : null}
@@ -756,7 +836,7 @@ export function OverlaysControlPanel(props: {
                       ariaLabel={recipe.enabled ? "Disable overlay" : "Enable overlay"}
                     />
                   </div>
-                  <div className="flex w-[7.5rem] items-center justify-end gap-1 pt-0.5">
+                  <div className="grid w-full max-w-[7.5rem] grid-cols-2 justify-items-end gap-x-1 gap-y-1 pt-0.5">
                     <button
                       type="button"
                       disabled={running || rowBusy || !recipe.enabled || attachments.length === 0}
@@ -771,6 +851,21 @@ export function OverlaysControlPanel(props: {
                     </button>
                     <button
                       type="button"
+                      disabled={rowBusy || attachments.length === 0}
+                      onClick={() => {
+                        setRevertDisableRecipe(false);
+                        setRevertConfirm(recipe);
+                      }}
+                      className={iconButton("danger")}
+                      title="Revert overlays for this recipe"
+                      aria-label="Revert"
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
+                        undo
+                      </span>
+                    </button>
+                    <button
+                      type="button"
                       disabled={rowBusy}
                       onClick={() => props.onEditStudio(recipe.id)}
                       className={iconButton("neutral")}
@@ -781,20 +876,21 @@ export function OverlaysControlPanel(props: {
                         palette
                       </span>
                     </button>
-                    {recipe.lane === "real" ? (
-                      <button
-                        type="button"
-                        disabled={rowBusy || attachments.length === 0}
-                        onClick={() => void onRevert(recipe.id)}
-                        className={iconButton("neutral")}
-                        title="Revert to server posters"
-                        aria-label="Revert"
-                      >
-                        <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
-                          undo
-                        </span>
-                      </button>
-                    ) : null}
+                    <button
+                      type="button"
+                      disabled={rowBusy}
+                      onClick={() => {
+                        setDeleteConfirmError(null);
+                        setDeleteConfirm(recipe);
+                      }}
+                      className={iconButton("danger")}
+                      title="Remove overlay recipe"
+                      aria-label="Remove"
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
+                        delete
+                      </span>
+                    </button>
                   </div>
                 </li>
               );
@@ -806,10 +902,59 @@ export function OverlaysControlPanel(props: {
         ) : null}
       </div>
 
-      <p className={`mt-4 text-[13px] ${theme.muted}`}>
-        Run now applies the layout to attached libraries. Real file overlays upload via your media server API and do not
-        change files on disk.
-      </p>
+      {deleteConfirm ? (
+        <ConfirmModal
+          title="Remove overlay?"
+          message={overlayRecipeDeleteConfirmMessage(deleteConfirm)}
+          error={deleteConfirmError}
+          confirmLabel={deleting ? "Removing…" : "Remove"}
+          cancelLabel="Cancel"
+          accentHex={accentHex}
+          themeMode={themeMode}
+          onCancel={() => {
+            if (deleting) return;
+            setDeleteConfirm(null);
+            setDeleteConfirmError(null);
+          }}
+          onConfirm={() => {
+            if (deleting) return;
+            void confirmDelete();
+          }}
+        />
+      ) : null}
+
+      {revertConfirm ? (
+        <ConfirmModal
+          title="Revert overlays?"
+          message={overlayRecipeRevertConfirmMessage(revertConfirm)}
+          error={revertConfirmError}
+          confirmLabel={reverting ? "Reverting…" : "Revert"}
+          cancelLabel="Cancel"
+          accentHex={accentHex}
+          themeMode={themeMode}
+          onCancel={() => {
+            if (reverting) return;
+            setRevertConfirm(null);
+            setRevertConfirmError(null);
+            setRevertDisableRecipe(false);
+          }}
+          onConfirm={() => {
+            if (reverting) return;
+            void confirmRevert();
+          }}
+        >
+          <label className={`mt-3 flex cursor-pointer items-start gap-2 text-[14px] ${theme.muted}`}>
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={revertDisableRecipe}
+              disabled={reverting}
+              onChange={(e) => setRevertDisableRecipe(e.target.checked)}
+            />
+            <span>Also disable this overlay so scheduled syncs do not re-apply it</span>
+          </label>
+        </ConfirmModal>
+      ) : null}
 
       {librariesRunPrompt ? (
         <ConfirmModal

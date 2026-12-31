@@ -2190,20 +2190,38 @@ def enqueue_real_art_revert(
     server_type: str = "plex",
     task_run_id: int | None = None,
     source: str = "manual_revert",
+    recipe_id: int | None = None,
+    profile_key: str | None = None,
+    entity_types: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
+    from sqlalchemy import and_, or_
+
     session = get_session()
     try:
         st = normalize_server_type(server_type)
         sid_key = _section_id_key(section_id)
-        rows = (
-            session.query(RealMediaArtState)
-            .filter(
-                RealMediaArtState.server_type == st,
-                RealMediaArtState.section_id == sid_key,
-                RealMediaArtState.status.in_(("applied", "needs_retry")),
-            )
-            .all()
+        q = session.query(RealMediaArtState).filter(
+            RealMediaArtState.server_type == st,
+            RealMediaArtState.section_id == sid_key,
+            RealMediaArtState.status.in_(("applied", "needs_retry")),
         )
+        if entity_types:
+            q = q.filter(RealMediaArtState.entity_type.in_(tuple(entity_types)))
+        if recipe_id is not None:
+            pk = str(profile_key or "").strip()
+            if pk:
+                q = q.filter(
+                    or_(
+                        RealMediaArtState.recipe_id == int(recipe_id),
+                        and_(
+                            RealMediaArtState.recipe_id.is_(None),
+                            RealMediaArtState.profile_key == pk,
+                        ),
+                    )
+                )
+            else:
+                q = q.filter(RealMediaArtState.recipe_id == int(recipe_id))
+        rows = q.all()
         if not rows:
             logger.info(
                 f"Real art revert: no applied rows server={st} section={section_id}",
@@ -2216,25 +2234,27 @@ def enqueue_real_art_revert(
             f"task_run_id={task_run_id}",
             extra={"emoji_type": "refresh"},
         )
-        lib_kind = "movie" if all(str(r.entity_type or "") == "movie" for r in rows) else "show"
+        movie_types = {"movie", "placeholder_movie"}
+        lib_kind = "movie" if rows and all(str(r.entity_type or "") in movie_types for r in rows) else "show"
         guid_by_rk = _guid_keys_by_rating_key(st, sid_out, library_kind=lib_kind)
         targets = []
         for row in rows:
             eid = int(row.entity_id or 0)
-            targets.append(
-                {
-                    "server_type": st,
-                    "section_id": sid_out,
-                    "rating_key": str(row.server_item_id),
-                    "entity_type": str(row.entity_type),
-                    "entity_id": eid,
-                    "source_mode": "arr" if eid > 0 else "server",
-                    "source_art_url": str(row.source_art_url or "") or None,
-                    "original_backup_path": str(row.original_backup_path or "") or None,
-                    "title": str(row.server_item_id),
-                    "guid_keys": list(guid_by_rk.get(str(row.server_item_id)) or []),
-                }
-            )
+            target: dict[str, Any] = {
+                "server_type": st,
+                "section_id": sid_out,
+                "rating_key": str(row.server_item_id),
+                "entity_type": str(row.entity_type),
+                "entity_id": eid,
+                "source_mode": "arr" if eid > 0 else "server",
+                "source_art_url": str(row.source_art_url or "") or None,
+                "original_backup_path": str(row.original_backup_path or "") or None,
+                "title": str(row.server_item_id),
+                "guid_keys": list(guid_by_rk.get(str(row.server_item_id)) or []),
+            }
+            if row.recipe_id is not None:
+                target["recipe_id"] = int(row.recipe_id)
+            targets.append(target)
         jobs_created = 0
         batch_total = (len(targets) + _REAL_ART_BATCH_SIZE - 1) // _REAL_ART_BATCH_SIZE
         for batch_index, i in enumerate(range(0, len(targets), _REAL_ART_BATCH_SIZE)):
@@ -2307,8 +2327,11 @@ def enqueue_real_art_revert(
 def _load_entity(session, target: dict[str, Any]):
     et = str(target.get("entity_type") or "")
     eid = int(target.get("entity_id") or 0)
-    if et == "movie":
+    if et in ("movie", "placeholder_movie"):
         return session.query(Movie).filter(Movie.id == eid).first(), None, None
+    if et == "placeholder_series":
+        series = session.query(Series).filter(Series.id == eid).first()
+        return None, series, None
     if et == "season":
         season = session.query(Season).filter(Season.id == eid).first()
         series = session.query(Series).filter(Series.id == season.series_id).first() if season else None
@@ -2457,6 +2480,24 @@ def _revert_target(session, target: dict[str, Any]) -> str:
     arr_movie, arr_series, arr_season = None, None, None
     if eid > 0:
         arr_movie, arr_series, arr_season = _load_entity(session, target)
+    if jpeg is None and entity_type == "placeholder_movie" and arr_movie is not None:
+        import os
+
+        from services.placeholder_poster_art import POSTER_GRID_JPEG
+        from services.real_art_compose import jpeg_sha256
+
+        folder = str(getattr(arr_movie, "placeholder_folder", "") or "").strip()
+        if folder:
+            grid = os.path.join(os.path.abspath(folder), POSTER_GRID_JPEG)
+            if os.path.isfile(grid):
+                try:
+                    with open(grid, "rb") as fh:
+                        candidate = fh.read()
+                    if candidate and not (overlay_sha and jpeg_sha256(candidate) == overlay_sha):
+                        jpeg = candidate
+                        clean_source = "placeholder poster-grid"
+                except OSError:
+                    pass
     item = fetch_server_library_item(
         server_type,
         section_id=sid,
@@ -2764,10 +2805,15 @@ def _pending_real_art_jobs_for_task(
 ) -> int:
     tid = int(task_run_id)
     pending = 0
+    pending_types = [REAL_ART_REFRESH_JOB_TYPE, REAL_ART_REVERT_JOB_TYPE, REAL_ART_COLLECT_JOB_TYPE]
+    try:
+        from services.source_of_truth.placeholder_art_revert import PLACEHOLDER_ART_REVERT_JOB_TYPE
+
+        pending_types.append(PLACEHOLDER_ART_REVERT_JOB_TYPE)
+    except Exception:
+        pass
     q = session.query(Job).filter(
-        Job.job_type.in_(
-            [REAL_ART_REFRESH_JOB_TYPE, REAL_ART_REVERT_JOB_TYPE, REAL_ART_COLLECT_JOB_TYPE]
-        ),
+        Job.job_type.in_(pending_types),
         Job.status.in_(["PENDING", "CLAIMED"]),
     )
     if exclude_job_id is not None:

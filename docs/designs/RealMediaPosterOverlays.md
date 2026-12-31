@@ -99,7 +99,11 @@ flowchart LR
 
 ---
 
-## Phase 7 (later)
+## Phase 7: Universal overlay revert (all lanes and variants)
+
+Recipe-scoped revert for real libraries (API) and placeholders (disk sidecars plus Emby/JF/Plex API rows in `real_media_art_state`). Coming Soon vs Released are gated by calendar state and recipe `variant`. One `real_art_refresh` task run (`or_rev:{id}`) coordinates `real_art_revert` and `placeholder_art_revert` worker jobs. UI: Revert on every overlay row, scope-aware confirm copy, optional disable recipe on revert.
+
+## Phase 8 (later)
 
 - Opt-in real episode thumbs (`episode.real.*`), arted 4K/HDR badges, optional library map lens, expanded TV ratings.
 - Combined libraries (#243) remain out of scope.

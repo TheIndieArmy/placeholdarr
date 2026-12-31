@@ -362,6 +362,45 @@ def delete_recipe(recipe_id: int) -> bool:
         session.close()
 
 
+def remove_overlay_recipe(recipe_id: int, *, revert_overlays: bool = True) -> dict[str, Any]:
+    """Revert overlays on attached libraries (when requested), then delete the recipe row."""
+    ensure_overlay_recipes_migrated()
+    if not _recipe_has_attachments(int(recipe_id)):
+        if not delete_recipe(int(recipe_id)):
+            return {"ok": False, "recipe_id": int(recipe_id), "reason": "not_found"}
+        return {"ok": True, "recipe_id": int(recipe_id), "deleted": True, "revert": None}
+
+    revert_out: dict[str, Any] | None = None
+    if revert_overlays:
+        revert_out = revert_overlay_recipe(int(recipe_id))
+        if not revert_out.get("ok"):
+            return {
+                "ok": False,
+                "recipe_id": int(recipe_id),
+                "reason": str(revert_out.get("reason") or "revert_failed"),
+                "revert": revert_out,
+            }
+
+    if not delete_recipe(int(recipe_id)):
+        return {
+            "ok": False,
+            "recipe_id": int(recipe_id),
+            "reason": "not_found",
+            "revert": revert_out,
+        }
+    out: dict[str, Any] = {
+        "ok": True,
+        "recipe_id": int(recipe_id),
+        "deleted": True,
+        "revert": revert_out,
+    }
+    if isinstance(revert_out, dict) and revert_out.get("task_run_id") is not None:
+        out["task_run_id"] = int(revert_out["task_run_id"])
+        out["target_count"] = int(revert_out.get("target_count") or 0)
+        out["enqueued"] = bool(revert_out.get("enqueued"))
+    return out
+
+
 def attach_libraries(recipe_id: int, libraries: list[dict[str, Any]], *, replace: bool = True) -> dict[str, Any]:
     session = get_session()
     try:
@@ -700,6 +739,19 @@ def real_layout_art_for_recipe(recipe: OverlayRecipe) -> dict[str, Any]:
     }
 
 
+def _overlay_recipe_task_trigger(kind: str, recipe_id: int) -> str:
+    """``scheduled_task_run.trigger`` is ``varchar(16)``; keep triggers short."""
+    prefix = str(kind).strip().lower()
+    rid = int(recipe_id)
+    trigger = f"{prefix}:{rid}"
+    if len(trigger) <= 16:
+        return trigger
+    # ``or_run`` + 10-digit id overflows; use minimal prefixes that still fit 12-digit ids.
+    short = {"or_run": "or_r", "or_rev": "or_v"}.get(prefix, prefix[:5])
+    trigger = f"{short}:{rid}"
+    return trigger if len(trigger) <= 16 else f"{short}:{rid % 10 ** (16 - len(short) - 1)}"
+
+
 def _recipe_has_attachments(recipe_id: int) -> bool:
     session = get_session()
     try:
@@ -750,9 +802,23 @@ def run_overlay_recipe(recipe_id: int, *, trigger: str = "manual") -> dict[str, 
         )
     else:
         from services.source_of_truth.real_art_reconciler import enqueue_real_art_refresh
+        from services.task_live_progress import publish_real_art_live
+        from services.task_run_history import begin_task_run, finish_task_run
 
         layout_art = real_layout_art_for_recipe(recipe)
+        source = f"overlay_recipe:{recipe_id}"
+        task_run_id = begin_task_run(
+            task_key="real_art_refresh", trigger=_overlay_recipe_task_trigger("or_run", recipe_id)
+        )
+        publish_real_art_live(
+            int(task_run_id),
+            phase="scanning",
+            scanned=0,
+            queued=0,
+            batches_total=0,
+        )
         real_runs: list[dict[str, Any]] = []
+        any_work = False
         for att in attachments:
             sid: int | str = (
                 int(att.section_id) if str(att.section_id).isdigit() else str(att.section_id).strip()
@@ -761,9 +827,12 @@ def run_overlay_recipe(recipe_id: int, *, trigger: str = "manual") -> dict[str, 
                 layout_art=layout_art,
                 section_id=sid,
                 server_type=str(att.server_type or "plex"),
-                source=f"overlay_recipe:{recipe_id}",
+                source=source,
+                task_run_id=int(task_run_id),
                 async_collect=True,
             )
+            if isinstance(out, dict) and out.get("enqueued"):
+                any_work = True
             real_runs.append(
                 {
                     "server_type": att.server_type,
@@ -771,7 +840,23 @@ def run_overlay_recipe(recipe_id: int, *, trigger: str = "manual") -> dict[str, 
                     **(out if isinstance(out, dict) else {}),
                 }
             )
+        if not any_work:
+            publish_real_art_live(
+                int(task_run_id),
+                phase="done",
+                scanned=0,
+                queued=0,
+                batches_done=0,
+                batches_total=0,
+                failed=0,
+            )
+            finish_task_run(
+                int(task_run_id),
+                status="done",
+                summary={"real_art": {"real_runs": real_runs, "mode": "apply"}, "overlay_recipe_id": int(recipe_id)},
+            )
         summary["real"] = real_runs
+        summary["task_run_id"] = int(task_run_id)
 
     session = get_session()
     try:
@@ -787,41 +872,180 @@ def run_overlay_recipe(recipe_id: int, *, trigger: str = "manual") -> dict[str, 
     finally:
         session.close()
 
-    return {"ok": True, "recipe_id": int(recipe_id), "trigger": trigger, "summary": summary}
+    out: dict[str, Any] = {"ok": True, "recipe_id": int(recipe_id), "trigger": trigger, "summary": summary}
+    tid = summary.get("task_run_id")
+    if isinstance(tid, int):
+        out["task_run_id"] = tid
+    return out
 
 
-def revert_overlay_recipe(recipe_id: int) -> dict[str, Any]:
-    """Revert real-library overlays for attached sections (placeholder lane is a no-op)."""
+def _real_revert_entity_types(recipe: OverlayRecipe) -> tuple[str, ...]:
+    if str(recipe.media_type or "movie").strip().lower() == "movie":
+        return ("movie",)
+    return ("series", "season")
+
+
+def _placeholder_api_entity_types(recipe: OverlayRecipe) -> tuple[str, ...] | None:
+    media = str(recipe.media_type or "movie").strip().lower()
+    if media == "movie":
+        return ("placeholder_movie",)
+    if media == "tv":
+        return ("placeholder_series",)
+    return None
+
+
+def revert_overlay_recipe(recipe_id: int, *, disable_recipe: bool = False) -> dict[str, Any]:
+    """Revert overlays for one recipe on its attached libraries (real API and placeholder sidecar/API)."""
     ensure_overlay_recipes_migrated()
     session = get_session()
     try:
         recipe = session.query(OverlayRecipe).filter(OverlayRecipe.id == int(recipe_id)).first()
         if recipe is None:
             raise KeyError(recipe_id)
-        if str(recipe.lane or "").strip().lower() != "real":
-            return {"ok": True, "recipe_id": int(recipe_id), "skipped": True, "reason": "placeholder_lane"}
         attachments = (
             session.query(OverlayLibraryAttachment)
             .filter(OverlayLibraryAttachment.recipe_id == int(recipe_id))
             .all()
         )
+        if disable_recipe and recipe is not None:
+            recipe.enabled = False
+            session.add(recipe)
+            session.commit()
     finally:
         session.close()
     if not attachments:
         return {"ok": False, "recipe_id": int(recipe_id), "reason": "no_libraries_attached"}
 
     from services.source_of_truth.real_art_reconciler import enqueue_real_art_revert
+    from services.task_live_progress import publish_real_art_live
+    from services.task_run_history import begin_task_run, finish_task_run, mutate_task_run_summary
 
-    results: list[dict[str, Any]] = []
-    for att in attachments:
-        sid: int | str = int(att.section_id) if str(att.section_id).isdigit() else str(att.section_id).strip()
-        out = enqueue_real_art_revert(
-            section_id=sid,
-            server_type=str(att.server_type or "plex"),
-            source=f"overlay_recipe_revert:{recipe_id}",
+    profile_key = recipe_profile_key(recipe)
+    lane = str(recipe.lane or "").strip().lower()
+    source = f"overlay_recipe_revert:{recipe_id}"
+    task_run_id = begin_task_run(
+        task_key="real_art_refresh", trigger=_overlay_recipe_task_trigger("or_rev", recipe_id)
+    )
+    publish_real_art_live(
+        int(task_run_id),
+        phase="reverting",
+        queued=0,
+        batches_done=0,
+        batches_total=0,
+        reverted=0,
+    )
+
+    api_results: list[dict[str, Any]] = []
+    sidecar_result: dict[str, Any] = {}
+    any_enqueued = False
+    total_targets = 0
+    total_jobs = 0
+
+    api_entity_types: tuple[str, ...] | None
+    if lane == "real":
+        api_entity_types = _real_revert_entity_types(recipe)
+    else:
+        api_entity_types = _placeholder_api_entity_types(recipe)
+
+    if api_entity_types:
+        for att in attachments:
+            sid: int | str = (
+                int(att.section_id) if str(att.section_id).isdigit() else str(att.section_id).strip()
+            )
+            out = enqueue_real_art_revert(
+                section_id=sid,
+                server_type=str(att.server_type or "plex"),
+                source=source,
+                task_run_id=int(task_run_id),
+                recipe_id=int(recipe_id),
+                profile_key=profile_key,
+                entity_types=api_entity_types,
+            )
+            api_results.append(
+                {"server_type": att.server_type, "section_id": sid, **(out if isinstance(out, dict) else {})}
+            )
+            if isinstance(out, dict) and out.get("enqueued"):
+                any_enqueued = True
+                total_targets += int(out.get("target_count") or 0)
+                total_jobs += int(out.get("jobs_created") or 0)
+
+    if lane == "placeholder":
+        from services.source_of_truth.placeholder_art_revert import enqueue_placeholder_art_revert
+
+        sidecar_result = enqueue_placeholder_art_revert(
+            recipe=recipe,
+            attachments=attachments,
+            task_run_id=int(task_run_id),
+            source=source,
         )
-        results.append({"server_type": att.server_type, "section_id": sid, **(out if isinstance(out, dict) else {})})
-    return {"ok": True, "recipe_id": int(recipe_id), "reverts": results}
+        if isinstance(sidecar_result, dict) and sidecar_result.get("enqueued"):
+            any_enqueued = True
+            total_targets += int(sidecar_result.get("target_count") or 0)
+            total_jobs += int(sidecar_result.get("jobs_created") or 0)
+
+    if any_enqueued:
+        publish_real_art_live(
+            int(task_run_id),
+            phase="reverting",
+            scanned=0,
+            queued=total_targets,
+            batches_done=0,
+            batches_total=total_jobs,
+            reverted=0,
+        )
+        try:
+
+            def _mutator(summary: dict[str, Any]) -> dict[str, Any]:
+                summary["real_art"] = {
+                    **(summary.get("real_art") if isinstance(summary.get("real_art"), dict) else {}),
+                    "queued": total_targets,
+                    "batches_total": total_jobs,
+                    "jobs_created": total_jobs,
+                    "mode": "revert",
+                    "overlay_recipe_id": int(recipe_id),
+                }
+                return summary
+
+            mutate_task_run_summary(int(task_run_id), _mutator)
+        except Exception:
+            pass
+    else:
+        ok = all(isinstance(r, dict) and r.get("ok") for r in api_results) and (
+            not sidecar_result or bool(sidecar_result.get("ok"))
+        )
+        publish_real_art_live(
+            int(task_run_id),
+            phase="done",
+            queued=0,
+            batches_done=0,
+            batches_total=0,
+            reverted=0,
+            failed=0 if ok else 1,
+        )
+        finish_task_run(
+            int(task_run_id),
+            status="done" if ok else "failed",
+            summary={
+                "real_art": {
+                    "reverts": api_results,
+                    "placeholder_sidecar": sidecar_result,
+                    "mode": "revert",
+                },
+                "overlay_recipe_id": int(recipe_id),
+            },
+        )
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "recipe_id": int(recipe_id),
+        "enqueued": any_enqueued,
+        "target_count": total_targets,
+        "task_run_id": int(task_run_id),
+        "reverts": api_results,
+        "placeholder_sidecar": sidecar_result,
+        "recipe_disabled": bool(disable_recipe),
+    }
+    return out
 
 
 def _overlay_phase_metrics(succeeded: int, failed: int) -> list[dict[str, Any]]:

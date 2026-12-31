@@ -75,6 +75,10 @@ from services.source_of_truth.placeholder_art_reconciler import (
     PLACEHOLDER_ART_REFRESH_JOB_TYPE,
     process_placeholder_art_refresh_job,
 )
+from services.source_of_truth.placeholder_art_revert import (
+    PLACEHOLDER_ART_REVERT_JOB_TYPE,
+    process_placeholder_art_revert_job,
+)
 from services.source_of_truth.real_art_reconciler import (
     REAL_ART_COLLECT_JOB_TYPE,
     REAL_ART_REFRESH_JOB_TYPE,
@@ -188,6 +192,7 @@ _CLAIM_CONCURRENCY_CAPS: dict[str, int] = {
     # Match WORKER_COUNT (default 4): parallel upload/revert batches under the cap.
     "real_art_refresh": 4,
     "real_art_revert": 4,
+    "placeholder_art_revert": 2,
     "real_art_collect": 1,
     "poster_language_resolve": 2,
     # Large series-add mats amplify episode FS; keep concurrency low and rely on coalesce.
@@ -963,6 +968,7 @@ def _try_complete_task_runs_after_job_commit(
         REAL_ART_COLLECT_JOB_TYPE,
         REAL_ART_REFRESH_JOB_TYPE,
         REAL_ART_REVERT_JOB_TYPE,
+        PLACEHOLDER_ART_REVERT_JOB_TYPE,
     ):
         raw_real_tid = payload.get("task_run_id")
         if raw_real_tid is not None:
@@ -1256,6 +1262,12 @@ def _process_claimed_job(session, job: Job):
         result = process_real_art_revert_job(session, job)
         if not result.get("ok", False):
             raise ValueError(str(result.get("reason") or "real_art_revert_failed"))
+        return
+
+    if job.job_type == PLACEHOLDER_ART_REVERT_JOB_TYPE:
+        result = process_placeholder_art_revert_job(session, job)
+        if not result.get("ok", False):
+            raise ValueError(str(result.get("reason") or "placeholder_art_revert_failed"))
         return
 
     if job.job_type == POSTER_LANGUAGE_RESOLVE_JOB_TYPE:
