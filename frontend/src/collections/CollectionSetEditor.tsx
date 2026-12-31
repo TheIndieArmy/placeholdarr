@@ -612,8 +612,9 @@ export function CollectionSetEditor(props: {
       setFocusLibraryId(null);
       return;
     }
-    if (focusLibraryId == null || !sectionIds.includes(focusLibraryId)) {
-      setFocusLibraryId(sectionIds[0]);
+    // null means All libraries. A focused library that was deselected falls back to All.
+    if (focusLibraryId != null && !sectionIds.includes(focusLibraryId)) {
+      setFocusLibraryId(null);
     }
   }, [sectionIds, focusLibraryId]);
 
@@ -905,8 +906,8 @@ export function CollectionSetEditor(props: {
         : null;
 
   const sheetFilmstripItems = useMemo(
-    () => filmstripForLibrary(buildFilmstrip(childPreview), focusLibraryId).filter((item) => !item.outsideLibrary),
-    [childPreview, focusLibraryId],
+    () => filmstripForLibrary(buildFilmstrip(childPreview), focusLibraryId, sectionIds),
+    [childPreview, focusLibraryId, sectionIds],
   );
 
   const actionButtons = (

@@ -567,18 +567,35 @@ def execute_placeholder_refresh_apply_scope(
         metadata_committed = _refresh_enqueue_committed(nfo_out)
         out["enqueued"] = bool(out["enqueued"] or metadata_committed and bool(nfo_out.get("enqueued")))
     if requested_art:
-        from services.source_of_truth.placeholder_art_reconciler import enqueue_placeholder_art_backfill_all
-
-        # Settings overlay / language Apply now already knows art must change; skip the
-        # multi-minute per-file sidecar scan so batches exist before Tasks reconcile runs.
-        skip_art_determination = str(source or "").strip().lower().startswith("settings_save")
-        art_out = enqueue_placeholder_art_backfill_all(
-            source=f"{source}:apply_now",
-            art_scope=requested_art_scope,
-            skip_determination=skip_art_determination,
-            layout_art=requested_layout_art,
-            **enqueue_kwargs,
+        from services.postgres.db import get_session as _ph_sess
+        from services.source_of_truth.placeholder_art_reconciler import (
+            collect_active_placeholder_ids,
+            enqueue_placeholder_art_backfill_all,
         )
+
+        skip_art_determination = str(source or "").strip().lower().startswith("settings_save")
+        if requested_layout_art and not bool(requested_layout_art.get("full")):
+            art_out = enqueue_placeholder_art_backfill_all(
+                source=f"{source}:apply_now",
+                art_scope=requested_art_scope,
+                skip_determination=skip_art_determination,
+                layout_art=requested_layout_art,
+                **enqueue_kwargs,
+            )
+        else:
+            _sess = _ph_sess()
+            try:
+                active_ids = collect_active_placeholder_ids(_sess)
+            finally:
+                _sess.close()
+            from services.placeholder_overlay_recipe import enqueue_placeholder_overlays_for_ids
+
+            art_out = enqueue_placeholder_overlays_for_ids(
+                active_ids,
+                source=f"{source}:apply_now",
+                skip_determination=skip_art_determination,
+                payload_extras=enqueue_kwargs if enqueue_kwargs else None,
+            )
         out["art_backfill"] = art_out
         if task_run_id is not None and task_summary is not None and _refresh_was_cancelled(art_out):
             return _finalize_placeholder_refresh_stopped(

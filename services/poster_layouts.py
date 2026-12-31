@@ -17,6 +17,7 @@ import uuid
 from datetime import date, datetime
 from typing import Any
 
+from services.format_badge_keys import DEFAULT_FORMAT_BADGE_PACK, FORMAT_ARTED_TOKENS
 from services.postgres.db import get_session
 from services.postgres.models import AppConfig
 
@@ -72,6 +73,10 @@ LABEL_TOKENS: tuple[str, ...] = (
     "Custom",
     "Badge",
     "Rating",
+    "Resolution",
+    "HDR",
+    "Audio",
+    "Edition",
 )
 
 MOVIE_TOKENS = frozenset(LABEL_TOKENS)
@@ -97,13 +102,19 @@ _CUSTOM_TEMPLATE_TOKENS: frozenset[str] = frozenset(
         "PhysicalDate",
         "AirDate",
         "SeriesPremiereDate",
+        "Season",
         "SXXEYY",
+        "Episode",
         "SeriesStatus",
         "Rating",
         "Sep",
     }
 )
 # Insert-chip order for Text templates (media filters apply below).
+_REAL_MEDIA_CUSTOM_TOKENS: frozenset[str] = frozenset(
+    {"Resolution", "HDR", "Audio", "AudioChannels", "Quality", "Edition"}
+)
+
 _CUSTOM_TOKEN_ORDER: tuple[str, ...] = (
     "PLACEHOLDER",
     "ComingSoonOrNewEp",
@@ -117,6 +128,7 @@ _CUSTOM_TOKEN_ORDER: tuple[str, ...] = (
     "PhysicalDate",
     "AirDate",
     "SeriesPremiereDate",
+    "Season",
     "SXXEYY",
     "SeriesStatus",
     "Rating",
@@ -149,6 +161,7 @@ _TV_CUSTOM_TOKENS = frozenset(
         "Runtime",
         "AirDate",
         "SeriesPremiereDate",
+        "Season",
         "SXXEYY",
         "SeriesStatus",
         "Rating",
@@ -166,7 +179,9 @@ _EPISODE_CUSTOM_TOKENS = frozenset(
         "Runtime",
         "AirDate",
         "SeriesPremiereDate",
+        "Season",
         "SXXEYY",
+        "Episode",
         "SeriesStatus",
         "Rating",
         "Sep",
@@ -210,6 +225,13 @@ _CUSTOM_DATE_FORMAT_DEFAULT = "iso"
 # ``numeric`` was US-style during early drafts.
 _CUSTOM_DATE_FORMAT_ALIASES: dict[str, str] = {"numeric": "mdy"}
 
+_CUSTOM_SEASON_TOKENS: frozenset[str] = frozenset({"Season"})
+_CUSTOM_EPISODE_TOKENS: frozenset[str] = frozenset({"SXXEYY", "Episode"})
+_CUSTOM_SEASON_FORMATS: tuple[str, ...] = ("long", "name", "number", "short")
+_CUSTOM_SEASON_FORMAT_DEFAULT = "long"
+_CUSTOM_EPISODE_FORMATS: tuple[str, ...] = ("sxxeyy", "name", "number", "short")
+_CUSTOM_EPISODE_FORMAT_DEFAULT = "sxxeyy"
+
 _DEFAULT_TEXT = "#ffffff"
 _DEFAULT_FILL = "#000000"
 _DEFAULT_BORDER = "#000000"
@@ -220,7 +242,9 @@ LABEL_SIZES: tuple[str, ...] = ("small", "medium", "large")
 # Chip/badge size_scale presets (1.0 ≈ prior "small"). Kept compact so L stays on-poster.
 _SIZE_MULT: dict[str, float] = {"small": 0.85, "medium": 1.1, "large": 1.4}
 _SIZE_SCALE_MIN = 0.5
-_SIZE_SCALE_MAX = 2.0
+# Studio chip scale ceiling; bundled format badge PNGs use the same factor in
+# services/assets/format_badges/render_format_badge_packs.py (BADGE_RASTER_SCALE).
+_SIZE_SCALE_MAX = 4.0
 # Arted Rating logo placement relative to the score.
 _RATING_ART_LAYOUTS: tuple[str, ...] = ("left", "right", "above", "below", "fill")
 _RATING_ART_LAYOUT_DEFAULT = "left"
@@ -231,7 +255,7 @@ BANNER_ORIENTATIONS: tuple[str, ...] = ("horizontal", "vertical")  # legacy migr
 FILL_RECTANGLE_TOKEN = "FillRectangle"
 BANNER_TOKEN = FILL_RECTANGLE_TOKEN  # alias
 _LEGACY_BANNER_TOKEN = "Banner"
-_ARTED_TOKENS = frozenset({"Rating"})
+_ARTED_TOKENS = frozenset({"Rating", *FORMAT_ARTED_TOKENS})
 _RATING_SOURCES: tuple[str, ...] = ("imdb", "tmdb", "trakt", "rottentomatoes", "metacritic")
 # Sonarr series ratings are a flat IMDb score only; do not offer sources we cannot bake.
 _TV_RATING_SOURCES: tuple[str, ...] = ("imdb",)
@@ -252,6 +276,43 @@ def rating_sources_for_media(media_kind: str | None) -> tuple[str, ...]:
     if kind in {"tv", "series", "show", "episode"}:
         return _TV_RATING_SOURCES
     return _RATING_SOURCES
+
+
+def rating_sources_required_for_labels(labels: Any, *, media_kind: str) -> frozenset[str]:
+    """Rating providers referenced by Rating layout labels (arted or explicit source)."""
+    needed: set[str] = set()
+    if not isinstance(labels, list):
+        return frozenset()
+    for raw in labels:
+        if not isinstance(raw, dict):
+            continue
+        token = str(raw.get("token") or "").strip()
+        if token != "Rating":
+            continue
+        style = str(raw.get("style") or "chip").strip().lower()
+        arted = bool(raw.get("arted")) and style != "banner"
+        source = _rating_source_for_label(
+            token=token,
+            arted=arted,
+            raw=raw.get("rating_source"),
+            media_kind=media_kind,
+        )
+        if arted:
+            needed.add(source if source != "auto" else "imdb")
+        elif source != "auto":
+            needed.add(source)
+    return frozenset(needed)
+
+
+def rating_sources_required_for_profile(profile_key: str) -> frozenset[str]:
+    """Providers to resolve for a real/placeholder overlay profile at compose time."""
+    pk = str(profile_key or "").strip()
+    if not pk:
+        return frozenset()
+    media_kind, _avail, _variant = parse_profile_key(pk)
+    kind = "movie" if media_kind == "movie" else "tv"
+    profile = get_profile(pk)
+    return rating_sources_required_for_labels(profile.get("labels"), media_kind=kind)
 
 _SERIES_STATUS_LABELS = {
     "continuing": "Airing",
@@ -277,12 +338,16 @@ def grid_size_for_profile(profile_key: str) -> tuple[int, int]:
 
 
 def tokens_for_profile(profile_key: str) -> frozenset[str]:
-    kind = str(profile_key or "").split(".", 1)[0]
+    kind, availability, _ = parse_profile_key(profile_key)
     if kind == "movie":
-        return MOVIE_TOKENS
-    if kind == "episode":
-        return EPISODE_TOKENS
-    return TV_TOKENS
+        base = MOVIE_TOKENS
+    elif kind == "episode":
+        base = EPISODE_TOKENS
+    else:
+        base = TV_TOKENS
+    if availability != "real":
+        return frozenset(t for t in base if t not in FORMAT_ARTED_TOKENS)
+    return base
 
 
 def _new_label_id() -> str:
@@ -453,14 +518,24 @@ def _normalize_custom_text(raw: Any, *, token: str) -> str:
 
 def custom_template_tokens_for_profile(profile_key: str) -> list[str]:
     """Ordered `{Token}` names allowed in Text (Custom) chips for this profile."""
-    media, _, _ = parse_profile_key(profile_key)
+    media, availability, _ = parse_profile_key(profile_key)
     if media == "movie":
         allowed = _MOVIE_CUSTOM_TOKENS
     elif media == "episode":
         allowed = _EPISODE_CUSTOM_TOKENS
     else:
         allowed = _TV_CUSTOM_TOKENS
-    return [name for name in _CUSTOM_TOKEN_ORDER if name in allowed]
+    names = [name for name in _CUSTOM_TOKEN_ORDER if name in allowed]
+    if availability == "real":
+        names = [
+            name
+            for name in names
+            if name not in {"PLACEHOLDER", "ComingSoonOrNewEp"}
+        ]
+        for extra in ("Resolution", "HDR", "Audio", "AudioChannels", "Quality", "Edition"):
+            if extra not in names:
+                names.append(extra)
+    return names
 
 
 def _parse_token_date_value(raw: Any) -> date | None:
@@ -586,6 +661,220 @@ def custom_date_format_options(*, sample: date | None = None) -> list[dict[str, 
     return out
 
 
+def _season_row_display_name(season: Any, *, series_title: str = "") -> str:
+    if season is None:
+        return ""
+    for attr in ("title", "plex_title", "jellyfin_title"):
+        text = str(getattr(season, attr, "") or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def is_generic_season_title(title: str, *, show_title: str = "", season_number: int | None = None) -> bool:
+    text = str(title or "").strip()
+    if not text:
+        return True
+    low = text.lower()
+    show = str(show_title or "").strip().lower()
+    sn = 0
+    if season_number is not None:
+        try:
+            sn = int(season_number)
+        except (TypeError, ValueError):
+            sn = 0
+    if sn == 0 and low in {"specials", "season 0", "season specials"}:
+        return True
+    if low in {f"season {sn}", f"s{sn:02d}", f"s{sn}"}:
+        return True
+    if show and low == f"{show} season {sn}":
+        return True
+    if show and low == f"{show} s{sn:02d}":
+        return True
+    if show and low == f"{show} s{sn}":
+        return True
+    return False
+
+
+def normalize_season_format(fmt: str | None) -> str:
+    key = str(fmt or "").strip().lower() or _CUSTOM_SEASON_FORMAT_DEFAULT
+    if key not in _CUSTOM_SEASON_FORMATS:
+        return _CUSTOM_SEASON_FORMAT_DEFAULT
+    return key
+
+
+def normalize_episode_format(fmt: str | None) -> str:
+    key = str(fmt or "").strip().lower() or _CUSTOM_EPISODE_FORMAT_DEFAULT
+    if key not in _CUSTOM_EPISODE_FORMATS:
+        return _CUSTOM_EPISODE_FORMAT_DEFAULT
+    return key
+
+
+def format_season_token(
+    *,
+    season_number: int | None,
+    season_name: str | None = None,
+    show_title: str = "",
+    fmt: str | None = None,
+) -> str:
+    try:
+        sn = int(season_number if season_number is not None else 0)
+    except (TypeError, ValueError):
+        sn = 0
+    key = normalize_season_format(fmt)
+    name = str(season_name or "").strip()
+    if key == "name":
+        if name and not is_generic_season_title(name, show_title=show_title, season_number=sn):
+            return name
+        if sn == 0:
+            return "Specials"
+        return str(sn)
+    if key == "number":
+        return "Specials" if sn == 0 else f"Season {sn}"
+    if key == "short":
+        return f"S{sn:02d}"
+    if sn == 0:
+        return "Specials"
+    return f"Season {sn}"
+
+
+def format_episode_token(
+    *,
+    season_number: int | None,
+    episode_number: int | None,
+    episode_name: str | None = None,
+    fmt: str | None = None,
+) -> str:
+    try:
+        sn = int(season_number if season_number is not None else 0)
+    except (TypeError, ValueError):
+        sn = 0
+    try:
+        en = int(episode_number if episode_number is not None else 0)
+    except (TypeError, ValueError):
+        en = 0
+    key = normalize_episode_format(fmt)
+    name = str(episode_name or "").strip()
+    if key == "name":
+        if name:
+            return name
+        if en:
+            return f"Episode {en}"
+        if sn or en:
+            return f"S{sn:02d}E{en:02d}"
+        return ""
+    if key == "number":
+        return f"Episode {en}" if en else ""
+    if key == "short":
+        return f"E{en:02d}" if en else ""
+    if sn or en:
+        return f"S{sn:02d}E{en:02d}"
+    return ""
+
+
+def populate_season_episode_token_fields(
+    out: dict[str, str],
+    *,
+    season: Any = None,
+    episode: Any = None,
+    series_title: str = "",
+    season_number: int | None = None,
+    season_name: str | None = None,
+) -> None:
+    sn: int | None = season_number
+    sname = str(season_name or "").strip()
+    if season is not None:
+        if sn is None and getattr(season, "season_number", None) is not None:
+            try:
+                sn = int(getattr(season, "season_number"))
+            except (TypeError, ValueError):
+                sn = None
+        if not sname:
+            sname = _season_row_display_name(season, series_title=series_title)
+    show = str(series_title or "").strip()
+    if sn is None and season is None and not sname:
+        out["SeasonNumber"] = ""
+        out["SeasonName"] = ""
+        out["Season"] = ""
+        out["EpisodeNumber"] = ""
+        out["EpisodeName"] = ""
+        out["Episode"] = ""
+        out["SXXEYY"] = ""
+        return
+    if sn is not None:
+        out["SeasonNumber"] = str(int(sn))
+    else:
+        out["SeasonNumber"] = ""
+    out["SeasonName"] = sname if sname and not is_generic_season_title(sname, show_title=show, season_number=sn) else ""
+    out["Season"] = format_season_token(
+        season_number=sn,
+        season_name=sname or None,
+        show_title=show,
+        fmt=_CUSTOM_SEASON_FORMAT_DEFAULT,
+    )
+    en: int | None = None
+    ename = ""
+    if episode is not None:
+        try:
+            en = int(getattr(episode, "episode_number", 0) or 0)
+        except (TypeError, ValueError):
+            en = None
+        ename = str(getattr(episode, "title", "") or "").strip()
+    if sn is None and season is not None:
+        try:
+            sn = int(getattr(season, "season_number", 0) or 0)
+        except (TypeError, ValueError):
+            sn = 0
+    out["EpisodeNumber"] = str(en) if en else ""
+    out["EpisodeName"] = ename
+    out["Episode"] = ename
+    out["SXXEYY"] = format_episode_token(season_number=sn, episode_number=en, episode_name=ename, fmt="sxxeyy")
+
+
+def custom_season_format_options() -> list[dict[str, str]]:
+    labels = {
+        "long": "Long (Season N)",
+        "name": "Name",
+        "number": "Number",
+        "short": "Short (S01)",
+    }
+    return [
+        {
+            "id": fmt,
+            "label": labels.get(fmt, fmt),
+            "example": format_season_token(
+                season_number=2,
+                season_name="Parallel Lives",
+                show_title="Fringe",
+                fmt=fmt,
+            ),
+        }
+        for fmt in _CUSTOM_SEASON_FORMATS
+    ]
+
+
+def custom_episode_format_options() -> list[dict[str, str]]:
+    labels = {
+        "sxxeyy": "SxxEyy",
+        "name": "Name",
+        "number": "Number",
+        "short": "Short (E05)",
+    }
+    return [
+        {
+            "id": fmt,
+            "label": labels.get(fmt, fmt),
+            "example": format_episode_token(
+                season_number=5,
+                episode_number=14,
+                episode_name="Ozymandias",
+                fmt=fmt,
+            ),
+        }
+        for fmt in _CUSTOM_EPISODE_FORMATS
+    ]
+
+
 def render_custom_chip_text(
     template: str,
     token_map: dict[str, str] | None = None,
@@ -622,6 +911,35 @@ def render_custom_chip_text(
             if fmt:
                 return format_custom_date_token(raw, fmt)
             return format_custom_date_token(raw, _CUSTOM_DATE_FORMAT_DEFAULT)
+        if name in _CUSTOM_SEASON_TOKENS:
+            try:
+                sn = int(str(ctx.get("SeasonNumber") or "").strip() or "0")
+            except (TypeError, ValueError):
+                sn = 0
+            sname = str(ctx.get("SeasonName") or ctx.get("Season") or "").strip()
+            show = str(ctx.get("Title") or "").strip()
+            return format_season_token(
+                season_number=sn,
+                season_name=sname or None,
+                show_title=show,
+                fmt=fmt,
+            )
+        if name in _CUSTOM_EPISODE_TOKENS:
+            try:
+                sn = int(str(ctx.get("SeasonNumber") or "").strip() or "0")
+            except (TypeError, ValueError):
+                sn = 0
+            try:
+                en = int(str(ctx.get("EpisodeNumber") or "").strip() or "0")
+            except (TypeError, ValueError):
+                en = 0
+            ename = str(ctx.get("EpisodeName") or ctx.get("Episode") or "").strip()
+            return format_episode_token(
+                season_number=sn,
+                episode_number=en,
+                episode_name=ename or None,
+                fmt=fmt,
+            )
         return raw
 
     rendered = _CUSTOM_TOKEN_PATTERN.sub(_replace, text)
@@ -1039,8 +1357,91 @@ def normalize_label(
             media_kind=media_kind,
         ),
         "rating_art_layout": rating_art_layout if token == "Rating" else _RATING_ART_LAYOUT_DEFAULT,
+        "badge_pack": _normalize_badge_pack(raw.get("badge_pack")),
         "custom_text": _normalize_custom_text(custom_text_raw, token=token),
     }
+
+
+def _normalize_badge_pack(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text or ".." in text or "/" in text or "\\" in text:
+        return ""
+    return text
+
+
+def collect_format_badge_pack_ids(doc: dict[str, Any] | None) -> list[str]:
+    """Pack ids referenced by the layout doc (default + per-label overrides)."""
+    data = doc if isinstance(doc, dict) else {}
+    default = _normalize_badge_pack(data.get("format_badge_pack")) or DEFAULT_FORMAT_BADGE_PACK
+    found: set[str] = {default}
+    for prof in (data.get("profiles") or {}).values():
+        if not isinstance(prof, dict):
+            continue
+        for lab in prof.get("labels") or []:
+            if not isinstance(lab, dict):
+                continue
+            bp = _normalize_badge_pack(lab.get("badge_pack"))
+            if bp:
+                found.add(bp)
+    return sorted(found)
+
+
+def _profile_uses_format_arted(prof: dict[str, Any] | None) -> bool:
+    profile = prof if isinstance(prof, dict) else {}
+    for lab in profile.get("labels") or []:
+        if not isinstance(lab, dict):
+            continue
+        token = str(lab.get("token") or "").strip()
+        if token in FORMAT_ARTED_TOKENS and bool(lab.get("arted")):
+            return True
+    return False
+
+
+def format_pack_digests_for_doc(doc: dict[str, Any] | None) -> dict[str, str]:
+    from services.format_badge_packs import pack_asset_digest
+
+    pack_ids = set(collect_format_badge_pack_ids(doc))
+    data = doc if isinstance(doc, dict) else {}
+    for prof in (data.get("profiles") or {}).values():
+        if _profile_uses_format_arted(prof if isinstance(prof, dict) else None):
+            pack_ids.add(DEFAULT_FORMAT_BADGE_PACK)
+            break
+    out: dict[str, str] = {}
+    for pid in sorted(pack_ids):
+        digest = pack_asset_digest(pid)
+        if digest:
+            out[pid] = digest
+    return out
+
+
+def format_pack_digests_for_profile(prof: dict[str, Any] | None, doc: dict[str, Any] | None) -> dict[str, str]:
+    from services.format_badge_packs import pack_asset_digest
+
+    data = doc if isinstance(doc, dict) else get_layout_doc()
+    profile = prof if isinstance(prof, dict) else {}
+    default = _normalize_badge_pack(data.get("format_badge_pack")) or DEFAULT_FORMAT_BADGE_PACK
+    found: set[str] = {default}
+    for lab in profile.get("labels") or []:
+        if not isinstance(lab, dict):
+            continue
+        bp = _normalize_badge_pack(lab.get("badge_pack"))
+        if bp:
+            found.add(bp)
+    if _profile_uses_format_arted(profile):
+        found.add(DEFAULT_FORMAT_BADGE_PACK)
+    out: dict[str, str] = {}
+    for pid in sorted(found):
+        digest = pack_asset_digest(pid)
+        if digest:
+            out[pid] = digest
+    return out
+
+
+def attach_format_badge_pack_token(tokens: dict[str, str], doc: dict[str, Any] | None = None) -> dict[str, str]:
+    data = doc if isinstance(doc, dict) else get_layout_doc()
+    pack = _normalize_badge_pack(data.get("format_badge_pack")) or DEFAULT_FORMAT_BADGE_PACK
+    tokens["FormatBadgePack"] = pack
+    return tokens
 
 
 def _expand_legacy_text_banners(raw_labels: Any, *, cols: int, rows: int) -> list[Any]:
@@ -1109,7 +1510,7 @@ def _legacy_global_grayscale() -> bool:
 
 def normalize_profile(profile_key: str, raw: Any) -> dict[str, Any]:
     cols, rows = grid_size_for_profile(profile_key)
-    media_kind, _availability, _variant = parse_profile_key(profile_key)
+    media_kind, availability, _variant = parse_profile_key(profile_key)
     landscape = media_kind == "episode"
     allowed = tokens_for_profile(profile_key)
     labels_in = raw.get("labels") if isinstance(raw, dict) else None
@@ -1127,6 +1528,11 @@ def normalize_profile(profile_key: str, raw: Any) -> dict[str, Any]:
                 continue
             if norm["token"] not in allowed:
                 continue
+            if availability == "real":
+                if norm["token"] == CUSTOM_TOKEN and "ComingSoonOrNewEp" in str(
+                    norm.get("custom_text") or ""
+                ):
+                    continue
             labels.append(norm)
     # Per-profile grayscale (Default vs Coming Soon independent). Missing key
     # migrates from the legacy global PLACEHOLDER_POSTER_GRAYSCALE toggle.
@@ -1142,6 +1548,7 @@ def _empty_doc() -> dict[str, Any]:
         "version": LAYOUT_DOC_VERSION,
         "profiles": {key: {"labels": [], "grayscale": False} for key in PROFILE_KEYS},
         "art_library_synced": False,
+        "format_badge_pack": DEFAULT_FORMAT_BADGE_PACK,
     }
 
 
@@ -1276,7 +1683,10 @@ def seed_profiles_from_legacy_settings() -> dict[str, Any]:
     profiles: dict[str, Any] = {}
     for key in PROFILE_KEYS:
         labels: list[dict[str, Any]] = []
-        _media, _availability, variant = parse_profile_key(key)
+        _media, availability, variant = parse_profile_key(key)
+        if availability == "real":
+            profiles[key] = normalize_profile(key, {"labels": [], "grayscale": False})
+            continue
         landscape = key.startswith("episode.")
         if variant == "coming_soon" and cs_on:
             edge = _normalize_edge(banner_pos)
@@ -1433,11 +1843,14 @@ def normalize_doc(payload: Any, *, seed_if_empty: bool = True) -> dict[str, Any]
         seeded = seed_profiles_from_legacy_settings()
         seeded["art_library_synced"] = bool(payload.get("art_library_synced")) if isinstance(payload, dict) else False
         return seeded
+    pack_raw = payload.get("format_badge_pack") if isinstance(payload, dict) else None
+    format_badge_pack = _normalize_badge_pack(pack_raw) or DEFAULT_FORMAT_BADGE_PACK
     return {
         "version": LAYOUT_DOC_VERSION,
         "profiles": profiles,
         # False until the first layout-driven art pass finishes enqueue (legacy JPEG migration).
         "art_library_synced": bool(payload.get("art_library_synced")),
+        "format_badge_pack": format_badge_pack,
     }
 
 
@@ -1447,6 +1860,8 @@ def layout_fingerprint(doc: dict[str, Any] | None = None) -> str:
     payload = {
         "version": data.get("version"),
         "profiles": data.get("profiles") or {},
+        "format_badge_pack": _normalize_badge_pack(data.get("format_badge_pack")) or DEFAULT_FORMAT_BADGE_PACK,
+        "format_pack_digests": format_pack_digests_for_doc(data),
     }
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:24]
@@ -1464,19 +1879,60 @@ def mark_layout_art_library_synced(synced: bool = True) -> dict[str, Any]:
     return save_layout_doc(doc)
 
 
+def _filter_profile_keys_by_availability(
+    keys: list[str] | tuple[str, ...] | None,
+    *,
+    availability: str,
+) -> list[str]:
+    want = str(availability or "placeholder").strip().lower()
+    out: list[str] = []
+    for key in keys or []:
+        text = str(key).strip()
+        if not text:
+            continue
+        _media, avail, _variant = parse_profile_key(text)
+        if avail == want:
+            out.append(text)
+    return out
+
+
 def layout_art_targets_from_changed_profiles(
     changed_keys: list[str] | tuple[str, ...] | None,
     *,
     doc: dict[str, Any] | None = None,
+    availability: str = "placeholder",
 ) -> dict[str, Any]:
-    """Decide which placeholder art to enqueue after a layout save.
+    """Decide which art to enqueue after a layout save for placeholder or real profiles.
 
-    First library sync (``art_library_synced`` false) always targets the full
+    First placeholder library sync (``art_library_synced`` false) always targets the full
     library so pre-designer overlay JPEGs migrate once. After that, only media
     kinds / variants present in ``changed_keys`` are queued.
     """
     data = doc if isinstance(doc, dict) else get_layout_doc()
-    keys = [str(k).strip() for k in (changed_keys or []) if str(k).strip()]
+    keys = _filter_profile_keys_by_availability(changed_keys, availability=availability)
+    if str(availability or "placeholder").strip().lower() != "placeholder":
+        kinds: set[str] = set()
+        variants: set[str] = set()
+        for key in keys:
+            media, _avail, _variant = parse_profile_key(key)
+            kinds.add(media)
+        if not kinds:
+            return {
+                "full": False,
+                "kinds": [],
+                "variants": [],
+                "reason": "nothing_changed",
+                "changed_profiles": [],
+                "availability": "real",
+            }
+        return {
+            "full": len(keys) == len(PROFILE_KEYS) // 2,
+            "kinds": sorted(kinds),
+            "variants": ["default"],
+            "reason": "changed_real_profiles",
+            "changed_profiles": keys,
+            "availability": "real",
+        }
     if not layout_art_library_synced(data):
         return {
             "full": True,
@@ -1484,9 +1940,10 @@ def layout_art_targets_from_changed_profiles(
             "variants": ["default", "coming_soon"],
             "reason": "first_layout_art_sync",
             "changed_profiles": keys,
+            "availability": "placeholder",
         }
-    kinds: set[str] = set()
-    variants: set[str] = set()
+    kinds = set()
+    variants = set()
     for key in keys:
         media, _availability, variant = parse_profile_key(key)
         kinds.add(media)
@@ -1498,6 +1955,7 @@ def layout_art_targets_from_changed_profiles(
             "variants": [],
             "reason": "nothing_changed",
             "changed_profiles": [],
+            "availability": "placeholder",
         }
     return {
         "full": False,
@@ -1505,6 +1963,7 @@ def layout_art_targets_from_changed_profiles(
         "variants": sorted(variants) if variants else ["default", "coming_soon"],
         "reason": "changed_profiles",
         "changed_profiles": keys,
+        "availability": "placeholder",
     }
 
 
@@ -1522,6 +1981,24 @@ def profile_layout_fingerprint(profile_key: str, doc: dict[str, Any] | None = No
     payload = {
         "version": int(data.get("version") or LAYOUT_DOC_VERSION),
         "profile_key": key,
+        "format_badge_pack": _normalize_badge_pack(data.get("format_badge_pack")) or DEFAULT_FORMAT_BADGE_PACK,
+        "format_pack_digests": format_pack_digests_for_profile(prof, data),
+        "profile": prof,
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:24]
+
+
+def profile_layout_fingerprint_for_body(profile_key: str, profile: dict[str, Any] | None) -> str:
+    """Hash a profile body for overlay recipe art (without reading PLACEHOLDER_POSTER_LAYOUTS)."""
+    key = str(profile_key or "").strip() or "movie.placeholder.default"
+    prof = profile if isinstance(profile, dict) else {"labels": [], "grayscale": False}
+    doc = get_layout_doc()
+    payload = {
+        "version": int(LAYOUT_DOC_VERSION),
+        "profile_key": key,
+        "format_badge_pack": _normalize_badge_pack(doc.get("format_badge_pack")) or DEFAULT_FORMAT_BADGE_PACK,
+        "format_pack_digests": format_pack_digests_for_profile(prof, doc),
         "profile": prof,
     }
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
@@ -1606,13 +2083,6 @@ def _rewrite_legacy_profile_keys(profiles_raw: Any) -> dict[str, Any]:
     for key in PROFILE_KEYS:
         if key in out:
             continue
-        media, availability, variant = parse_profile_key(key)
-        if availability == "real":
-            sibling = f"{media}.placeholder.{variant}"
-            sibling_val = out.get(sibling)
-            if isinstance(sibling_val, dict):
-                out[key] = json.loads(json.dumps(sibling_val))
-                continue
         out[key] = {"labels": [], "grayscale": False}
     return out
 
@@ -1955,7 +2425,13 @@ def resolve_label_tokens(
         out["SeriesStatus"] = ""
         out["AirDate"] = ""
         out["SeriesPremiereDate"] = ""
+        out["Season"] = ""
         out["SXXEYY"] = ""
+        out["Episode"] = ""
+        out["SeasonNumber"] = ""
+        out["SeasonName"] = ""
+        out["EpisodeNumber"] = ""
+        out["EpisodeName"] = ""
         return out
 
     # TV / episode
@@ -1982,15 +2458,17 @@ def resolve_label_tokens(
     else:
         out["SeriesStatus"] = ""
         out["SeriesPremiereDate"] = ""
+    populate_season_episode_token_fields(
+        out,
+        season=season,
+        episode=episode,
+        series_title=series_title,
+    )
     if episode is not None:
         runtime = getattr(episode, "sonarr_runtime", None) or runtime
         out["AirDate"] = _token_date(getattr(episode, "air_date", None))
-        sn = int(getattr(season, "season_number", 0) or 0) if season is not None else 0
-        en = int(getattr(episode, "episode_number", 0) or 0)
-        out["SXXEYY"] = f"S{sn:02d}E{en:02d}" if sn or en else ""
     else:
         out["AirDate"] = ""
-        out["SXXEYY"] = ""
     out["Certification"] = cert
     out["Genres"] = _genres_short(genres)
     out["Runtime"] = _format_runtime_minutes(runtime)
@@ -2075,7 +2553,13 @@ def sample_tokens_for_profile(profile_key: str) -> dict[str, str]:
         "PhysicalDate": "2026-12-07",
         "AirDate": "2008-01-20",
         "SeriesPremiereDate": "2008-01-20",
+        "Season": "Season 1",
+        "SeasonNumber": "1",
+        "SeasonName": "Parallel Lives",
         "SXXEYY": "S10E24",
+        "Episode": "Ozymandias",
+        "EpisodeNumber": "24",
+        "EpisodeName": "Ozymandias",
         # 8.8 is as wide as typical Arr ratings; 0–10 scores keep one decimal except 10.
         "Rating": "8.8",
         "RatingSource": "imdb",
@@ -2083,6 +2567,7 @@ def sample_tokens_for_profile(profile_key: str) -> dict[str, str]:
         "SeriesStatus": "Returning",
     }
     if kind == "movie":
+        base["Season"] = ""
         base["ComingSoonOrNewEp"] = "Theatrical - Sep 30"
         base["ComingSoonOrNewEpDate"] = "2026-09-30"
         # Radarr often has nested multi-provider ratings; keep samples for chip sizing.
@@ -2107,6 +2592,21 @@ def sample_tokens_for_profile(profile_key: str) -> dict[str, str]:
         base["SeriesStatus"] = "Returning"
         base["ComingSoonOrNewEp"] = "New Ep. - Sep 30"
         base["ComingSoonOrNewEpDate"] = "2026-09-30"
+    _media, availability, _variant = parse_profile_key(profile_key)
+    if availability == "real":
+        base["PLACEHOLDER"] = ""
+        base["ComingSoonOrNewEp"] = ""
+        base["ComingSoonOrNewEpDate"] = ""
+        base["Resolution"] = "4K"
+        base["HDR"] = "DV"
+        base["Audio"] = "Atmos"
+        base["AudioChannels"] = "7.1"
+        base["Quality"] = "Bluray-2160p"
+        base["Edition"] = "Director's Cut"
+        base["ResolutionKey"] = "4k"
+        base["HDRKey"] = "dv"
+        base["AudioKey"] = "truehd_atmos"
+        base["EditionKey"] = "directors_cut"
     return base
 
 
@@ -2115,11 +2615,17 @@ def serialize_layout_catalog() -> dict[str, Any]:
     from services.layout_locale import get_layout_locale, layout_locale_catalog
 
     doc = get_layout_doc()
+    from services.format_badge_packs import serialize_packs_catalog
+
     token_meta = [
         {"name": "FillRectangle", "label": "Fill rectangle"},
         {"name": "Custom", "label": "Text"},
         {"name": "Badge", "label": "Placeholdarr badge"},
         {"name": "Rating", "label": "Rating"},
+        {"name": "Resolution", "label": "Resolution"},
+        {"name": "HDR", "label": "HDR"},
+        {"name": "Audio", "label": "Audio"},
+        {"name": "Edition", "label": "Edition"},
     ]
     grids = {key: {"cols": grid_size_for_profile(key)[0], "rows": grid_size_for_profile(key)[1]} for key in PROFILE_KEYS}
     allowed = {key: [t for t in LABEL_TOKENS if t in tokens_for_profile(key)] for key in PROFILE_KEYS}
@@ -2136,6 +2642,10 @@ def serialize_layout_catalog() -> dict[str, Any]:
         "custom_text_max_length": _CUSTOM_TEXT_MAX_LEN,
         "custom_date_tokens": sorted(_CUSTOM_DATE_TOKENS | _CUSTOM_STAMPED_DATE_TOKENS),
         "custom_date_formats": custom_date_format_options(),
+        "custom_season_tokens": sorted(_CUSTOM_SEASON_TOKENS),
+        "custom_season_formats": custom_season_format_options(),
+        "custom_episode_tokens": sorted(_CUSTOM_EPISODE_TOKENS),
+        "custom_episode_formats": custom_episode_format_options(),
         "grids": grids,
         "sizes": list(LABEL_SIZES),
         "styles": list(LABEL_STYLES),
@@ -2147,6 +2657,9 @@ def serialize_layout_catalog() -> dict[str, Any]:
             "episode": list(rating_sources_for_media("episode")),
         },
         "rating_art_layouts": list(_RATING_ART_LAYOUTS),
+        "format_badge_pack": str(doc.get("format_badge_pack") or DEFAULT_FORMAT_BADGE_PACK),
+        "format_arted_tokens": sorted(FORMAT_ARTED_TOKENS),
+        "format_badges": serialize_packs_catalog(),
         "size_scale_min": _SIZE_SCALE_MIN,
         "size_scale_max": _SIZE_SCALE_MAX,
         "size_scale_presets": dict(_SIZE_MULT),

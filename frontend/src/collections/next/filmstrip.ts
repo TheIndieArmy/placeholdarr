@@ -73,8 +73,15 @@ export function buildFilmstrip(preview: CollectionPreviewResponse | null | undef
  * but are flagged ``outsideLibrary`` so the dock can dim them. Lineup titles are library-agnostic.
  * When sectionId is null, return the combined strip.
  */
-export function filmstripForLibrary(items: FilmstripItem[], sectionId: number | null | undefined): FilmstripItem[] {
-  if (sectionId == null) return items;
+export function filmstripForLibrary(
+  items: FilmstripItem[],
+  sectionId: number | null | undefined,
+  /** With no focused library (All libraries), a title is dimmed when none of these libraries hold it. */
+  selectedIds?: number[],
+): FilmstripItem[] {
+  const wanted = sectionId != null ? [sectionId] : (selectedIds ?? []);
+  if (!wanted.length) return items;
+  const inWanted = (item: FilmstripItem) => (item.inLibraries ?? []).some((id) => wanted.includes(id));
   return items.map((item) => {
     if (item.lineupState != null) {
       // Slots without a Plex file/placeholder yet stay visible in the strip rather than being hidden as outsideLibrary.
@@ -85,12 +92,12 @@ export function filmstripForLibrary(items: FilmstripItem[], sectionId: number | 
         item.lineupState !== "queued" &&
         item.lineupState !== "never" &&
         item.lineupState !== "suppressed";
-      if (needsPlexCopy && item.libraryKnown && !(item.inLibraries ?? []).includes(sectionId)) {
+      if (needsPlexCopy && item.libraryKnown && !inWanted(item)) {
         return { ...item, outsideLibrary: true };
       }
       return item;
     }
-    return (item.inLibraries ?? []).includes(sectionId) ? item : { ...item, outsideLibrary: true };
+    return inWanted(item) ? item : { ...item, outsideLibrary: true };
   });
 }
 

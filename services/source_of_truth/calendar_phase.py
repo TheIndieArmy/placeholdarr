@@ -587,14 +587,13 @@ def refresh_placeholder_calendar_status(session, placeholder: Placeholder) -> bo
                 extra={"emoji_type": "warning"},
             )
     try:
-        from services.source_of_truth.placeholder_art_reconciler import (
-            enqueue_placeholder_art_refresh,
-        )
+        from services.placeholder_overlay_recipe import enqueue_placeholder_overlays_for_ids
 
-        enqueue_placeholder_art_refresh(
+        enqueue_placeholder_overlays_for_ids(
             [placeholder_id],
             session=session,
             skip_determination=True,
+            source="calendar_variant_switch",
         )
     except Exception as art_exc:
         logger.debug(

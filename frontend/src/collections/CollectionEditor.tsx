@@ -4061,7 +4061,8 @@ export function CollectionEditor(props: {
         </span>
       </span>
     );
-  const dockLibraryId = focusLibraryId ?? targetLibraries[0]?.id ?? null;
+  // null means All libraries; the dock pins a single selected library to that library itself.
+  const dockLibraryId = focusLibraryId;
 
   const nextConfig = (
     <>

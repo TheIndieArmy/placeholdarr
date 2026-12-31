@@ -167,6 +167,7 @@ class TaskRunPhaseTracker:
             "calendar_sync",
             "calendar_only",
             "watchlist_sync",
+            "overlays_sync",
         }:
             return
         try:
@@ -307,6 +308,8 @@ class TaskRunPhaseTracker:
             progress_mode = "lite"
         elif kind == "placeholder_refresh":
             progress_mode = "placeholder_refresh"
+        elif kind == "overlays_sync":
+            progress_mode = "overlays_sync"
         else:
             progress_mode = "full"
         payload: dict[str, Any] = {
@@ -517,6 +520,17 @@ def empty_live_metrics_for_phase(phase_key: str) -> list[dict[str, Any]]:
             {"label": "Scanned", "value": "— / —"},
             {"label": "Needs refresh", "value": "—"},
             {"label": "Enqueued", "value": "—"},
+        ]
+    if key == "plan":
+        return [
+            {"label": "Overlays to run", "value": 0},
+            {"label": "Disabled", "value": 0},
+            {"label": "No libraries attached", "value": 0},
+        ]
+    if key in {"placeholder", "real"}:
+        return [
+            {"label": "Succeeded", "value": 0},
+            {"label": "Failed", "value": 0},
         ]
     if key == "updating":
         return [

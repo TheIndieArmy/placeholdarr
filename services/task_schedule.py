@@ -46,6 +46,7 @@ TASK_SCHEDULE_KEYS = {
     "full_sync": "FULL_SYNC_SCHEDULE",
     "lite_sync": "LITE_SYNC_SCHEDULE",
     "collections_sync": "COLLECTIONS_SYNC_SCHEDULE",
+    "overlays_sync": "OVERLAYS_SYNC_SCHEDULE",
     "calendar_sync": "CALENDAR_SYNC_SCHEDULE",
     "watchlist_sync": "WATCHLIST_SYNC_SCHEDULE",
 }
@@ -61,6 +62,7 @@ DEFAULT_INTERVAL_HOURS = {
     "full_sync": 168,
     "lite_sync": 12,
     "collections_sync": 24,
+    "overlays_sync": 24,
     # Twice daily (same cadence as lite); legacy calendar hours 0 still migrate via get_schedule.
     "calendar_sync": 12,
     # Prefer cron */5; interval fallback if schedule missing.

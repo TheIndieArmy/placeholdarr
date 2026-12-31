@@ -1,4 +1,12 @@
-export type DashboardTab = "activity" | "library" | "collections" | "calendar" | "logs" | "settings" | "setup";
+export type DashboardTab =
+  | "activity"
+  | "library"
+  | "collections"
+  | "posters"
+  | "calendar"
+  | "logs"
+  | "settings"
+  | "setup";
 
 export type ActivitySubPage = "placeholders" | "tasks" | "operations" | "watchlist";
 
@@ -9,6 +17,7 @@ export type TaskKey =
   | "calendar_only"
   | "placeholder_refresh"
   | "collections_sync"
+  | "overlays_sync"
   | "watchlist_sync";
 
 export interface ScheduledTaskRow {
@@ -93,11 +102,15 @@ export interface TaskRunRow {
   details?: string | null;
   progress?: ActivityRow["progress"];
   live?: TaskRunLiveProgress | null;
+  /** Real overlay run outcomes when ``summary.live`` is missing (revert / refresh). */
+  real_art?: Record<string, unknown> | null;
 }
 
 export interface TaskRunStatusResponse {
   working: boolean;
   run: TaskRunRow | null;
+  /** All WORKING runs so Activity can update live bars when several tasks overlap. */
+  working_runs?: TaskRunRow[];
 }
 
 export interface StatsResponse {
@@ -635,6 +648,9 @@ export interface SettingsField {
   nested?: boolean;
   /** When true, Settings/Play render destination multi-select instead of freeform chips. */
   playback_dest_filter?: boolean;
+  /** Inclusive bounds for `type: "int"` fields (enforced on save and in the UI). */
+  min?: number;
+  max?: number;
 }
 
 export interface SettingsSection {

@@ -1004,7 +1004,31 @@ def preview_lineup(
             cut_identities=cut,
         )
 
-    _ = section_ids
+    # Which of the selected Plex libraries hold each title, so the editor can dim titles that
+    # a focused library lacks. Left as None (unknown) when Plex cannot be read.
+    libraries_by_rank: dict[int, list[int]] = {}
+    if section_ids:
+        from services.media_servers import plex_collections
+
+        groups: list[list[str]] = []
+        for candidate in cut:
+            keys: list[str] = []
+            tid = candidate.get("tmdb_id")
+            vid = candidate.get("tvdb_id")
+            if section_type != "movie" and vid:
+                keys.append(f"tvdb:{int(vid)}")
+            if tid:
+                keys.append(f"tmdb:{int(tid)}")
+            groups.append(keys or ["tmdb:0"])
+        try:
+            for sid in section_ids:
+                mask = plex_collections.membership_mask(int(sid), section_type, groups)
+                for index, present in enumerate(mask):
+                    libraries_by_rank.setdefault(index, [])
+                    if present:
+                        libraries_by_rank[index].append(int(sid))
+        except plex_collections.PlexCollectionsError:
+            libraries_by_rank = {}
 
     lineup: list[dict[str, Any]] = []
     summary = {
@@ -1049,7 +1073,7 @@ def preview_lineup(
                 "poster": _candidate_poster_url(candidate),
                 "state": state,
                 "reason": None,
-                "in_libraries": None,
+                "in_libraries": libraries_by_rank.get(rank - 1) if libraries_by_rank else None,
             }
         )
     return {

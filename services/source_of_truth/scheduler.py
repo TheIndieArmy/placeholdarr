@@ -70,6 +70,7 @@ JOB_ID_FULL = "source_of_truth:all_arrs"
 JOB_ID_LITE = "source_of_truth:lite_sync"
 JOB_ID_CALENDAR = "source_of_truth:calendar_sync"
 JOB_ID_COLLECTIONS = "collections:sync"
+JOB_ID_OVERLAYS = "overlays:sync"
 JOB_ID_WATCHLIST = "watchlist:sync"
 
 _TRIGGER_ERROR_RETRY_MINUTES = 5
@@ -98,6 +99,8 @@ def _job_id_for(task_key: str) -> str | None:
         return JOB_ID_CALENDAR
     if task_key == "collections_sync":
         return JOB_ID_COLLECTIONS
+    if task_key == "overlays_sync":
+        return JOB_ID_OVERLAYS
     if task_key == "watchlist_sync":
         return JOB_ID_WATCHLIST
     return None
@@ -406,6 +409,12 @@ def _run_calendar_sync_scheduled():
     run_calendar_only_maintenance(trigger="scheduled")
 
 
+def _run_overlays_sync_scheduled():
+    from services.overlays.scheduled import run_overlays_sync
+
+    run_overlays_sync(trigger="scheduled")
+
+
 def refresh_collections_schedule() -> None:
     """Re-apply the collections job after recipe schedule overrides change.
 
@@ -464,6 +473,15 @@ def _schedule_all_syncs_locked(*, reset_next_run_for: Collection[str] | None = N
         "Calendar sync",
         job_id=JOB_ID_CALENDAR,
         ignore_persisted="calendar_sync" in reset,
+    )
+
+    _start_scheduled_job(
+        "overlays_sync",
+        get_schedule_for_task("overlays_sync"),
+        _run_overlays_sync_scheduled,
+        "Overlay sync",
+        job_id=JOB_ID_OVERLAYS,
+        ignore_persisted="overlays_sync" in reset,
     )
 
     # Watchlist: drop any legacy APScheduler job; heartbeat is the RSS loop.
@@ -649,8 +667,23 @@ def get_scheduled_task_metadata() -> dict[str, Any]:
             "schedule_label": "Disabled",
             "timezone": tz_name,
         },
+        "overlays_sync": {
+            "enabled": False,
+            "interval_hours": 0,
+            "next_run": None,
+            "schedule": None,
+            "schedule_label": "Disabled",
+            "timezone": tz_name,
+        },
     }
-    for task_key in ("full_sync", "lite_sync", "collections_sync", "calendar_sync", "watchlist_sync"):
+    for task_key in (
+        "full_sync",
+        "lite_sync",
+        "collections_sync",
+        "calendar_sync",
+        "overlays_sync",
+        "watchlist_sync",
+    ):
         if task_key == "watchlist_sync":
             # Dedicated RSS loop; not an APScheduler cron/interval job.
             try:

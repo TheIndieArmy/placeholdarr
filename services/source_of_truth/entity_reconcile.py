@@ -33,6 +33,20 @@ from services.source_of_truth.status_reconciler import _refresh_episode_nfo, _re
 from services.source_of_truth.sync_runner import sync_radarr_movies_by_ids, sync_sonarr_series_by_ids
 
 ENTITY_RECONCILE_JOB_TYPE = "entity_reconcile"
+
+
+def _ensure_placeholder_art_with_recipes(placeholder_id: int, art_fn, *args, **kwargs):
+    from services.placeholder_overlay_recipe import (
+        bind_recipe_context_for_placeholder,
+        reset_active_overlay_recipe_id,
+    )
+
+    token = bind_recipe_context_for_placeholder(int(placeholder_id))
+    try:
+        return art_fn(*args, **kwargs)
+    finally:
+        if token is not None:
+            reset_active_overlay_recipe_id(token)
 ACTIVE_JOB_STATUSES = frozenset({"PENDING", "CLAIMED", "WORKING"})
 
 STEP_QUEUED = "queued"
@@ -258,23 +272,23 @@ def _apply_live_step(
         stage = STEP_QUEUED
         stage_label = _step_label_for(STEP_QUEUED, arr_label=arr_label)
     else:
-        reached = False
-        for key in order:
+        try:
+            active_idx = order.index(step)
+        except ValueError:
+            active_idx = -1
+        for i, key in enumerate(order):
             row = by_key[key]
             if key == step:
-                reached = True
                 total = int(phase_total) if phase_total is not None else max(1, int(row.get("total") or 1))
                 done = int(phase_done) if phase_done is not None else int(row.get("done") or 0)
                 row["total"] = max(1, total)
                 row["done"] = max(0, min(row["total"], done))
-                row["status"] = "working"
+                if row["done"] >= row["total"]:
+                    row["status"] = "done"
+                else:
+                    row["status"] = "working"
                 continue
-            if not reached:
-                total = max(1, int(row.get("total") or 1))
-                row["status"] = "done"
-                row["done"] = total
-                row["total"] = total
-            else:
+            if active_idx >= 0 and i > active_idx:
                 if str(row.get("status") or "").lower() == "working":
                     row["status"] = "pending"
                     row["done"] = 0
@@ -793,6 +807,7 @@ def _run_sidecars_and_collect_paths(
     refresh_paths: set[str] = set()
     rewritten_movies: list[Any] = []
     rewritten_series: list[Any] = []
+    pending_api_delivery: list[dict[str, Any]] = []
     processed_movies: set[int] = set()
     processed_series: set[int] = set()
     player_push_ids: list[int] = []
@@ -826,10 +841,29 @@ def _run_sidecars_and_collect_paths(
             path = str(getattr(placeholder, "path", "") or getattr(movie, "placeholder_filepath", "") or "").strip()
             if path and mid not in processed_movies:
                 processed_movies.add(mid)
-                result = ensure_movie_art(movie, path)
+                folder = os.path.dirname(os.path.abspath(path))
+                from services.placeholder_poster_art import _movie_or_episode_banner_state
+                from services.placeholder_art_delivery import sidecar_refresh_needed
+
+                _t, cs, _l = _movie_or_episode_banner_state(None, movie=movie)
+                if not cs:
+                    from services.placeholder_art_delivery import strip_composited_sidecar_for_released
+
+                    strip_composited_sidecar_for_released(folder, media_kind="movie")
+                result = _ensure_placeholder_art_with_recipes(int(placeholder.id), ensure_movie_art, movie, path)
+                pending_api_delivery.append(
+                    {
+                        "kind": "movie",
+                        "movie": movie,
+                        "folder": folder,
+                        "placeholder": placeholder,
+                        "placeholder_id": int(placeholder.id),
+                    }
+                )
                 if result.wrote_any:
-                    refresh_paths.add(os.path.dirname(os.path.abspath(path)))
-                    rewritten_movies.append(movie)
+                    refresh_paths.add(folder)
+                    if sidecar_refresh_needed(bool(cs)):
+                        rewritten_movies.append(movie)
             if getattr(placeholder, "has_placeholder", False) or getattr(movie, "has_placeholder", False):
                 if getattr(placeholder, "id", None) is not None:
                     player_push_ids.append(int(placeholder.id))
@@ -859,11 +893,45 @@ def _run_sidecars_and_collect_paths(
         )
         if sid not in processed_series:
             processed_series.add(sid)
-            series_result = ensure_series_art(series, series_folder=series_folder)
+            from services.placeholder_poster_art import _series_or_season_banner_state
+            from services.placeholder_art_delivery import sidecar_refresh_needed
+
+            _st, cs_tv, _sl = _series_or_season_banner_state(None, series=series, season=season)
+            if series_folder and not cs_tv:
+                from services.placeholder_art_delivery import strip_composited_sidecar_for_released
+
+                strip_composited_sidecar_for_released(
+                    os.path.abspath(str(series_folder)), media_kind="tv"
+                )
+            series_result = _ensure_placeholder_art_with_recipes(
+                int(placeholder.id),
+                ensure_series_art,
+                series,
+                series_folder=series_folder,
+            )
+            if series_folder:
+                pending_api_delivery.append(
+                    {
+                        "kind": "series",
+                        "series": series,
+                        "series_folder": str(series_folder),
+                        "placeholder": placeholder,
+                        "placeholder_id": int(placeholder.id),
+                        "season": season,
+                    }
+                )
             if series_result.wrote_any and series_folder:
                 refresh_paths.add(os.path.abspath(series_folder))
-                rewritten_series.append(series)
-        ensure_episode_still_art(episode, season, series, path)
+                if sidecar_refresh_needed(bool(cs_tv)):
+                    rewritten_series.append(series)
+        _ensure_placeholder_art_with_recipes(
+            int(placeholder.id),
+            ensure_episode_still_art,
+            episode,
+            season,
+            series,
+            path,
+        )
         refresh_paths.add(os.path.dirname(os.path.abspath(path)))
 
         if getattr(placeholder, "has_placeholder", False) or getattr(episode, "has_placeholder", False):
@@ -898,6 +966,59 @@ def _run_sidecars_and_collect_paths(
             on_progress(total, total)
         except Exception:
             pass
+
+    if pending_api_delivery:
+        from services.postgres.db import get_session
+        from services.placeholder_art_delivery import (
+            post_compose_delivery_for_movie,
+            post_compose_delivery_for_series,
+        )
+        from services.placeholder_overlay_recipe import resolve_overlay_recipe_id_for_placeholder
+
+        deliver_session = get_session()
+        try:
+            seen_deliver: set[tuple[str, int]] = set()
+            for item in pending_api_delivery:
+                pid = int(item["placeholder_id"])
+                kind = str(item["kind"])
+                dedupe_key = (kind, pid)
+                if dedupe_key in seen_deliver:
+                    continue
+                seen_deliver.add(dedupe_key)
+                rid = resolve_overlay_recipe_id_for_placeholder(deliver_session, pid)
+                ph = item.get("placeholder")
+                if kind == "movie":
+                    post_compose_delivery_for_movie(
+                        deliver_session,
+                        movie=item["movie"],
+                        folder=str(item["folder"]),
+                        recipe_id=rid,
+                        placeholder=ph,
+                    )
+                elif kind == "series":
+                    post_compose_delivery_for_series(
+                        deliver_session,
+                        series=item["series"],
+                        series_folder=str(item["series_folder"]),
+                        recipe_id=rid,
+                        season=item.get("season"),
+                        placeholder=ph,
+                    )
+            deliver_session.commit()
+        except Exception as exc:
+            try:
+                deliver_session.rollback()
+            except Exception:
+                pass
+            logger.debug(
+                f"entity_reconcile placeholder API delivery batch failed: {exc}",
+                extra={"emoji_type": "debug"},
+            )
+        finally:
+            try:
+                deliver_session.close()
+            except Exception:
+                pass
 
     return _SidecarPassResult(
         refresh_paths=refresh_paths,
@@ -1557,13 +1678,15 @@ def process_entity_reconcile_job(session, job: Job) -> dict[str, Any]:
         if job is None:
             raise ValueError("entity_reconcile_job_missing_after_sidecars")
 
+        player_job_id = int(job.id)
         _step("player")
+        release_handler_session(session)
         if refresh_paths:
             _log_reconcile_info(
                 entity_type,
                 title,
                 f"Scanning {len(refresh_paths)} library folder(s) on media servers",
-                job_id=int(job.id),
+                job_id=player_job_id,
             )
             refresh_all_paths(
                 refresh_paths,
@@ -1579,7 +1702,7 @@ def process_entity_reconcile_job(session, job: Job) -> dict[str, Any]:
                     entity_type,
                     title,
                     "Refreshing player posters for rewritten art",
-                    job_id=int(job.id),
+                    job_id=player_job_id,
                 )
                 refresh_players_after_local_art_rewrite(
                     movies=sidecar.rewritten_movies,
@@ -1590,9 +1713,13 @@ def process_entity_reconcile_job(session, job: Job) -> dict[str, Any]:
                     entity_type,
                     title,
                     f"Player poster refresh after art rewrite failed: {exc}",
-                    job_id=int(job.id),
+                    job_id=player_job_id,
                 )
 
+        session = get_session()
+        job = session.get(Job, job_id_for_sidecars)
+        if job is None:
+            raise ValueError("entity_reconcile_job_missing_after_player_refresh")
         _set_job_step(session, job, STEP_DONE, arr_label=targets.arr_label)
         folder_word = "folder" if len(refresh_paths) == 1 else "folders"
         ph_word = "placeholder" if len(placeholders) == 1 else "placeholders"

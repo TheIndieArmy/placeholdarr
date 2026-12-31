@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { ensureDestFolder, getArrRootFolders } from "../api/dashboard";
 import { getCollectionPlexSections } from "../api/collections";
+import { getMediaServerLibraries, type MediaServerLibraryOption } from "../api/mediaServerLibraries";
 import { BrandCheckbox } from "../BrandCheckbox";
 import { BrandSelect } from "../BrandSelect";
 import type { PlexSectionOption } from "../types/api";
@@ -11,6 +12,8 @@ export type DestinationMapRow = {
   arr_root_path: string;
   dest_folder: string;
   plex_section_id?: number | null;
+  jellyfin_library_id?: string | null;
+  emby_library_id?: string | null;
 };
 
 type ArrRootInstance = {
@@ -33,6 +36,8 @@ type DestinationRule = {
   instance_keys: string[];
   selected_roots: SelectedRoot[];
   plex_section_id: number | "";
+  jellyfin_library_id: string;
+  emby_library_id: string;
 };
 
 /** Match Media / ARR integration tiles (rounded-2xl accent surface). */
@@ -106,7 +111,17 @@ function parseMapJson(raw: string): DestinationMapRow[] {
         const n = Number(plexRaw);
         plex_section_id = Number.isFinite(n) ? n : null;
       }
-      out.push({ instance_key, arr_type, arr_root_path, dest_folder, plex_section_id });
+      const jellyfin_library_id = String((item as DestinationMapRow).jellyfin_library_id || "").trim() || null;
+      const emby_library_id = String((item as DestinationMapRow).emby_library_id || "").trim() || null;
+      out.push({
+        instance_key,
+        arr_type,
+        arr_root_path,
+        dest_folder,
+        plex_section_id,
+        jellyfin_library_id,
+        emby_library_id,
+      });
     }
     return out;
   } catch {
@@ -118,7 +133,9 @@ function rowsToRules(rows: DestinationMapRow[]): DestinationRule[] {
   const groups = new Map<string, DestinationRule>();
   for (const row of rows) {
     const plexKey = row.plex_section_id == null ? "" : String(row.plex_section_id);
-    const key = `${row.dest_folder}::${row.arr_type}::${plexKey}`;
+    const jfKey = row.jellyfin_library_id == null ? "" : String(row.jellyfin_library_id);
+    const embyKey = row.emby_library_id == null ? "" : String(row.emby_library_id);
+    const key = `${row.dest_folder}::${row.arr_type}::${plexKey}::${jfKey}::${embyKey}`;
     const existing = groups.get(key);
     const selected: SelectedRoot = {
       instance_key: row.instance_key,
@@ -141,6 +158,8 @@ function rowsToRules(rows: DestinationMapRow[]): DestinationRule[] {
       instance_keys: [row.instance_key],
       selected_roots: [selected],
       plex_section_id: row.plex_section_id == null ? "" : row.plex_section_id,
+      jellyfin_library_id: row.jellyfin_library_id == null ? "" : String(row.jellyfin_library_id),
+      emby_library_id: row.emby_library_id == null ? "" : String(row.emby_library_id),
     });
   }
   return Array.from(groups.values());
@@ -164,6 +183,10 @@ function rulesToJson(rules: DestinationRule[]): string {
       if (rule.plex_section_id !== "" && Number.isFinite(Number(rule.plex_section_id))) {
         row.plex_section_id = Number(rule.plex_section_id);
       }
+      const jf = String(rule.jellyfin_library_id || "").trim();
+      if (jf) row.jellyfin_library_id = jf;
+      const em = String(rule.emby_library_id || "").trim();
+      if (em) row.emby_library_id = em;
       rows.push(row);
     }
   }
@@ -179,6 +202,8 @@ function emptyRule(libraryRoot?: string): DestinationRule {
     instance_keys: [],
     selected_roots: [],
     plex_section_id: "",
+    jellyfin_library_id: "",
+    emby_library_id: "",
   };
 }
 
@@ -232,14 +257,22 @@ export function DestinationMapEditor(props: {
   onChange: (json: string) => void;
   focusClass: string;
   layout?: "settings" | "wizard";
-  /** When false, Plex library pickers are disabled (Jellyfin/Emby refresh by path). */
+  /** When false, Plex library pickers are disabled. */
   plexActive?: boolean;
+  jellyfinActive?: boolean;
+  embyActive?: boolean;
+  jellyfinUrl?: string;
+  embyUrl?: string;
   /** Prefills new destination paths from Settings → Library Root. */
   libraryRoot?: string;
 }) {
   const [instances, setInstances] = useState<ArrRootInstance[]>([]);
   const [sections, setSections] = useState<PlexSectionOption[]>([]);
+  const [jellyfinLibraries, setJellyfinLibraries] = useState<MediaServerLibraryOption[]>([]);
+  const [embyLibraries, setEmbyLibraries] = useState<MediaServerLibraryOption[]>([]);
   const [plexSectionsLoading, setPlexSectionsLoading] = useState(false);
+  const [jfLibrariesLoading, setJfLibrariesLoading] = useState(false);
+  const [embyLibrariesLoading, setEmbyLibrariesLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [rules, setRules] = useState<DestinationRule[]>(() => rowsToRules(parseMapJson(props.value)));
@@ -271,6 +304,33 @@ export function DestinationMapEditor(props: {
       });
   }, [props.plexActive]);
 
+  const loadJfEmbyLibraries = useCallback(() => {
+    if (props.jellyfinActive) {
+      setJfLibrariesLoading(true);
+      getMediaServerLibraries("jellyfin", {
+        url: String(props.jellyfinUrl || "").trim(),
+        credentialKey: "JELLYFIN_TOKEN",
+      })
+        .then((payload) => setJellyfinLibraries(payload.libraries || []))
+        .catch(() => setJellyfinLibraries([]))
+        .finally(() => setJfLibrariesLoading(false));
+    } else {
+      setJellyfinLibraries([]);
+    }
+    if (props.embyActive) {
+      setEmbyLibrariesLoading(true);
+      getMediaServerLibraries("emby", {
+        url: String(props.embyUrl || "").trim(),
+        credentialKey: "EMBY_TOKEN",
+      })
+        .then((payload) => setEmbyLibraries(payload.libraries || []))
+        .catch(() => setEmbyLibraries([]))
+        .finally(() => setEmbyLibrariesLoading(false));
+    } else {
+      setEmbyLibraries([]);
+    }
+  }, [props.jellyfinActive, props.embyActive]);
+
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -301,6 +361,10 @@ export function DestinationMapEditor(props: {
       cancelled = true;
     };
   }, [props.plexActive]);
+
+  useEffect(() => {
+    loadJfEmbyLibraries();
+  }, [loadJfEmbyLibraries]);
 
   useEffect(() => {
     if (!instances.length || !rules.length) return;
@@ -761,11 +825,56 @@ export function DestinationMapEditor(props: {
               )}
             </div>
           ) : (
-            <p className="ui-field-description-compact">
-              Plex library overrides are hidden while Plex is off. Jellyfin and Emby refresh by folder path and do not
-              need library IDs.
-            </p>
+            <p className="ui-field-description-compact">Plex library overrides are hidden while Plex is off.</p>
           )}
+
+          {props.jellyfinActive ? (
+            <div className="mt-4">
+              <label className="mb-1 block text-[14px] font-semibold text-slate-300">
+                Jellyfin library (optional override)
+              </label>
+              {!sectionType ? (
+                <p className="ui-field-description-compact">Select Arr instances first to choose a library override.</p>
+              ) : (
+                <BrandSelect
+                  fullWidth
+                  value={draft.jellyfin_library_id}
+                  options={[
+                    { value: "", label: `Use default ${sectionType === "movie" ? "Movies" : "TV"} library` },
+                    ...jellyfinLibraries
+                      .filter((s) => s.section_type === sectionType)
+                      .map((s) => ({ value: String(s.section_id), label: s.title || String(s.section_id) })),
+                  ]}
+                  onChange={(value) => patchDraft({ jellyfin_library_id: value })}
+                  ariaLabel="Jellyfin library override"
+                />
+              )}
+            </div>
+          ) : null}
+
+          {props.embyActive ? (
+            <div className="mt-4">
+              <label className="mb-1 block text-[14px] font-semibold text-slate-300">
+                Emby library (optional override)
+              </label>
+              {!sectionType ? (
+                <p className="ui-field-description-compact">Select Arr instances first to choose a library override.</p>
+              ) : (
+                <BrandSelect
+                  fullWidth
+                  value={draft.emby_library_id}
+                  options={[
+                    { value: "", label: `Use default ${sectionType === "movie" ? "Movies" : "TV"} library` },
+                    ...embyLibraries
+                      .filter((s) => s.section_type === sectionType)
+                      .map((s) => ({ value: String(s.section_id), label: s.title || String(s.section_id) })),
+                  ]}
+                  onChange={(value) => patchDraft({ emby_library_id: value })}
+                  ariaLabel="Emby library override"
+                />
+              )}
+            </div>
+          ) : null}
         </div>
 
         <div className="shrink-0 border-t border-[#424753]/40 bg-[#141a24]">

@@ -87,6 +87,7 @@ class Movie(Base):
     radarr_progress = Column(Integer, nullable=True, default=0)
     radarr_status = Column(String, nullable=True)
     is_deleted = Column(Boolean, default=False)
+    overlay_recheck_due = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     # persisted canonical determination (one of: obsolete_placeholder, not_needed, placeholder_exists, needs_placeholder)
     determination = Column(String, nullable=True)
     determination_updated_at = Column(DateTime(timezone=True), nullable=True)
@@ -394,6 +395,137 @@ class DashboardStatsSnapshot(Base):
         return f"<DashboardStatsSnapshot(id={self.id}, computed_at={self.computed_at!r})>"
 
 
+class OverlayRecipe(Base):
+    """Named overlay layout recipe (placeholder sidecar or real server API upload)."""
+
+    __tablename__ = "overlay_recipe"
+    __table_args__ = (Index("ix_overlay_recipe_lane_enabled", "lane", "enabled"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String(200), nullable=False)
+    enabled = Column(Boolean, nullable=False, default=True, server_default=text("true"))
+    # placeholder | real
+    lane = Column(String(16), nullable=False)
+    # movie | tv | episode
+    media_type = Column(String(16), nullable=False)
+    # default | coming_soon
+    variant = Column(String(32), nullable=False, default="default")
+    layout_json = Column(JSON, nullable=False, default=dict)
+    # real recipes only (arr_catalog | full_library)
+    overlay_scope = Column(String(32), nullable=False, default="arr_catalog")
+    overwrite_manual = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    include_seasons = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    legacy_profile_key = Column(String(64), nullable=True)
+    last_run_at = Column(DateTime(timezone=True), nullable=True)
+    last_run_summary = Column(JSON, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=text("now()"))
+    updated_at = Column(DateTime(timezone=True), server_default=text("now()"), onupdate=func.now())
+
+    def __repr__(self):
+        return f"<OverlayRecipe(id={self.id}, name={self.name!r}, lane={self.lane!r})>"
+
+
+class OverlayLibraryAttachment(Base):
+    """Library section attached to an overlay recipe (one recipe per slot per section)."""
+
+    __tablename__ = "overlay_library_attachment"
+    __table_args__ = (
+        Index(
+            "ux_overlay_library_attachment_slot",
+            "server_type",
+            "section_id",
+            "lane",
+            "media_type",
+            "variant",
+            unique=True,
+        ),
+        Index("ix_overlay_library_attachment_recipe_id", "recipe_id"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    recipe_id = Column(Integer, ForeignKey("overlay_recipe.id", ondelete="CASCADE"), nullable=False)
+    server_type = Column(String(16), nullable=False)
+    section_id = Column(String(64), nullable=False)
+    section_type = Column(String(16), nullable=False)
+    library_title = Column(String(256), nullable=False, default="")
+    lane = Column(String(16), nullable=False, default="placeholder")
+    media_type = Column(String(16), nullable=False, default="movie")
+    variant = Column(String(32), nullable=False, default="default")
+    created_at = Column(DateTime(timezone=True), server_default=text("now()"))
+
+    def __repr__(self):
+        return (
+            f"<OverlayLibraryAttachment(recipe_id={self.recipe_id}, "
+            f"server_type={self.server_type!r}, section_id={self.section_id!r})>"
+        )
+
+
+class RealMediaArtState(Base):
+    """Last-known API poster overlay state for a real-library media server item."""
+
+    __tablename__ = "real_media_art_state"
+    __table_args__ = (
+        Index("ix_real_media_art_state_fingerprint", "desired_fingerprint"),
+        Index(
+            "ux_real_media_art_state_server_item",
+            "server_type",
+            "section_id",
+            "server_item_id",
+            unique=True,
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    server_type = Column(String(16), nullable=False)
+    section_id = Column(String(64), nullable=False)
+    server_item_id = Column(String(64), nullable=False)
+    entity_type = Column(String(16), nullable=False)
+    entity_id = Column(Integer, nullable=False)
+    profile_key = Column(String(64), nullable=False)
+    recipe_id = Column(Integer, ForeignKey("overlay_recipe.id", ondelete="SET NULL"), nullable=True)
+    layout_hash = Column(String(32), nullable=False, default="")
+    source_art_url = Column(String(2048), nullable=True)
+    desired_fingerprint = Column(String(64), nullable=False, default="")
+    uploaded_jpeg_sha256 = Column(String(64), nullable=True)
+    uploaded_thumb_token = Column(String(512), nullable=True)
+    original_backup_path = Column(String(1024), nullable=True)
+    status = Column(String(32), nullable=False, default="applied")
+    last_error = Column(String(1024), nullable=True)
+    content_checked_at = Column(DateTime(timezone=True), nullable=True)
+    recheck_due = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    updated_at = Column(DateTime(timezone=True), server_default=text("now()"), onupdate=func.now())
+
+
+class RealMediaMetadataCache(Base):
+    """Rolling external metadata for non-Arr real overlay compose (primarily TMDB)."""
+
+    __tablename__ = "real_media_metadata_cache"
+    __table_args__ = (
+        Index(
+            "ux_real_media_metadata_cache_key",
+            "media_type",
+            "provider",
+            "provider_id",
+            unique=True,
+        ),
+        Index("ix_real_media_metadata_cache_expires", "expires_at"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    media_type = Column(String(16), nullable=False)
+    provider = Column(String(16), nullable=False)
+    provider_id = Column(String(32), nullable=False)
+    tmdb_id = Column(Integer, nullable=True)
+    tvdb_id = Column(Integer, nullable=True)
+    imdb_id = Column(String(32), nullable=True)
+    poster_url = Column(String(2048), nullable=True)
+    localized_poster_url = Column(String(2048), nullable=True)
+    localized_poster_lang = Column(String(8), nullable=True)
+    metadata_json = Column(JSON, nullable=True)
+    fetched_at = Column(DateTime(timezone=True), server_default=text("now()"), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+
+
 # New Job table: simple durable queue for batch/import jobs
 class Job(Base):
     __tablename__ = 'job'
@@ -616,6 +748,7 @@ class Series(Base):
     plex_dummy_id = Column(String, nullable=True)
     plex_overview = Column(String, nullable=True)
     is_deleted = Column(Boolean, default=False)
+    overlay_recheck_due = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     created_at = Column(DateTime(timezone=True), server_default=text('now()'))
     updated_at = Column(DateTime(timezone=True), server_default=text('now()'))
     # Last time this season metadata was observed in Sonarr

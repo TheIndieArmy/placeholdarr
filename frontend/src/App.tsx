@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type FocusEventHandler,
   type FormEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
@@ -31,6 +32,7 @@ import {
   ensureDestFolder,
 } from "./api/dashboard";
 import { getCollectionPlexSections } from "./api/collections";
+import { getMediaServerLibraries, type MediaServerLibraryOption } from "./api/mediaServerLibraries";
 import { DestinationMapEditor } from "./settings/DestinationMapEditor";
 import { PathMappingsEditor } from "./settings/PathMappingsEditor";
 import type { IntegrationsStatusResponse, LastPlaybackSummary, PlexSectionOption } from "./types/api";
@@ -120,7 +122,9 @@ import { ConfirmModal } from "./ConfirmModal";
 import { CollectionsPanel } from "./collections/CollectionsPanel";
 import { OrderingNext } from "./collections/next/OrderingNext";
 import DummyMediaSettings from "./DummyMediaSettings";
-import PosterLayoutDesigner from "./settings/PosterLayoutDesigner";
+import PosterLayoutDesigner, { type RecipeStudioLayout } from "./settings/PosterLayoutDesigner";
+import { OverlaysControlPanel } from "./overlays/OverlaysControlPanel";
+import { fetchOverlayRecipe, updateOverlayRecipe, type OverlayRecipe } from "./api/overlayRecipes";
 import { useActivityTasks } from "./activity/useActivityTasks";
 import { useActivityFeed } from "./activity/useActivityFeed";
 import { PlaceholdersPanel } from "./activity/PlaceholdersPanel";
@@ -159,6 +163,8 @@ function formatSettingsSaveSuccessMessage(restartRequiredKeys?: string[] | null)
 }
 const LIBRARY_MOVIES_PATH = "/library";
 const LIBRARY_TV_PATH = "/library/tv";
+const LIBRARY_SHELF_LABEL_MOVIES = "Movie Library";
+const LIBRARY_SHELF_LABEL_TV = "TV Library";
 const ACTIVITY_PLACEHOLDERS_PATH = "/activity/placeholders";
 const ACTIVITY_TASKS_PATH = "/activity/tasks";
 const ACTIVITY_WATCHLIST_PATH = "/activity/watchlist";
@@ -425,7 +431,6 @@ const SETTINGS_SECTION_ORDER = [
   "Library sync",
   "Calendar",
   "Status Updates",
-  "Poster Art",
   "Dummy Video",
   "Advanced",
   "Security",
@@ -443,7 +448,7 @@ const SETTINGS_SECTION_ICONS: Record<string, string> = {
   Playback: "play_circle",
   Watchlist: "playlist_add_check",
   "Status Updates": "edit_notifications",
-  "Poster Art": "image",
+  Posters: "image",
   "Dummy Video": "movie",
   Advanced: "tune",
 };
@@ -459,13 +464,13 @@ const SETTINGS_SECTION_SLUGS: Record<string, string> = {
   Playback: "playback",
   Watchlist: "watchlist",
   "Status Updates": "status-updates",
-  "Poster Art": "poster-art",
+  Posters: "posters",
   "Dummy Video": "dummy-video",
   Advanced: "advanced",
 };
 
 const POSTER_LANGUAGE_FIELD_KEYS = [
-  "ENABLE_PREFERRED_POSTER_LANGUAGE",
+  "POSTER_PRIMARY_SOURCE",
   "PREFER_ORIGINAL_POSTER_LANGUAGE",
   "PREFERRED_POSTER_LANGUAGE",
 ] as const;
@@ -495,7 +500,17 @@ function settingsFieldParentDisabled(field: SettingsField, values: Record<string
 }
 
 function isPosterLanguageGateKey(key: string): boolean {
-  return key === "ENABLE_PREFERRED_POSTER_LANGUAGE";
+  return key === "POSTER_PRIMARY_SOURCE";
+}
+
+function posterPrimarySourceValue(values: Record<string, unknown>): string {
+  return String(values.POSTER_PRIMARY_SOURCE ?? "arr")
+    .trim()
+    .toLowerCase();
+}
+
+function posterLanguageFieldsEnabled(values: Record<string, unknown>): boolean {
+  return posterPrimarySourceValue(values) === "tmdb";
 }
 
 function isPosterLanguageDetailKey(key: string): boolean {
@@ -523,6 +538,50 @@ function settingsFieldIsNested(field: SettingsField): boolean {
   return Boolean(field.nested);
 }
 
+/** `min` / `max` / blur clamp for integer settings fields. */
+function settingsIntInputProps(
+  field: SettingsField,
+  onValueChange: (key: string, value: unknown) => void,
+): { min?: number; max?: number; step: number; onBlur: FocusEventHandler<HTMLInputElement> } | Record<string, never> {
+  if (field.type !== "int") {
+    return {};
+  }
+  const props: {
+    min?: number;
+    max?: number;
+    step: number;
+    onBlur: FocusEventHandler<HTMLInputElement>;
+  } = { step: 1, onBlur: () => {} };
+  if (typeof field.min === "number") {
+    props.min = field.min;
+  }
+  if (typeof field.max === "number") {
+    props.max = field.max;
+  }
+  props.onBlur = (e) => {
+    const raw = e.target.value.trim();
+    if (raw === "") {
+      return;
+    }
+    const n = Number(raw);
+    if (!Number.isFinite(n)) {
+      return;
+    }
+    let v = n;
+    if (typeof field.min === "number" && v < field.min) {
+      v = field.min;
+    }
+    if (typeof field.max === "number" && v > field.max) {
+      v = field.max;
+    }
+    const next = String(v);
+    if (next !== raw) {
+      onValueChange(field.key, next);
+    }
+  };
+  return props;
+}
+
 /** Virtual settings sections backed by their own API endpoint, not `/api/settings/current`. */
 const VIRTUAL_SETTINGS_SECTIONS = new Set<string>(["Dummy Video"]);
 
@@ -534,7 +593,7 @@ function resolveSettingsSectionFromSlug(slug: string): string | undefined {
   // Former Lookahead settings URL (bookmarks / What's New CTAs).
   if (slug === "lookahead") return "Density & Lookahead";
   // Former Poster Overlay / Poster Language URLs.
-  if (slug === "poster-overlay" || slug === "poster-language") return "Poster Art";
+  if (slug === "poster-overlay" || slug === "poster-language") return "Posters";
   // Former Watching settings URL (bookmarks / old CTAs).
   if (slug === "watching") return "Watchlist";
   return SETTINGS_SECTION_ORDER.find((name) => SETTINGS_SECTION_SLUGS[name] === slug);
@@ -635,7 +694,7 @@ type WizardStepDef = { key: string; name: string };
 const LOOK_AND_FEEL_FIELD_KEYS = [
   "PLACEHOLDER_STATUS_UPDATES",
   "PLACEHOLDER_STATUS_PROJECTION_MODE",
-  "ENABLE_PREFERRED_POSTER_LANGUAGE",
+  "POSTER_PRIMARY_SOURCE",
   "PREFER_ORIGINAL_POSTER_LANGUAGE",
   "PREFERRED_POSTER_LANGUAGE",
 ] as const;
@@ -678,6 +737,13 @@ const PATH_LIBRARY_ROOT_KEY = "LIBRARY_ROOT";
 const PATH_DESTINATION_MAP_KEY = "LIBRARY_DESTINATION_MAP_JSON";
 const PATH_MEDIA_PATH_MAPPINGS_KEY = "MEDIA_SERVER_PATH_MAPPINGS_JSON";
 const PATH_PLEX_DEFAULT_SECTION_KEYS = ["PLEX_MOVIE_SECTION_ID", "PLEX_TV_SECTION_ID"] as const;
+const PATH_JELLYFIN_DEFAULT_LIBRARY_KEYS = ["JELLYFIN_MOVIE_LIBRARY_ID", "JELLYFIN_TV_LIBRARY_ID"] as const;
+const PATH_EMBY_DEFAULT_LIBRARY_KEYS = ["EMBY_MOVIE_LIBRARY_ID", "EMBY_TV_LIBRARY_ID"] as const;
+const PATH_DEFAULT_PLACEHOLDER_LIBRARY_KEYS = [
+  ...PATH_PLEX_DEFAULT_SECTION_KEYS,
+  ...PATH_JELLYFIN_DEFAULT_LIBRARY_KEYS,
+  ...PATH_EMBY_DEFAULT_LIBRARY_KEYS,
+] as const;
 const PATH_PROFILE_KEYS = [] as const;
 const PATH_PER_LIBRARY_OVERRIDE_KEYS = [] as const;
 
@@ -691,6 +757,7 @@ const SETTINGS_UI_HIDDEN_FIELD_KEYS = new Set<string>([
   "PLEX_PLAYBACK_NOTIFIER",
   "JELLYFIN_PLAYBACK_NOTIFIER",
   "EMBY_PLAYBACK_NOTIFIER",
+  "ENABLE_PREFERRED_POSTER_LANGUAGE",
   // Generated / filled by Sign in with Plex; not edited by hand.
   "PLEX_OAUTH_CLIENT_ID",
   "PLEX_AUTH_METHOD",
@@ -782,11 +849,15 @@ function partitionLibraryPathFields(fields: SettingsField[]) {
   const profileSet = new Set<string>(PATH_PROFILE_KEYS as unknown as string[]);
   const overrideSet = new Set<string>(PATH_PER_LIBRARY_OVERRIDE_KEYS as unknown as string[]);
   const plexDefaultSet = new Set<string>(PATH_PLEX_DEFAULT_SECTION_KEYS as unknown as string[]);
+  const jfDefaultSet = new Set<string>(PATH_JELLYFIN_DEFAULT_LIBRARY_KEYS as unknown as string[]);
+  const embyDefaultSet = new Set<string>(PATH_EMBY_DEFAULT_LIBRARY_KEYS as unknown as string[]);
   const byKey = new Map(fields.map((f) => [f.key, f]));
   const root = byKey.get(PATH_LIBRARY_ROOT_KEY);
   const destinationMap = byKey.get(PATH_DESTINATION_MAP_KEY);
   const pathMappings = byKey.get(PATH_MEDIA_PATH_MAPPINGS_KEY);
   const plexDefaults = PATH_PLEX_DEFAULT_SECTION_KEYS.map((k) => byKey.get(k)).filter(Boolean) as SettingsField[];
+  const jellyfinDefaults = PATH_JELLYFIN_DEFAULT_LIBRARY_KEYS.map((k) => byKey.get(k)).filter(Boolean) as SettingsField[];
+  const embyDefaults = PATH_EMBY_DEFAULT_LIBRARY_KEYS.map((k) => byKey.get(k)).filter(Boolean) as SettingsField[];
   const profiles = PATH_PROFILE_KEYS.map((k) => byKey.get(k)).filter(Boolean) as SettingsField[];
   const overrides = PATH_PER_LIBRARY_OVERRIDE_KEYS.map((k) => byKey.get(k)).filter(Boolean) as SettingsField[];
   const rest = fields.filter(
@@ -795,10 +866,12 @@ function partitionLibraryPathFields(fields: SettingsField[]) {
       f.key !== PATH_DESTINATION_MAP_KEY &&
       f.key !== PATH_MEDIA_PATH_MAPPINGS_KEY &&
       !plexDefaultSet.has(f.key) &&
+      !jfDefaultSet.has(f.key) &&
+      !embyDefaultSet.has(f.key) &&
       !profileSet.has(f.key) &&
       !overrideSet.has(f.key)
   );
-  return { root, plexDefaults, destinationMap, pathMappings, profiles, overrides, rest };
+  return { root, plexDefaults, jellyfinDefaults, embyDefaults, destinationMap, pathMappings, profiles, overrides, rest };
 }
 
 const URL_TEST_TARGET: Record<string, { service: "plex" | "jellyfin" | "emby" | "radarr" | "sonarr"; credentialKey: string }> = {
@@ -1565,7 +1638,7 @@ export function App() {
   /** Settings: reload on tab focus when there are no unsaved edits (no periodic 5s poll). */
   useEffect(() => {
     if (!authReady) return;
-    if (currentTab !== "settings") return;
+    if (currentTab !== "settings" && currentTab !== "posters") return;
 
     let stopped = false;
 
@@ -1768,12 +1841,22 @@ export function App() {
   }, [loading, setupStatus, location.pathname, navigate]);
 
   useEffect(() => {
+    if (location.pathname.startsWith("/poster-art")) {
+      navigate(`${POSTERS_PATH}${location.pathname.slice("/poster-art".length)}`, { replace: true });
+    }
+  }, [location.pathname, navigate]);
+
+  useEffect(() => {
     if (currentTab !== "settings") return;
     if (location.pathname === "/settings" || location.pathname === "/settings/") {
       navigate(firstSettingsPath, { replace: true });
       return;
     }
     const slug = location.pathname.split("/")[2] || "";
+    if (slug === "poster-art" || slug === "posters" || slug === "poster-overlay" || slug === "poster-language") {
+      navigate(POSTERS_LANGUAGE_PATH, { replace: true });
+      return;
+    }
     if (slug === "collection-sources") {
       navigate("/settings/optional-apis", { replace: true });
       return;
@@ -1885,7 +1968,7 @@ export function App() {
    * was already cached so DB restores (e.g. Arr instances) are not stuck behind a
    * stale empty form state from an earlier session in this tab. */
   useEffect(() => {
-    if (currentTab !== "settings") return;
+    if (currentTab !== "settings" && currentTab !== "posters") return;
     if (hasUnsavedChangesRef.current) {
       // Heal empty Arr form state from the server without discarding other dirty fields.
       const localArr = String(fieldValues.ARR_INSTANCES_JSON ?? "").trim();
@@ -1965,7 +2048,14 @@ export function App() {
 
   function tryNavigate(path: string): boolean {
     const stayingWithinSettings = currentTab === "settings" && path.startsWith("/settings");
-    if (combinedSettingsDirty && currentTab === "settings" && !stayingWithinSettings) {
+    const onPostersTab = currentTab === "posters";
+    const stayingOnPosters = onPostersTab && path.startsWith(POSTERS_PATH);
+    if (
+      combinedSettingsDirty &&
+      (currentTab === "settings" || onPostersTab) &&
+      !stayingWithinSettings &&
+      !stayingOnPosters
+    ) {
       setLeaveConfirm({ path, kind: "settings" });
       return false;
     }
@@ -2120,7 +2210,8 @@ export function App() {
       if (shelf === "movies" || shelf === "tv") {
         const libraryPanel = (
           <LibraryPanel
-            shelfTitle={shelf === "tv" ? "TV Library" : "Movies"}
+            shelf={shelf}
+            shelfTitle={shelf === "tv" ? LIBRARY_SHELF_LABEL_TV : LIBRARY_SHELF_LABEL_MOVIES}
             items={filteredLibrary}
             catalogTotal={activeShelfCache?.total ?? filteredLibrary.length}
             activeFilter={shelf === "tv" ? libraryShelfFilters.tv : libraryShelfFilters.movies}
@@ -2215,17 +2306,20 @@ export function App() {
                 setTaskRunError(e instanceof Error ? e.message : "Failed to start watchlist sync");
               }
             }}
-            onRequestRefresh={async (kind) => {
+            onRunOverlays={async () => {
+              setTaskRunError(null);
+              try {
+                await postTaskRun("overlays_sync");
+                void refreshWorkingLive();
+              } catch (e) {
+                setTaskRunError(e instanceof Error ? e.message : "Failed to start overlay sync");
+              }
+            }}
+            onRequestRefresh={async () => {
               setTaskRunError(null);
               setTaskRunPending(true);
               try {
-                if (kind === "metadata") {
-                  await postTaskRun("placeholder_refresh", { metadata: true, art: false });
-                } else if (kind === "art") {
-                  await postTaskRun("placeholder_refresh", { metadata: false, art: true });
-                } else {
-                  await postTaskRun("placeholder_refresh", { metadata: true, art: true });
-                }
+                await postTaskRun("placeholder_refresh", { metadata: true, art: false });
                 invalidateLibraryAfterCatalogChange();
                 void refreshWorkingLive();
               } catch (e) {
@@ -2386,11 +2480,44 @@ export function App() {
       return <div className="empty">Setup is handled on the /setup route.</div>;
     }
 
-    if (currentTab === "settings") {
+    const isPosterLanguageRoute = /^\/posters\/language(?:\/|$)/.test(location.pathname);
+
+    if (currentTab === "posters" && !isPosterLanguageRoute) {
+      const studioMatch = location.pathname.match(/^\/posters\/studio\/(\d+)(?:\/|$)/);
+      if (studioMatch) {
+        const recipeId = Number(studioMatch[1]);
+        return (
+          <div className="px-6 py-6 min-h-0 overflow-auto">
+            <OverlayRecipeStudioRoute
+              recipeId={recipeId}
+              fieldValues={fieldValues}
+              accentHex={brandAccent.hex}
+              themeMode={themeMode}
+              onBack={() => tryNavigate(POSTERS_PATH)}
+            />
+          </div>
+        );
+      }
+      return (
+        <div className="px-6 py-6 min-h-0 overflow-auto">
+          <OverlaysControlPanel
+            accentHex={brandAccent.hex}
+            themeMode={themeMode}
+            onEditStudio={(id) => tryNavigate(`${POSTERS_PATH}/studio/${id}`)}
+            onOpenPosterLanguageSettings={() => tryNavigate(POSTERS_LANGUAGE_PATH)}
+          />
+        </div>
+      );
+    }
+
+    if (currentTab === "settings" || isPosterLanguageRoute) {
       return (
         <SettingsPanel
           payload={settingsPayload}
-          activeSection={activeSettingsSection}
+          posterArtStandalone={isPosterLanguageRoute}
+          posterArtStandaloneTitle={isPosterLanguageRoute ? "Poster language" : undefined}
+          onPosterArtBack={isPosterLanguageRoute ? () => tryNavigate(POSTERS_PATH) : undefined}
+          activeSection={isPosterLanguageRoute ? "Posters" : activeSettingsSection}
           values={fieldValues}
           hasUnsavedChanges={combinedSettingsDirty}
           messagesSaveBlocked={
@@ -3070,19 +3197,19 @@ export function App() {
                           type="button"
                           onClick={() => tryNavigate(LIBRARY_MOVIES_PATH)}
                           className={subBase + (moviesSubActive ? subActiveClass : subInactiveClass)}
-                          title="Movies"
+                          title={LIBRARY_SHELF_LABEL_MOVIES}
                         >
                           {subIcon("movie")}
-                          {subLabel("Movies")}
+                          {subLabel(LIBRARY_SHELF_LABEL_MOVIES)}
                         </button>
                         <button
                           type="button"
                           onClick={() => tryNavigate(LIBRARY_TV_PATH)}
                           className={subBase + (tvSubActive ? subActiveClass : subInactiveClass)}
-                          title="TV"
+                          title={LIBRARY_SHELF_LABEL_TV}
                         >
                           {subIcon("tv_gen")}
-                          {subLabel("TV")}
+                          {subLabel(LIBRARY_SHELF_LABEL_TV)}
                         </button>
                       </div>
                     ) : null}
@@ -3137,6 +3264,7 @@ export function App() {
 
                     {[
                       { icon: "video_library", label: "Collections", path: "/collections", beta: false },
+                      { icon: "image", label: "Posters", path: POSTERS_PATH, beta: false },
                       { icon: "calendar_month", label: "Calendar", path: "/calendar", beta: false },
                       { icon: "terminal", label: "Logs", path: "/logs", beta: false },
                       { icon: "settings", label: "Settings", path: "/settings", beta: false },
@@ -3332,9 +3460,14 @@ export function App() {
               <LibraryReconcileSidebarFooter
                 isStudioGlass={isStudioGlass}
                 compact={!sidebarExpanded}
-                yieldToTaskLive={taskHistory.some(
-                  (run) => String(run.status || "").toUpperCase() === "WORKING" && Boolean(run.live),
-                )}
+                yieldToTaskLive={taskHistory.some((run) => {
+                  if (String(run.status || "").toUpperCase() !== "WORKING") return false;
+                  if (run.live) return true;
+                  return (
+                    String(run.task_key || "").trim().toLowerCase() === "real_art_refresh" &&
+                    Boolean(run.real_art)
+                  );
+                })}
               />
               {sidebarExpanded ? (
                 <>
@@ -3581,8 +3714,11 @@ export function App() {
           <main
             ref={(el) => { contentScrollRef.current = el; }}
             className={`min-h-0 min-w-0 flex-1 ${
-              currentTab === "settings"
+              currentTab === "settings" ||
+              (currentTab === "posters" && /^\/posters\/language(?:\/|$)/.test(location.pathname))
                 ? "flex flex-col overflow-hidden p-0"
+                : currentTab === "posters"
+                  ? "flex flex-col overflow-auto p-0"
                 : currentTab === "activity" && activitySubPage === "watchlist"
                   ? "flex flex-col overflow-hidden p-6"
                   : "overflow-auto p-6"
@@ -4955,6 +5091,10 @@ function parseArrInstancesFromValues(values: FieldValueMap): ArrInstanceDraft[] 
 
 function isPlexSectionIdField(fieldKey: string) {
   return fieldKey === "PLEX_MOVIE_SECTION_ID" || fieldKey === "PLEX_TV_SECTION_ID";
+}
+
+function isPathsPlaceholderLibraryField(fieldKey: string) {
+  return (PATH_DEFAULT_PLACEHOLDER_LIBRARY_KEYS as readonly string[]).includes(fieldKey);
 }
 
 const ARR_MISSING_API_KEY_MESSAGE = "API key missing. Open Configure and paste a key.";
@@ -7244,14 +7384,20 @@ function LibraryPathsForm(props: {
   runTest?: (field: SettingsField) => void;
   testResults?: Record<string, { ok: boolean; message: string }>;
 }) {
-  const { root, plexDefaults, destinationMap, pathMappings, profiles, overrides, rest } = useMemo(
-    () => partitionLibraryPathFields(props.fields),
-    [props.fields],
-  );
+  const { root, plexDefaults, jellyfinDefaults, embyDefaults, destinationMap, pathMappings, profiles, overrides, rest } =
+    useMemo(() => partitionLibraryPathFields(props.fields), [props.fields]);
   const plexActive = Boolean(props.values.ENABLE_PLEX);
+  const jellyfinActive = Boolean(props.values.ENABLE_JELLYFIN);
+  const embyActive = Boolean(props.values.ENABLE_EMBY);
   const [plexSections, setPlexSections] = useState<PlexSectionOption[]>([]);
+  const [jellyfinLibraries, setJellyfinLibraries] = useState<MediaServerLibraryOption[]>([]);
+  const [embyLibraries, setEmbyLibraries] = useState<MediaServerLibraryOption[]>([]);
   const [plexSectionsLoading, setPlexSectionsLoading] = useState(false);
   const [plexSectionsError, setPlexSectionsError] = useState<string | null>(null);
+  const [jfLibrariesLoading, setJfLibrariesLoading] = useState(false);
+  const [embyLibrariesLoading, setEmbyLibrariesLoading] = useState(false);
+  const [jfLibrariesError, setJfLibrariesError] = useState<string | null>(null);
+  const [embyLibrariesError, setEmbyLibrariesError] = useState<string | null>(null);
   const [overridesOpen, setOverridesOpen] = useState(() => {
     if (props.layout === "wizard") return false;
     return overrides.some((f) => String(props.values[f.key] ?? "").trim() !== "");
@@ -7286,9 +7432,59 @@ function LibraryPathsForm(props: {
       });
   }, [plexActive, plexDefaults.length]);
 
+  const loadJellyfinLibraries = useCallback((opts?: { refresh?: boolean }) => {
+    if (!jellyfinActive || jellyfinDefaults.length === 0) {
+      setJellyfinLibraries([]);
+      setJfLibrariesError(null);
+      setJfLibrariesLoading(false);
+      return;
+    }
+    setJfLibrariesLoading(true);
+    getMediaServerLibraries("jellyfin", {
+      refresh: opts?.refresh,
+      url: String(props.values.JELLYFIN_URL ?? "").trim(),
+      credentialKey: "JELLYFIN_TOKEN",
+    })
+      .then((payload) => {
+        setJellyfinLibraries(payload.libraries || []);
+        setJfLibrariesError(null);
+      })
+      .catch((err) => {
+        setJellyfinLibraries([]);
+        setJfLibrariesError(err instanceof Error ? err.message : "Could not load Jellyfin libraries");
+      })
+      .finally(() => setJfLibrariesLoading(false));
+  }, [jellyfinActive, jellyfinDefaults.length, props.values.JELLYFIN_URL]);
+
+  const loadEmbyLibraries = useCallback((opts?: { refresh?: boolean }) => {
+    if (!embyActive || embyDefaults.length === 0) {
+      setEmbyLibraries([]);
+      setEmbyLibrariesError(null);
+      setEmbyLibrariesLoading(false);
+      return;
+    }
+    setEmbyLibrariesLoading(true);
+    getMediaServerLibraries("emby", {
+      refresh: opts?.refresh,
+      url: String(props.values.EMBY_URL ?? "").trim(),
+      credentialKey: "EMBY_TOKEN",
+    })
+      .then((payload) => {
+        setEmbyLibraries(payload.libraries || []);
+        setEmbyLibrariesError(null);
+      })
+      .catch((err) => {
+        setEmbyLibraries([]);
+        setEmbyLibrariesError(err instanceof Error ? err.message : "Could not load Emby libraries");
+      })
+      .finally(() => setEmbyLibrariesLoading(false));
+  }, [embyActive, embyDefaults.length, props.values.EMBY_URL]);
+
   useEffect(() => {
     loadPlexSections();
-  }, [loadPlexSections]);
+    loadJellyfinLibraries();
+    loadEmbyLibraries();
+  }, [loadPlexSections, loadJellyfinLibraries, loadEmbyLibraries]);
 
   useEffect(() => {
     if (!plexActive || plexDefaults.length === 0) return;
@@ -7296,6 +7492,20 @@ function LibraryPathsForm(props: {
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
   }, [plexActive, plexDefaults.length, loadPlexSections]);
+
+  useEffect(() => {
+    if (!jellyfinActive || jellyfinDefaults.length === 0) return;
+    const onFocus = () => loadJellyfinLibraries();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [jellyfinActive, jellyfinDefaults.length, loadJellyfinLibraries]);
+
+  useEffect(() => {
+    if (!embyActive || embyDefaults.length === 0) return;
+    const onFocus = () => loadEmbyLibraries();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [embyActive, embyDefaults.length, loadEmbyLibraries]);
 
   function renderBool(field: SettingsField, compact?: boolean) {
     const uiChecked = settingsBoolUiChecked(field, props.values[field.key]);
@@ -7323,6 +7533,7 @@ function LibraryPathsForm(props: {
         placeholder={ph}
         disabled={opts?.disabled}
         onChange={(e) => props.onValueChange(field.key, e.target.value)}
+        {...settingsIntInputProps(field, props.onValueChange)}
       />
     );
   }
@@ -7387,6 +7598,62 @@ function LibraryPathsForm(props: {
     );
   }
 
+  function renderMediaServerLibrarySelect(
+    field: SettingsField,
+    opts: {
+      active: boolean;
+      wantType: "movie" | "show";
+      libraries: MediaServerLibraryOption[];
+      loading: boolean;
+      error: string | null;
+    },
+  ) {
+    if (!opts.active) {
+      return renderTextInput(field, { disabled: true });
+    }
+    const options = opts.libraries.filter((s) => s.section_type === opts.wantType);
+    const raw = String(props.values[field.key] ?? "").trim();
+    const currentInList = options.some((s) => String(s.section_id) === raw);
+    if (opts.loading) {
+      return (
+        <p className="flex min-h-[2.5rem] items-center gap-1.5 text-[14px] text-slate-400" aria-live="polite">
+          <span className="material-symbols-outlined shrink-0 animate-spin" style={{ fontSize: 16 }}>
+            progress_activity
+          </span>
+          Loading libraries…
+        </p>
+      );
+    }
+    if (!options.length) {
+      return (
+        <div>
+          {opts.error ? (
+            <p className="ui-field-description-compact mb-1.5 text-amber-300/90">{opts.error}</p>
+          ) : (
+            <p className="ui-field-description-compact mb-1.5">
+              No {opts.wantType === "movie" ? "movie" : "TV"} libraries found. Create one in your media server, then use
+              Rescan libraries.
+            </p>
+          )}
+          {renderTextInput(field)}
+        </div>
+      );
+    }
+    return (
+      <BrandSelect
+        fullWidth
+        value={raw}
+        onChange={(v) => props.onValueChange(field.key, v)}
+        ariaLabel={field.label}
+        options={[
+          { value: "", label: "Select a library…" },
+          ...(!currentInList && raw ? [{ value: raw, label: `Current library (${raw.slice(0, 8)}…)` }] : []),
+          ...options.map((s) => ({ value: String(s.section_id), label: s.title || String(s.section_id) })),
+        ]}
+      />
+    );
+  }
+
   function renderSettingsRestField(field: SettingsField) {
     const value = props.values[field.key];
     const test = props.testResults?.[field.key];
@@ -7424,6 +7691,7 @@ function LibraryPathsForm(props: {
               value={String(value ?? "")}
               placeholder={field.secret && field.has_saved_value ? "Saved value retained unless overwritten" : `Enter ${field.label.toLowerCase()}...`}
               onChange={(e) => props.onValueChange(field.key, e.target.value)}
+              {...settingsIntInputProps(field, props.onValueChange)}
             />
             {testTarget && props.runTest && (
               <button type="button" onClick={() => props.runTest!(field)}
@@ -7610,10 +7878,10 @@ function LibraryPathsForm(props: {
                 these tips
               </button>{" "}
               for the best experience with Plex libraries). Come back here, use Rescan libraries to pick up what Plex
-              added, and select them from the list. Jellyfin and Emby ignore these fields and refresh by folder path.
+              added, and select them from the list.
             </>
           ) : (
-            "Enable Plex under Media Integrations to edit these. Jellyfin and Emby do not use library IDs; they refresh by folder path."
+            "Enable Plex under Media Integrations to edit these."
           )}
         </p>
         <div className={`grid grid-cols-1 sm:grid-cols-2 gap-4 ${plexActive ? "" : "pointer-events-none"}`}>
@@ -7628,6 +7896,132 @@ function LibraryPathsForm(props: {
       </div>
     ) : null;
 
+  const jellyfinDefaultsBlock =
+    jellyfinDefaults.length > 0 ? (
+      <div
+        className={
+          props.layout === "wizard"
+            ? undefined
+            : `${UI_SECTION_FRAME_CLASS} px-4 py-4 ${jellyfinActive ? "" : "opacity-60"}`
+        }
+      >
+        <div className="mb-1 flex flex-wrap items-center gap-2">
+          <label className="block text-[16px] font-semibold text-white font-headline">Default Jellyfin libraries</label>
+          {jellyfinActive ? (
+            <span
+              className="px-1.5 py-0.5 rounded text-[12px] font-bold font-headline uppercase"
+              style={{ backgroundColor: alphaColor(props.accent.hex, 0.3), color: props.accent.text }}
+            >
+              Required for Jellyfin
+            </span>
+          ) : (
+            <span className="px-1.5 py-0.5 rounded text-[12px] font-bold font-headline uppercase bg-[#252e3a] text-slate-500">
+              Jellyfin only
+            </span>
+          )}
+          {jellyfinActive ? (
+            <button
+              type="button"
+              disabled={jfLibrariesLoading}
+              onClick={() => loadJellyfinLibraries({ refresh: true })}
+              className="ml-auto inline-flex items-center gap-1 rounded-lg border border-[#424753]/55 bg-[#0f1419] px-2.5 py-1 text-[12px] font-headline uppercase tracking-wider text-slate-300 transition hover:bg-[#151b24] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span
+                className={`material-symbols-outlined ${jfLibrariesLoading ? "animate-spin" : ""}`}
+                style={{ fontSize: 16 }}
+                aria-hidden
+              >
+                {jfLibrariesLoading ? "progress_activity" : "refresh"}
+              </span>
+              Rescan libraries
+            </button>
+          ) : null}
+        </div>
+        <p className="ui-field-description mb-3 leading-relaxed">
+          {jellyfinActive
+            ? "Select the Jellyfin movie and TV libraries that point at your placeholder folders under Library Root (or your custom destination paths)."
+            : "Enable Jellyfin under Media Integrations to edit these."}
+        </p>
+        <div className={`grid grid-cols-1 gap-4 sm:grid-cols-2 ${jellyfinActive ? "" : "pointer-events-none"}`}>
+          {jellyfinDefaults.map((field) => (
+            <div key={field.key}>
+              <label className="mb-1 block text-[14px] font-medium text-slate-300">{field.label}</label>
+              {renderMediaServerLibrarySelect(field, {
+                active: jellyfinActive,
+                wantType: field.key === "JELLYFIN_MOVIE_LIBRARY_ID" ? "movie" : "show",
+                libraries: jellyfinLibraries,
+                loading: jfLibrariesLoading,
+                error: jfLibrariesError,
+              })}
+            </div>
+          ))}
+        </div>
+      </div>
+    ) : null;
+
+  const embyDefaultsBlock =
+    embyDefaults.length > 0 ? (
+      <div
+        className={
+          props.layout === "wizard"
+            ? undefined
+            : `${UI_SECTION_FRAME_CLASS} px-4 py-4 ${embyActive ? "" : "opacity-60"}`
+        }
+      >
+        <div className="mb-1 flex flex-wrap items-center gap-2">
+          <label className="block text-[16px] font-semibold text-white font-headline">Default Emby libraries</label>
+          {embyActive ? (
+            <span
+              className="px-1.5 py-0.5 rounded text-[12px] font-bold font-headline uppercase"
+              style={{ backgroundColor: alphaColor(props.accent.hex, 0.3), color: props.accent.text }}
+            >
+              Required for Emby
+            </span>
+          ) : (
+            <span className="px-1.5 py-0.5 rounded text-[12px] font-bold font-headline uppercase bg-[#252e3a] text-slate-500">
+              Emby only
+            </span>
+          )}
+          {embyActive ? (
+            <button
+              type="button"
+              disabled={embyLibrariesLoading}
+              onClick={() => loadEmbyLibraries({ refresh: true })}
+              className="ml-auto inline-flex items-center gap-1 rounded-lg border border-[#424753]/55 bg-[#0f1419] px-2.5 py-1 text-[12px] font-headline uppercase tracking-wider text-slate-300 transition hover:bg-[#151b24] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span
+                className={`material-symbols-outlined ${embyLibrariesLoading ? "animate-spin" : ""}`}
+                style={{ fontSize: 16 }}
+                aria-hidden
+              >
+                {embyLibrariesLoading ? "progress_activity" : "refresh"}
+              </span>
+              Rescan libraries
+            </button>
+          ) : null}
+        </div>
+        <p className="ui-field-description mb-3 leading-relaxed">
+          {embyActive
+            ? "Select the Emby movie and TV libraries that point at your placeholder folders under Library Root (or your custom destination paths)."
+            : "Enable Emby under Media Integrations to edit these."}
+        </p>
+        <div className={`grid grid-cols-1 gap-4 sm:grid-cols-2 ${embyActive ? "" : "pointer-events-none"}`}>
+          {embyDefaults.map((field) => (
+            <div key={field.key}>
+              <label className="mb-1 block text-[14px] font-medium text-slate-300">{field.label}</label>
+              {renderMediaServerLibrarySelect(field, {
+                active: embyActive,
+                wantType: field.key === "EMBY_MOVIE_LIBRARY_ID" ? "movie" : "show",
+                libraries: embyLibraries,
+                loading: embyLibrariesLoading,
+                error: embyLibrariesError,
+              })}
+            </div>
+          ))}
+        </div>
+      </div>
+    ) : null;
+
   const destinationMapBlock = destinationMap ? (
     <div className={props.layout === "settings" ? `${UI_SECTION_FRAME_CLASS} px-4 py-4` : undefined}>
       <label className="block text-[16px] font-semibold text-white font-headline mb-1">Library destinations</label>
@@ -7637,6 +8031,10 @@ function LibraryPathsForm(props: {
         focusClass={focus}
         layout={props.layout}
         plexActive={plexActive}
+        jellyfinActive={jellyfinActive}
+        embyActive={embyActive}
+        jellyfinUrl={String(props.values.JELLYFIN_URL ?? "")}
+        embyUrl={String(props.values.EMBY_URL ?? "")}
         libraryRoot={String(props.values.LIBRARY_ROOT ?? "")}
       />
     </div>
@@ -7716,6 +8114,8 @@ function LibraryPathsForm(props: {
           <div className="space-y-5">
             {rootBlock}
             {plexDefaultsBlock}
+            {jellyfinDefaultsBlock}
+            {embyDefaultsBlock}
             {destinationMapBlock}
             {pathMappingsBlock}
             {profileBlock}
@@ -7737,6 +8137,8 @@ function LibraryPathsForm(props: {
     <div className="px-6 py-5 space-y-6">
       {root ? rootBlock : null}
       {plexDefaults.length ? plexDefaultsBlock : null}
+      {jellyfinDefaults.length ? jellyfinDefaultsBlock : null}
+      {embyDefaults.length ? embyDefaultsBlock : null}
       {destinationMap ? destinationMapBlock : null}
       {pathMappings ? pathMappingsBlock : null}
       {profiles.length ? profileBlock : null}
@@ -8793,6 +9195,11 @@ function PosterArtOverlaysBlock(props: {
   values: FieldValueMap;
   accentHex: string;
   compact?: boolean;
+  recipeStudio?: {
+    profileKey: string;
+    layoutJson: RecipeStudioLayout;
+    onSave: (layout: RecipeStudioLayout) => Promise<void>;
+  };
 }) {
   const [layoutPreview, setLayoutPreview] = useState<{
     profileKey: string;
@@ -8920,6 +9327,7 @@ function PosterArtOverlaysBlock(props: {
           <PosterLayoutDesigner
             accentHex={props.accentHex}
             compact={props.compact}
+            recipeStudio={props.recipeStudio}
             onPreviewChange={handleLayoutPreviewChange}
             onPreviewArtControlsChange={setPreviewArtControls}
             onHeaderActionsChange={setLayoutHeaderActions}
@@ -8942,24 +9350,37 @@ function PosterLanguageSettingsDescription(props: {
   return (
     <div className={top}>
       {props.omitHeading ? null : (
-        <div className={SETTINGS_DENSITY_LEGEND_CLASS}>Poster language</div>
+        <div className={SETTINGS_DENSITY_LEGEND_CLASS}>Poster sources</div>
       )}
       <p
         className={`ui-field-description leading-relaxed ${
           props.omitHeading ? "" : props.spacing === "settings" ? "mt-1" : "mt-1 mb-0"
         }`}
       >
-        When disabled, Placeholdarr uses poster data already captured during Radarr/Sonarr syncs. Enabled, fetches
-        posters from TMDB to look up posters by language; syncs and art refreshes will take longer.
+        Choose the clean poster to composite before overlays. Radarr/Sonarr uses posters from sync. TMDB (language)
+        looks up posters by language. Media server uses what Plex, Jellyfin, or Emby show today (good if you manually
+        pick posters in media players).
       </p>
-      <p className={`ui-field-description leading-relaxed mt-2 ${props.spacing === "wizard" ? "mb-0" : ""}`}>
-        Lookup order: each title&apos;s original language (if Original language first is enabled), then Language below,
-        then the Arr poster if neither is available. Placeholdarr checks again on every full sync or art refresh.
-        {props.spacing === "settings"
-          ? " When saving, you can refresh now or wait for the next full sync."
-          : ""}
+      <p className={`ui-field-description leading-relaxed mt-2 text-slate-400 ${props.spacing === "wizard" ? "mb-0" : ""}`}>
+        When Radarr / Sonarr is selected, titles in libraries not managed by Radarr or Sonarr use the poster already on
+        the media server.
       </p>
     </div>
+  );
+}
+
+function PosterLanguageTmdbOrderDescription(props: { spacing: "settings" | "wizard" }) {
+  return (
+    <p
+      className={`ui-field-description leading-relaxed ${
+        props.spacing === "settings" ? "mb-2" : "mb-2"
+      }`}
+    >
+      TMDB language order: original language (optional), then Language below, then Arr poster if no exact TMDB hit.
+      {props.spacing === "settings"
+        ? " When saving language changes, you can refresh now or wait for the next sync."
+        : ""}
+    </p>
   );
 }
 
@@ -10513,6 +10934,8 @@ const LIBRARY_SYNC_SCHEDULE_KEYS = [
   "LITE_SYNC_SCHEDULE",
   "CALENDAR_SYNC_SCHEDULE",
   "COLLECTIONS_SYNC_SCHEDULE",
+  "OVERLAYS_SYNC_SCHEDULE",
+  "OVERLAY_METADATA_RECHECK_DAYS",
 ] as const;
 
 const LIBRARY_SYNC_PLACEHOLDER_RULE_KEYS = [
@@ -10885,6 +11308,10 @@ function SecurityAccountControls(props: {
 function SettingsPanel(props: {
   payload: SettingsPayload | null;
   activeSection: string;
+  /** Top-level Posters page (not under Settings sidebar). */
+  posterArtStandalone?: boolean;
+  posterArtStandaloneTitle?: string;
+  onPosterArtBack?: () => void;
   values: FieldValueMap;
   hasUnsavedChanges: boolean;
   /** When message templates are dirty but invalid, top Save stays disabled. */
@@ -10977,7 +11404,8 @@ function SettingsPanel(props: {
 
   const payload = props.payload;
   const settingsApiSections = payload.sections ?? [];
-  const viewingVirtualSettings = VIRTUAL_SETTINGS_SECTIONS.has(props.activeSection);
+  const viewingVirtualSettings =
+    !props.posterArtStandalone && VIRTUAL_SETTINGS_SECTIONS.has(props.activeSection);
   if (!viewingVirtualSettings && settingsApiSections.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center gap-3 min-h-[40vh] px-6 text-center">
@@ -10992,8 +11420,19 @@ function SettingsPanel(props: {
   }
   const isVirtualActive = viewingVirtualSettings;
   const virtualActive = isVirtualActive ? { name: props.activeSection, fields: [] as SettingsField[] } : null;
-  const active =
-    virtualActive ?? settingsApiSections.find((s) => s.name === props.activeSection) ?? settingsApiSections[0];
+  const posterArtSection = settingsApiSections.find((s) => s.name === "Posters");
+  const active = props.posterArtStandalone
+    ? (posterArtSection ?? { name: "Posters", fields: [] as SettingsField[] })
+    : virtualActive ?? settingsApiSections.find((s) => s.name === props.activeSection) ?? settingsApiSections[0];
+  if (props.posterArtStandalone && !posterArtSection) {
+    return (
+      <div className="flex flex-col items-center justify-center gap-3 min-h-[40vh] px-6 text-center">
+        <p className="text-[16px] font-headline uppercase tracking-widest text-slate-400">
+          Posters settings were not returned from the API.
+        </p>
+      </div>
+    );
+  }
   const canUseAnySecondaryBehavior = canUseRadarrSecondaryBehavior || canUseSonarrSecondaryBehavior;
 
   async function runTest(field: SettingsField): Promise<{ ok: boolean; message: string } | undefined> {
@@ -11093,15 +11532,28 @@ function SettingsPanel(props: {
     const densityRetireLocked = field.key === "TV_DENSITY_RETIRE_WHEN" && tvDensity === "episode";
     const parentDisabled = settingsFieldParentDisabled(field, props.values);
     const tmdbConfigured = tmdbApiKeyConfiguredFromSettings(props.payload, props.values);
-    const posterLangFeatureOn = Boolean(props.values.ENABLE_PREFERRED_POSTER_LANGUAGE);
+    const posterLangFeatureOn = posterLanguageFieldsEnabled(props.values);
+    const languageFieldLocked = isPosterLanguageDetailKey(field.key) && !posterLangFeatureOn;
     const tmdbKeyMissing =
-      (isPosterLanguageGateKey(field.key) || (isPosterLanguageDetailKey(field.key) && posterLangFeatureOn)) &&
-      !tmdbConfigured;
+      (field.key === "POSTER_PRIMARY_SOURCE" && posterLangFeatureOn) ||
+      (isPosterLanguageDetailKey(field.key) && posterLangFeatureOn)
+        ? !tmdbConfigured
+        : false;
     const rowMuted =
-      projectionFieldLocked || lookaheadRangeLocked || densityRetireLocked || parentDisabled || tmdbKeyMissing;
+      projectionFieldLocked ||
+      lookaheadRangeLocked ||
+      densityRetireLocked ||
+      parentDisabled ||
+      languageFieldLocked ||
+      tmdbKeyMissing;
     const isNested = settingsFieldIsNested(field);
     const interactionLocked =
-      projectionFieldLocked || lookaheadRangeLocked || densityRetireLocked || parentDisabled || tmdbKeyMissing;
+      projectionFieldLocked ||
+      lookaheadRangeLocked ||
+      densityRetireLocked ||
+      parentDisabled ||
+      languageFieldLocked ||
+      tmdbKeyMissing;
     const rowPad = density
       ? isNested
         ? "pl-4 border-l border-[#424753]/40 space-y-2"
@@ -11112,14 +11564,24 @@ function SettingsPanel(props: {
 
     return (
       <div key={field.key} className={`${rowPad} ${rowMuted ? "opacity-50" : ""}`}>
-        {field.key === "ENABLE_PREFERRED_POSTER_LANGUAGE" && !density ? (
+        {field.key === "POSTER_PRIMARY_SOURCE" && !density ? (
           <PosterLanguageSettingsDescription spacing="settings" />
         ) : null}
-        {tmdbKeyMissing && field.key === "ENABLE_PREFERRED_POSTER_LANGUAGE" ? (
+        {field.key === "PREFER_ORIGINAL_POSTER_LANGUAGE" ? (
+          <div className={density ? "pt-4 mt-2 border-t border-[var(--brand-accent-3)]/30" : "mt-4 pt-4 border-t border-[var(--brand-accent-3)]/30"}>
+            <PosterLanguageTmdbOrderDescription spacing="settings" />
+          </div>
+        ) : null}
+        {languageFieldLocked && isPosterLanguageDetailKey(field.key) ? (
+          <p className="ui-field-description leading-relaxed mt-1 text-slate-500">
+            TMDB language options apply when primary source is TMDB (language).
+          </p>
+        ) : null}
+        {tmdbKeyMissing && field.key === "POSTER_PRIMARY_SOURCE" ? (
           <div className="mt-2 space-y-2">
             <p className="ui-field-description leading-relaxed text-yellow-300/90">
-              Needs a TMDB API key before Fetch from TMDB can be enabled. Without one, Placeholdarr keeps using
-              Radarr/Sonarr posters.
+              Needs a TMDB API key before TMDB (language) can be used. Choose Radarr/Sonarr or media server, or add a
+              key under Optional APIs.
             </p>
             {props.onOpenOptionalApis ? (
               <button
@@ -11141,7 +11603,7 @@ function SettingsPanel(props: {
         ) : null}
         <div
           className={`flex items-start gap-3 mb-2 ${
-            field.key === "ENABLE_PREFERRED_POSTER_LANGUAGE" && !density ? "mt-4" : ""
+            field.key === "POSTER_PRIMARY_SOURCE" && !density ? "mt-4" : ""
           }`}
         >
           <div className="flex-1">
@@ -11168,7 +11630,17 @@ function SettingsPanel(props: {
               ) : field.key === "ENABLE_COMING_SOON_COUNTDOWN" ? (
                 <ComingSoonCountdownDescription spacing="settings" />
               ) : field.description && !isPlexSectionIdField(field.key) && !isPosterLanguageFieldKey(field.key) ? (
-                <p className="ui-field-description mt-1">{field.description}</p>
+                field.description.includes("\n\n") ? (
+                  <div className="mt-1 space-y-3">
+                    {field.description.split("\n\n").map((para, i) => (
+                      <p key={`${field.key}-desc-${i}`} className="ui-field-description">
+                        {para}
+                      </p>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="ui-field-description mt-1">{field.description}</p>
+                )
               ) : null)}
           </div>
         </div>
@@ -11253,6 +11725,7 @@ function SettingsPanel(props: {
               value={String(value ?? "")}
               placeholder={field.secret && field.has_saved_value ? "Saved value retained unless overwritten" : `Enter ${field.label.toLowerCase()}...`}
               onChange={e => handleSettingsValueChange(field.key, e.target.value)}
+              {...settingsIntInputProps(field, handleSettingsValueChange)}
             />
             {testTarget && (
               <button type="button" onClick={() => runTest(field)}
@@ -11367,11 +11840,28 @@ function SettingsPanel(props: {
       {/* Pinned title/save bar — sibling scroll body below (not sticky inside padded main) */}
       <div className="flex shrink-0 items-center justify-between border-b border-[#424753]/30 bg-[#12161c] px-6 py-4">
         <div>
-          <div className="flex items-center gap-2 mb-1">
-            <div className="w-2 h-2 rounded-full" style={{ backgroundColor: accent.hex }} />
-            <span className="text-[12px] font-headline uppercase tracking-widest text-slate-400">Configuration</span>
-          </div>
-          <h1 className="text-[32px] font-black text-white tracking-tight font-headline">Settings</h1>
+          {!props.posterArtStandalone ? (
+            <div className="flex items-center gap-2 mb-1">
+              <div className="w-2 h-2 rounded-full" style={{ backgroundColor: accent.hex }} />
+              <span className="text-[12px] font-headline uppercase tracking-widest text-slate-400">Configuration</span>
+            </div>
+          ) : props.onPosterArtBack ? (
+            <button
+              type="button"
+              onClick={props.onPosterArtBack}
+              className="mb-2 flex items-center gap-1.5 text-[12px] font-headline uppercase tracking-widest text-slate-400 hover:text-slate-200"
+            >
+              <span className="material-symbols-outlined" style={{ fontSize: 16 }}>
+                arrow_back
+              </span>
+              Overlays
+            </button>
+          ) : null}
+          <h1 className="text-[32px] font-black text-white tracking-tight font-headline">
+            {props.posterArtStandalone
+              ? String(props.posterArtStandaloneTitle || "Posters").trim() || "Posters"
+              : "Settings"}
+          </h1>
         </div>
         <div className="flex items-center gap-3">
           {props.hasUnsavedChanges && !isVirtualActive && (
@@ -11421,7 +11911,7 @@ function SettingsPanel(props: {
               style={accentFilledStyle(accent.hex)}
             >
               <span className="material-symbols-outlined" style={{ fontSize: 16 }}>save</span>
-              Save Settings
+              {props.posterArtStandalone ? "Save changes" : "Save settings"}
             </button>
           )}
         </div>
@@ -11431,11 +11921,19 @@ function SettingsPanel(props: {
       <div className="w-full min-w-0">
         {/* Active section fields */}
         <div className="w-full min-w-0">
-          <div className="bg-[#171c22] rounded-xl border border-[#424753]/40 overflow-hidden">
-            <div className="px-6 py-4 border-b border-[#424753]/30">
-              <h2 className="text-[18px] font-bold text-white font-headline">{active.name}</h2>
-            </div>
-            <div className="divide-y divide-[#424753]/20">
+          <div
+            className={
+              props.posterArtStandalone
+                ? "w-full min-w-0"
+                : "bg-[#171c22] rounded-xl border border-[#424753]/40 overflow-hidden"
+            }
+          >
+            {!props.posterArtStandalone ? (
+              <div className="px-6 py-4 border-b border-[#424753]/30">
+                <h2 className="text-[18px] font-bold text-white font-headline">{active.name}</h2>
+              </div>
+            ) : null}
+            <div className={props.posterArtStandalone ? "space-y-6" : "divide-y divide-[#424753]/20"}>
               {active.name === "Security" ? (
                 <SecurityAccountControls
                   authStatus={props.authStatus}
@@ -11450,7 +11948,7 @@ function SettingsPanel(props: {
                 <LibraryPathsForm
                   fields={[
                     ...active.fields,
-                    ...PATH_PLEX_DEFAULT_SECTION_KEYS.map((key) => allSettingsFieldsByKey.get(key)).filter(
+                    ...PATH_DEFAULT_PLACEHOLDER_LIBRARY_KEYS.map((key) => allSettingsFieldsByKey.get(key)).filter(
                       (field): field is SettingsField =>
                         Boolean(field) && !active.fields.some((existing) => existing.key === field!.key),
                     ),
@@ -11802,10 +12300,10 @@ function SettingsPanel(props: {
                     embedded
                   />
                 </div>
-              ) : active.name === "Poster Art" ? (
-                <div className="px-6 py-5 space-y-6">
+              ) : active.name === "Posters" ? (
+                <div className={props.posterArtStandalone ? "space-y-6" : "px-6 py-5 space-y-6"}>
                   <SettingsDensityFrame
-                    legend="Poster language"
+                    legend="Poster sources"
                     intro={<PosterLanguageSettingsDescription spacing="settings" omitHeading />}
                   >
                     {POSTER_LANGUAGE_FIELD_KEYS.map((key) => {
@@ -11815,7 +12313,20 @@ function SettingsPanel(props: {
                       ) : null;
                     })}
                   </SettingsDensityFrame>
-                  <PosterArtOverlaysBlock values={props.values} accentHex={accent.hex} />
+                  {props.onPosterArtBack ? (
+                    <p className="text-sm text-slate-400 leading-relaxed">
+                      Needs a TMDB API key under Settings → Optional APIs before Fetch from TMDB can stay on.
+                      Without one, Placeholdarr keeps using Radarr and Sonarr poster URLs from sync.
+                    </p>
+                  ) : (
+                    <p className="text-sm text-slate-400 leading-relaxed">
+                      Layout recipes, Studio, library attachments, and Run now live on the{" "}
+                      <a href={POSTERS_PATH} className="underline text-slate-200 hover:text-white">
+                        Posters
+                      </a>{" "}
+                      tab (Overlays home). Use that page to edit designs in Studio and deploy overlays.
+                    </p>
+                  )}
                 </div>
               ) : active.name === "Dummy Video" ? (
                 <div className="px-6 py-5 space-y-6">
@@ -12237,14 +12748,14 @@ const NFO_BACKFILL_SETTING_KEYS = [
   "PLACEHOLDER_POSTER_PLACEHOLDER_BANNER",
   "PLACEHOLDER_POSTER_BANNER_POSITION",
   "PLACEHOLDER_POSTER_COMING_SOON_BANNER",
-  "ENABLE_PREFERRED_POSTER_LANGUAGE",
+  "POSTER_PRIMARY_SOURCE",
   "PREFERRED_POSTER_LANGUAGE",
   "PREFER_ORIGINAL_POSTER_LANGUAGE",
   "MOVIE_PREMIERE_DATE_OVERRIDE",
 ] as const;
 
 const POSTER_LANGUAGE_SETTING_KEYS = [
-  "ENABLE_PREFERRED_POSTER_LANGUAGE",
+  "POSTER_PRIMARY_SOURCE",
   "PREFERRED_POSTER_LANGUAGE",
   "PREFER_ORIGINAL_POSTER_LANGUAGE",
 ] as const;
@@ -14506,6 +15017,7 @@ function MediaServerConfigModal(props: {
                           : `Enter ${field.label.toLowerCase()}...`
                       }
                       onChange={(e) => props.onFieldChange(field.key, e.target.value)}
+                      {...settingsIntInputProps(field, props.onFieldChange)}
                     />
                   )}
                 </div>
@@ -14845,12 +15357,20 @@ function OnboardingWizard(props: {
   const canUseAnySecondaryBehavior = canUseRadarrSecondaryBehavior || canUseSonarrSecondaryBehavior;
   const hasLibraryRoot = String(props.values.LIBRARY_ROOT ?? "").trim().length > 0;
   const plexEnabled = Boolean(props.values.ENABLE_PLEX);
+  const jellyfinEnabled = Boolean(props.values.ENABLE_JELLYFIN);
+  const embyEnabled = Boolean(props.values.ENABLE_EMBY);
   const hasPlexLibraryIds = PATH_PLEX_DEFAULT_SECTION_KEYS.every((key) => {
     const raw = props.values[key];
     if (raw === null || raw === undefined || String(raw).trim() === "") return false;
     const n = Number(raw);
     return Number.isFinite(n) && n > 0;
   });
+  const hasJellyfinLibraryIds = PATH_JELLYFIN_DEFAULT_LIBRARY_KEYS.every((key) =>
+    Boolean(String(props.values[key] ?? "").trim()),
+  );
+  const hasEmbyLibraryIds = PATH_EMBY_DEFAULT_LIBRARY_KEYS.every((key) =>
+    Boolean(String(props.values[key] ?? "").trim()),
+  );
   const allSettingsFieldsByKey = useMemo(() => {
     const m = new Map<string, SettingsField>();
     for (const section of props.payload.sections) {
@@ -14890,7 +15410,14 @@ function OnboardingWizard(props: {
     : (() => {
         if (step.key === "welcome" || step.key === "density_search" || step.key === "arr_routing") return true;
         // Folders collects Plex library IDs after Players connects URL/token.
-        if (step.key === "paths") return hasLibraryRoot && (!plexEnabled || hasPlexLibraryIds);
+        if (step.key === "paths") {
+          return (
+            hasLibraryRoot &&
+            (!plexEnabled || hasPlexLibraryIds) &&
+            (!jellyfinEnabled || hasJellyfinLibraryIds) &&
+            (!embyEnabled || hasEmbyLibraryIds)
+          );
+        }
         if (step.key === "media") return hasConfirmedMediaConnection;
         if (step.key === "arr") return hasConfirmedArrConnection;
         return true;
@@ -15077,24 +15604,42 @@ function OnboardingWizard(props: {
     const densityRetireLocked = field.key === "TV_DENSITY_RETIRE_WHEN" && tvDensity === "episode";
     const parentDisabled = settingsFieldParentDisabled(field, props.values);
     const tmdbConfigured = tmdbApiKeyConfiguredFromSettings(props.payload, props.values);
-    const posterLangFeatureOn = Boolean(props.values.ENABLE_PREFERRED_POSTER_LANGUAGE);
+    const posterLangFeatureOn = posterLanguageFieldsEnabled(props.values);
+    const languageFieldLocked = isPosterLanguageDetailKey(field.key) && !posterLangFeatureOn;
     const tmdbKeyMissing =
-      (isPosterLanguageGateKey(field.key) || (isPosterLanguageDetailKey(field.key) && posterLangFeatureOn)) &&
-      !tmdbConfigured;
+      (field.key === "POSTER_PRIMARY_SOURCE" && posterLangFeatureOn) ||
+      (isPosterLanguageDetailKey(field.key) && posterLangFeatureOn)
+        ? !tmdbConfigured
+        : false;
     const rowMuted =
-      projectionFieldLocked || lookaheadRangeLocked || densityRetireLocked || parentDisabled || tmdbKeyMissing;
+      projectionFieldLocked ||
+      lookaheadRangeLocked ||
+      densityRetireLocked ||
+      parentDisabled ||
+      languageFieldLocked ||
+      tmdbKeyMissing;
     const isNested = settingsFieldIsNested(field);
     const interactionLocked =
-      projectionFieldLocked || lookaheadRangeLocked || densityRetireLocked || parentDisabled || tmdbKeyMissing;
+      projectionFieldLocked ||
+      lookaheadRangeLocked ||
+      densityRetireLocked ||
+      parentDisabled ||
+      languageFieldLocked ||
+      tmdbKeyMissing;
     return (
       <div
         key={field.key}
         className={`${isNested ? "pl-8 ml-4 border-l border-[#424753]/40" : ""} ${rowMuted ? "opacity-50" : ""}`}
       >
-        {field.key === "ENABLE_PREFERRED_POSTER_LANGUAGE" && !density ? (
+        {field.key === "POSTER_PRIMARY_SOURCE" && !density ? (
           <PosterLanguageSettingsDescription spacing="wizard" />
         ) : null}
-        {tmdbKeyMissing && field.key === "ENABLE_PREFERRED_POSTER_LANGUAGE" ? (
+        {field.key === "PREFER_ORIGINAL_POSTER_LANGUAGE" ? (
+          <div className="mt-4 pt-4 border-t border-[var(--brand-accent-3)]/30">
+            <PosterLanguageTmdbOrderDescription spacing="wizard" />
+          </div>
+        ) : null}
+        {tmdbKeyMissing && field.key === "POSTER_PRIMARY_SOURCE" ? (
           <p className="ui-field-description mb-2 leading-relaxed text-yellow-300/90">
             Needs a TMDB API key (add it under Optional APIs in Settings after setup). Without one,
             Placeholdarr keeps using Radarr/Sonarr posters.
@@ -15102,7 +15647,7 @@ function OnboardingWizard(props: {
         ) : null}
         <label
           className={`block text-[16px] font-semibold text-white font-headline mb-1 ${
-            field.key === "ENABLE_PREFERRED_POSTER_LANGUAGE" && !density ? "mt-3" : ""
+            field.key === "POSTER_PRIMARY_SOURCE" && !density ? "mt-3" : ""
           }`}
         >
           {field.label}
@@ -15204,6 +15749,7 @@ function OnboardingWizard(props: {
               value={String(displayValue ?? "")}
               placeholder={field.secret && field.has_saved_value ? "Saved value retained unless overwritten" : `Enter ${field.label.toLowerCase()}...`}
               onChange={(e) => handleWizardValueChange(field.key, e.target.value)}
+              {...settingsIntInputProps(field, handleWizardValueChange)}
             />
             {testTarget && (
               <button type="button" onClick={() => runTest(field)}
@@ -15968,6 +16514,111 @@ function getActivitySubPage(pathname: string): ActivitySubPage {
 
 const COLLECTIONS_RECIPES_PATH = "/collections";
 const COLLECTIONS_ORDERING_PATH = "/collections/ordering";
+const POSTERS_PATH = "/posters";
+const POSTERS_LANGUAGE_PATH = "/posters/language";
+
+function OverlayRecipeStudioRoute(props: {
+  recipeId: number;
+  fieldValues: FieldValueMap;
+  accentHex: string;
+  themeMode: ThemeMode;
+  onBack: () => void;
+}) {
+  const [recipe, setRecipe] = useState<OverlayRecipe | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [exitOpen, setExitOpen] = useState(false);
+
+  const reload = useCallback(async () => {
+    try {
+      setRecipe(await fetchOverlayRecipe(props.recipeId));
+      setLoadError(null);
+    } catch (e) {
+      setLoadError(e instanceof Error ? e.message : String(e));
+    }
+  }, [props.recipeId]);
+
+  useEffect(() => {
+    void reload();
+  }, [reload]);
+
+  const layoutJson: RecipeStudioLayout = useMemo(() => {
+    const raw = recipe?.layout_json;
+    if (raw && typeof raw === "object" && Array.isArray((raw as RecipeStudioLayout).labels)) {
+      return {
+        labels: (raw as RecipeStudioLayout).labels,
+        grayscale: Boolean((raw as RecipeStudioLayout).grayscale),
+      };
+    }
+    return { labels: [], grayscale: false };
+  }, [recipe?.layout_json]);
+
+  const onSave = useCallback(
+    async (layout: RecipeStudioLayout) => {
+      if (!recipe) return;
+      const updated = await updateOverlayRecipe(recipe, {
+        layout_json: layout as unknown as Record<string, unknown>,
+      });
+      setRecipe(updated);
+    },
+    [recipe],
+  );
+
+  if (loadError) {
+    return (
+      <div className="space-y-3">
+        <button type="button" className="text-sm underline opacity-80" onClick={props.onBack}>
+          ← Overlays
+        </button>
+        <p className="text-red-400">{loadError}</p>
+      </div>
+    );
+  }
+  if (!recipe) {
+    return <p className="text-sm opacity-70">Loading studio…</p>;
+  }
+
+  return (
+    <div className="space-y-4 min-w-0">
+      <div className="flex flex-wrap items-center gap-3">
+        <button type="button" className="text-sm underline opacity-80 hover:opacity-100" onClick={props.onBack}>
+          ← Overlays
+        </button>
+        <h1 className="text-lg font-headline uppercase tracking-widest">Studio · {recipe.name}</h1>
+        <button
+          type="button"
+          className="ml-auto text-sm px-3 py-1.5 rounded-md border border-white/15 hover:bg-white/5"
+          onClick={() => setExitOpen(true)}
+        >
+          Done
+        </button>
+      </div>
+      <PosterArtOverlaysBlock
+        values={props.fieldValues}
+        accentHex={props.accentHex}
+        recipeStudio={{
+          profileKey: recipe.profile_key,
+          layoutJson,
+          onSave,
+        }}
+      />
+      {exitOpen ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4">
+          <div className="w-full max-w-sm rounded-xl border border-white/15 bg-[#171c22] p-5 space-y-3">
+            <p className="text-sm">Return to Overlays. Attach libraries and use Run now from the list.</p>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="text-sm px-3 py-2 opacity-70" onClick={() => setExitOpen(false)}>
+                Keep editing
+              </button>
+              <button type="button" className="text-sm px-4 py-2 rounded-lg border border-white/20" onClick={props.onBack}>
+                Back to recipes
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 function getCollectionsSubPage(pathname: string): "recipes" | "ordering" {
   const p = pathname.replace(/\/$/, "") || "/";
@@ -15989,6 +16640,7 @@ function getTabFromPath(pathname: string): DashboardTab {
   if (pathname.startsWith("/library")) return "library";
   if (pathname.startsWith("/activity")) return "activity";
   if (pathname.startsWith("/collections")) return "collections";
+  if (pathname.startsWith("/posters") || pathname.startsWith("/poster-art")) return "posters";
   if (pathname.startsWith("/calendar")) return "calendar";
   if (pathname.startsWith("/errors") || pathname.startsWith("/logs")) return "logs";
   if (pathname.startsWith("/settings")) return "settings";
@@ -16231,7 +16883,7 @@ function fieldsForWizardStep(stepKey: string, sections: { name: string; fields: 
   if (stepKey === "paths") {
     const pathKeys = [...paths];
     const allKeys = new Set(sections.flatMap((section) => section.fields.map((f) => f.key)));
-    for (const key of PATH_PLEX_DEFAULT_SECTION_KEYS) {
+    for (const key of PATH_DEFAULT_PLACEHOLDER_LIBRARY_KEYS) {
       if (allKeys.has(key) && !pathKeys.includes(key)) pathKeys.push(key);
     }
     return pathKeys;
@@ -16243,7 +16895,7 @@ function fieldsForWizardStep(stepKey: string, sections: { name: string; fields: 
     ];
   }
   if (stepKey === "media") {
-    return [...mediaIntegrations].filter((k) => !isPlexSectionIdField(k));
+    return [...mediaIntegrations].filter((k) => !isPathsPlaceholderLibraryField(k));
   }
   if (stepKey === "look_and_feel") {
     return [...LOOK_AND_FEEL_FIELD_KEYS];

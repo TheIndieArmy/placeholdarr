@@ -78,7 +78,14 @@ const AUTO_ADD_PENDING = {
   caption: "Added to Arr on the next sync",
 };
 
-export function FilmstripPoster(props: { item: FilmstripItem; animate: boolean; width: number | string; isLight: boolean }) {
+export function FilmstripPoster(props: {
+  item: FilmstripItem;
+  animate: boolean;
+  width: number | string;
+  isLight: boolean;
+  /** When set (All libraries view), a tick strip shows which of these libraries hold the title. */
+  tickLibraries?: PlexSectionOption[];
+}) {
   const { item } = props;
   const theme = getCollectionTheme(props.isLight);
   const lineup =
@@ -125,6 +132,21 @@ export function FilmstripPoster(props: { item: FilmstripItem; animate: boolean; 
           {lineup.label}
         </span>
       ) : null}
+      {props.tickLibraries?.length && item.inLibraries !== undefined ? (
+        <span className="absolute inset-x-0 bottom-0 flex flex-wrap gap-x-0.5 bg-black/60 px-0.5 py-px">
+          {props.tickLibraries.map((lib) => (
+            <span
+              key={lib.id}
+              title={`${lib.title}: ${item.inLibraries?.includes(lib.id) ? "in library" : "not in library"}`}
+              className={`text-[7px] font-headline uppercase leading-none ${
+                item.inLibraries?.includes(lib.id) ? "text-white" : "text-white/30"
+              }`}
+            >
+              {lib.title.slice(0, 3)}
+            </span>
+          ))}
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -135,6 +157,7 @@ export function LineupLegend(props: {
   summary: Partial<Record<string, number>>;
   /** Titles dimmed because the Plex library does not hold them. */
   outside?: number;
+  outsideLabel?: string;
   mode?: "placeholders" | "auto_add";
 }) {
   const pendingLabel = props.mode === "auto_add" ? "Will add on next sync" : "New on next sync";
@@ -146,6 +169,10 @@ export function LineupLegend(props: {
     (props.summary.suppressed ?? 0) > 0 ||
     (props.summary.never ?? 0) > 0;
   const rows: { key: string; label: string; swatch: string }[] = [
+    // Plain library sample (no lineup): what each title is in the catalog.
+    { key: "file", label: "File", swatch: "outline outline-2 outline-emerald-400" },
+    { key: "placeholder_file", label: "Placeholder", swatch: "outline outline-2 outline-dashed outline-cyan-400" },
+    { key: "mixed", label: "File + placeholder", swatch: "outline outline-2 outline-dashed outline-violet-400" },
     { key: "in_library", label: "In library", swatch: "outline outline-2 outline-emerald-400" },
     { key: "in_plex", label: "In Plex", swatch: "outline outline-2 outline-emerald-400" },
     { key: "queued", label: "Placeholder queued", swatch: "outline outline-2 outline-dashed outline-amber-400" },
@@ -181,7 +208,7 @@ export function LineupLegend(props: {
       {props.outside ? (
         <span className="inline-flex items-center gap-1">
           <span className="inline-block h-2.5 w-2.5 rounded-sm opacity-40 outline outline-1 outline-dashed outline-slate-500" />
-          Not in this Plex library {props.outside}
+          {props.outsideLabel ?? "Not in this Plex library"} {props.outside}
         </span>
       ) : null}
     </div>
@@ -221,15 +248,23 @@ export function PreviewDock(props: {
   const theme = getCollectionTheme(isLight);
   const [prefs, setPrefs] = useDockPrefs();
   const libraries = props.libraries ?? [];
+  // null = All libraries (only when several are selected); one library is always that library.
   const focusLibraryId =
-    props.focusLibraryId ?? (libraries.length === 1 ? libraries[0].id : libraries[0]?.id ?? null);
+    libraries.length === 1
+      ? libraries[0].id
+      : props.focusLibraryId != null && libraries.some((lib) => lib.id === props.focusLibraryId)
+        ? props.focusLibraryId
+        : null;
+  const libraryIds = useMemo(() => libraries.map((lib) => lib.id), [libraries]);
+  // The full list stays visible; titles the focused library(ies) lack render dimmed.
   const allItems = useMemo(
-    () => filmstripForLibrary(buildFilmstrip(props.preview), focusLibraryId),
-    [props.preview, focusLibraryId],
+    () => filmstripForLibrary(buildFilmstrip(props.preview), focusLibraryId, libraryIds),
+    [props.preview, focusLibraryId, libraryIds],
   );
-  // The row is what the collection would hold. Titles the Plex library lacks are only counted.
+  // What the collection would actually hold (dimmed titles are not in it).
   const items = useMemo(() => allItems.filter((item) => !item.outsideLibrary), [allItems]);
   const outsideCount = allItems.length - items.length;
+  const allLibrariesView = libraries.length > 1 && focusLibraryId == null;
 
   const prevKeys = useRef<Set<string> | null>(null);
   const [delta, setDelta] = useState<{ added: number; removed: number; tick: number } | null>(null);
@@ -261,6 +296,22 @@ export function PreviewDock(props: {
       ? libSummary.in_target_library
       : p?.in_target_library ?? items.length;
   const lineupSummary = p?.lineup?.length ? p.lineup_summary : null;
+  // Plain library sample (no lineup): count what each poster's border means so the legend is always there.
+  const sampleLegendSummary = useMemo(() => {
+    if (lineupSummary || !allItems.length) return null;
+    const counts: Record<string, number> = {};
+    const bump = (key: string) => {
+      counts[key] = (counts[key] ?? 0) + 1;
+    };
+    allItems.forEach((item) => {
+      if (item.outsideLibrary) return;
+      if (item.lineupState) bump(item.lineupState);
+      else if (item.fileState === "file") bump("file");
+      else if (item.fileState === "placeholder") bump("placeholder_file");
+      else if (item.fileState === "mixed") bump("mixed");
+    });
+    return counts;
+  }, [lineupSummary, allItems]);
   const lineupMode = p?.lineup_mode;
   const pendingCount = lineupSummary?.pending ?? 0;
   const queuedCount = lineupSummary?.queued ?? 0;
@@ -278,10 +329,16 @@ export function PreviewDock(props: {
       : [
           focusLibraryId != null
             ? `${inThisLibrary} in this library`
-            : p?.selected != null
-              ? `${p.selected} in collection`
-              : null,
-          (p?.missing_from_arr_count ?? 0) > 0 ? `${p?.missing_from_arr_count} not in your catalog` : null,
+            : allLibrariesView
+              ? `${p?.in_target_library ?? items.length} in your selected libraries`
+              : p?.selected != null
+                ? `${p.selected} in collection`
+                : null,
+          (p?.missing_from_arr_count ?? 0) > 0
+            ? `${p?.missing_from_arr_count} not in your catalog${
+                libraries.length > 1 ? " (same on every library, added to Arr once)" : ""
+              }`
+            : null,
         ]),
     props.summaryExtra || null,
   ].filter(Boolean);
@@ -401,17 +458,29 @@ export function PreviewDock(props: {
           return null;
         })()}
         {lineupSummary ? (
-          <LineupLegend mutedClass={theme.muted} summary={lineupSummary} mode={lineupMode} />
+          <LineupLegend
+            mutedClass={theme.muted}
+            summary={lineupSummary}
+            mode={lineupMode}
+            outside={outsideCount}
+            outsideLabel={allLibrariesView ? "Not in any selected library" : undefined}
+          />
+        ) : sampleLegendSummary ? (
+          <LineupLegend
+            mutedClass={theme.muted}
+            summary={sampleLegendSummary}
+            outside={outsideCount}
+            outsideLabel={allLibrariesView ? "Not in any selected library" : undefined}
+          />
         ) : null}
 
-        {libraries.length > 1 && props.onFocusLibraryChange && !lineupSummary ? (
+        {libraries.length > 1 && props.onFocusLibraryChange ? (
           <PreviewLibraryChips
             themeMode={props.themeMode}
             accentHex={props.accentHex}
             libraries={libraries}
             value={focusLibraryId}
-            onChange={(id) => props.onFocusLibraryChange?.(id ?? libraries[0]?.id ?? null)}
-            requireLibrary
+            onChange={(id) => props.onFocusLibraryChange?.(id)}
           />
         ) : null}
 
@@ -422,19 +491,18 @@ export function PreviewDock(props: {
               <p className={`text-[13px] ${theme.muted}`}>{props.emptyMessage}</p>
             ) : props.error ? (
               <p className="text-[13px] text-red-400">{props.error}</p>
-            ) : items.length || outsideCount > 0 ? (
+            ) : allItems.length ? (
               <>
-                {items.map((item) => (
-                  <FilmstripPoster key={item.key} item={item} animate width={64} isLight={isLight} />
+                {allItems.map((item) => (
+                  <FilmstripPoster
+                    key={item.key}
+                    item={item}
+                    animate
+                    width={64}
+                    isLight={isLight}
+                    tickLibraries={allLibrariesView ? libraries : undefined}
+                  />
                 ))}
-                {outsideCount > 0 ? (
-                  <span
-                    className={`flex shrink-0 items-center self-center whitespace-nowrap pl-2 text-[12px] ${theme.muted}`}
-                    title="Matched in your catalog, but not in this Plex library, so not in the collection"
-                  >
-                    +{outsideCount} more in other libraries
-                  </span>
-                ) : null}
               </>
             ) : props.loading ? (
               Array.from({ length: 10 }).map((_, i) => (

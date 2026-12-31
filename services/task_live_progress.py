@@ -289,13 +289,16 @@ def _normalize_phase_unit(raw: dict[str, Any] | None) -> dict[str, Any] | None:
         done = max(0, min(done, total))
     else:
         done = max(0, done)
-    return {
+    out: dict[str, Any] = {
         "key": key,
         "label": label,
         "done": done,
         "total": max(0, total),
         "status": status,
     }
+    if isinstance(raw, dict) and "metrics" in raw:
+        out["metrics"] = _normalize_metrics(raw.get("metrics"))
+    return out
 
 
 def _normalize_phase_units(raw: Any) -> list[dict[str, Any]]:
@@ -337,6 +340,8 @@ def _merge_phase_units(
             unit["total"] = int(prev.get("total") or 0)
             if str(unit.get("status")) == "done":
                 unit["done"] = unit["total"]
+        if prev and "metrics" not in raw and prev.get("metrics"):
+            unit["metrics"] = list(prev.get("metrics") or [])
         by_key[key] = unit
         if key not in order:
             order.append(key)
@@ -760,6 +765,12 @@ WATCHLIST_SYNC_PHASES: list[tuple[str, str]] = [
     ("auto_add", "Auto-add to Arr"),
 ]
 
+OVERLAYS_SYNC_PHASES: list[tuple[str, str]] = [
+    ("plan", "Plan overlay runs"),
+    ("placeholder", "Placeholder libraries"),
+    ("real", "Real libraries"),
+]
+
 def _task_run_key_for_live(task_run_id: int) -> str:
     from services.postgres.db import get_session
     from services.postgres.models import ScheduledTaskRun
@@ -782,6 +793,8 @@ def _sync_kind_label(kind: str) -> tuple[str, str]:
         return "calendar_sync", "Calendar sync"
     if key == "watchlist_sync":
         return "watchlist_sync", "Watchlist sync"
+    if key == "overlays_sync":
+        return "overlays_sync", "Overlay sync"
     return key or "task", (key or "task").replace("_", " ").title()
 
 
@@ -1689,3 +1702,126 @@ def mark_art_refresh_batch_failed(
         except Exception:
             pass
     return publish_art_refresh_live(run_id, active_batch=batch)
+
+
+def publish_real_art_live(
+    task_run_id: int,
+    *,
+    phase: str = "scanning",
+    scanned: int = 0,
+    queued: int = 0,
+    scan_total: int = 0,
+    scan_unchanged: int = 0,
+    scan_skipped: int = 0,
+    batches_done: int = 0,
+    batches_total: int = 0,
+    applied: int = 0,
+    skipped: int = 0,
+    failed: int = 0,
+    reverted: int = 0,
+    active_batch: dict[str, Any] | None = None,
+    replace_active_units: bool = False,
+) -> dict[str, Any] | None:
+    """Live progress for real-library overlay refresh (scan then upload batches)."""
+    phase_key = str(phase or "scanning").strip().lower()
+    reverting = phase_key == "reverting"
+    scan_status = "skipped" if reverting else "done" if phase_key in {"uploading", "done"} else "working"
+    batches_done_n = max(0, int(batches_done))
+    batches_total_n = max(0, int(batches_total))
+    # Scan may stream upload jobs before any batch is claimed; hide them on the upload bar until scan ends.
+    show_upload_batches = phase_key not in {"scanning"}
+    upload_batches_done_n = batches_done_n if show_upload_batches else 0
+    upload_batches_total_n = batches_total_n if show_upload_batches else 0
+    upload_started = upload_batches_done_n > 0 or (
+        active_batch is not None
+        and str(active_batch.get("status") or "").strip().lower() == "working"
+    )
+    upload_status = "pending" if phase_key == "scanning" or not upload_started else "working"
+    upload_complete = upload_batches_total_n > 0 and upload_batches_done_n >= upload_batches_total_n
+    if phase_key == "done" or (reverting and upload_complete) or (
+        not reverting and upload_complete and phase_key != "scanning"
+    ):
+        upload_status = "done"
+    upload_label = "Reverting" if reverting else "Uploading"
+    scan_done = max(0, int(scanned))
+    scan_count_total = max(0, int(scan_total)) if int(scan_total) > 0 else scan_done
+    scanning_phase = {
+        "key": "scanning",
+        "label": "Scanning",
+        "done": scan_done,
+        "total": max(scan_count_total, scan_done, 1),
+        "status": scan_status,
+        "metrics": [
+            {"label": "Titles scanned", "value": scan_done},
+            {"label": "Queued for upload", "value": max(0, int(queued))},
+            {"label": "No change needed", "value": max(0, int(scan_unchanged))},
+            {"label": "Skipped", "value": max(0, int(scan_skipped))},
+        ],
+    }
+    upload_metrics: list[dict[str, Any]] = [
+        {
+            "label": "Upload batches",
+            "value": f"{upload_batches_done_n} / {upload_batches_total_n}",
+        },
+    ]
+    if reverting:
+        upload_metrics.insert(0, {"label": "Poster targets", "value": max(0, int(queued))})
+        upload_metrics.extend(
+            [
+                {"label": "Reverted", "value": max(0, int(reverted))},
+                {"label": "Failed", "value": max(0, int(failed))},
+            ]
+        )
+    else:
+        upload_metrics.extend(
+            [
+                {"label": "Applied", "value": max(0, int(applied))},
+                {"label": "Skipped", "value": max(0, int(skipped))},
+                {"label": "Failed", "value": max(0, int(failed))},
+            ]
+        )
+    uploading_phase = {
+        "key": "uploading",
+        "label": upload_label,
+        "done": upload_batches_done_n,
+        "total": upload_batches_total_n,
+        "status": upload_status,
+        "metrics": upload_metrics,
+    }
+    stage = "updating" if phase_key in {"uploading", "done", "reverting"} else "determining"
+    if reverting:
+        units_done = upload_batches_done_n
+        units_total = max(upload_batches_total_n, 1)
+        unit_label = "batches"
+        stage_label = upload_label
+        phases_out = [uploading_phase]
+    else:
+        units_done = int(batches_done) if phase_key != "scanning" else scan_done
+        units_total = (
+            int(batches_total)
+            if phase_key != "scanning"
+            else max(scan_count_total, scan_done, 1)
+        )
+        unit_label = "batches" if phase_key != "scanning" else "titles"
+        stage_label = upload_label if phase_key in {"uploading", "done", "reverting"} else "Scanning"
+        phases_out = [scanning_phase, uploading_phase]
+    units_payload: list[dict[str, Any]] | None = None
+    if active_batch is not None:
+        units_payload = [active_batch]
+    elif replace_active_units:
+        units_payload = []
+
+    return publish_task_live_progress(
+        int(task_run_id),
+        kind="real_art_refresh",
+        label="Real library overlays",
+        units_done=units_done,
+        units_total=max(units_total, 1),
+        unit_label=unit_label,
+        stage=stage,
+        stage_label=stage_label,
+        phases=phases_out,
+        replace_phases=True,
+        active_units=units_payload,
+        replace_active_units=replace_active_units,
+    )

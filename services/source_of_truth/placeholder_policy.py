@@ -56,9 +56,14 @@ def _enqueue_policy_art(placeholder_ids: list[Any] | None) -> None:
     if not pids:
         return
     try:
-        from services.source_of_truth.placeholder_art_reconciler import enqueue_placeholder_art_refresh
+        from services.placeholder_overlay_recipe import enqueue_placeholder_overlays_for_ids
 
-        enqueue_placeholder_art_refresh(pids, session=None, skip_determination=True)
+        enqueue_placeholder_overlays_for_ids(
+            pids,
+            session=None,
+            skip_determination=True,
+            source="placeholder_policy",
+        )
     except Exception:
         pass
 

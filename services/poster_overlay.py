@@ -269,6 +269,17 @@ def download_poster_bytes(url: str, *, timeout: float = 20.0) -> bytes | None:
     normalized = normalize_poster_url(url)
     if not normalized:
         return None
+    if normalized.startswith("file://"):
+        try:
+            from pathlib import Path
+            from urllib.parse import unquote, urlparse
+
+            parsed = urlparse(normalized)
+            path = unquote(parsed.path)
+            return Path(path).read_bytes()
+        except OSError as exc:
+            logger.warning(f"Poster read failed path={normalized!r}: {exc}", extra={"emoji_type": "warning"})
+            return None
     try:
         resp = requests.get(normalized, timeout=timeout)
         resp.raise_for_status()
@@ -606,7 +617,7 @@ def _label_size_mult(size: str | float | None, size_scale: float | None = None) 
     except Exception:
         if size_scale is not None:
             try:
-                return max(0.5, min(2.0, float(size_scale)))
+                return max(0.5, min(4.0, float(size_scale)))
             except (TypeError, ValueError):
                 pass
         key = str(size or "small").strip().lower()
@@ -1507,8 +1518,82 @@ def _draw_layout_banner(
     return Image.alpha_composite(base, overlay)
 
 
+_FORMAT_BADGE_BOX_W_FRAC: dict[str, float] = {
+    "Resolution": 0.30,
+    "HDR": 0.26,
+    "Audio": 0.40,
+    "Edition": 0.30,
+}
+_FORMAT_BADGE_BOX_H_FRAC: dict[str, float] = {
+    "Resolution": 0.046,
+    "HDR": 0.046,
+    "Audio": 0.085,
+    "Edition": 0.050,
+}
+
+
+def _draw_format_badge_chip(
+    out,
+    *,
+    token: str,
+    anchor: tuple[int, int],
+    art_path: Path,
+    size: str = "small",
+    size_scale: float | None = None,
+    logo_opacity: float = 1.0,
+    rotation: int = 0,
+    landscape: bool = False,
+):
+    """Draw a format badge PNG in a fixed normalized box (aspect-locked contain)."""
+    from services.format_badge_keys import FORMAT_ARTED_TOKENS
+
+    mods = _pillow()
+    if mods is None:
+        return out, None
+    if str(token or "") not in FORMAT_ARTED_TOKENS:
+        return out, None
+    if not isinstance(art_path, Path) or not art_path.is_file():
+        return out, None
+    Image, ImageDraw, _, ImageFont, ImageOps = mods
+    img_w, img_h = out.size
+    mult = _label_size_mult(size, size_scale)
+    base_w = img_w if not landscape else max(img_w, img_h)
+    box_w = max(24, int(round(base_w * _FORMAT_BADGE_BOX_W_FRAC.get(token, 0.30) * mult)))
+    box_h = max(14, int(round(base_w * _FORMAT_BADGE_BOX_H_FRAC.get(token, 0.046) * mult)))
+    try:
+        logo = Image.open(art_path).convert("RGBA")
+        logo = ImageOps.contain(logo, (box_w, box_h), method=Image.Resampling.LANCZOS)
+    except Exception as exc:
+        logger.debug(f"Format badge load failed: {exc}", extra={"emoji_type": "debug"})
+        return out, None
+    lw, lh = logo.size
+    logo_a = int(round(255 * max(0.0, min(1.0, float(logo_opacity)))))
+    if logo_a < 255:
+        r, g, b, a = logo.split()
+        a = a.point(lambda p: int(p * logo_a / 255))
+        logo = Image.merge("RGBA", (r, g, b, a))
+    chip = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
+    _paste_rgba_clipped(chip, logo, ((box_w - lw) // 2, (box_h - lh) // 2))
+    ax, ay = int(anchor[0]), int(anchor[1])
+    if out.mode != "RGBA":
+        out = out.convert("RGBA")
+    from services.poster_layouts import normalize_rotation
+
+    rot = normalize_rotation(rotation)
+    if rot % 360 != 0:
+        chip = chip.rotate(-rot, expand=True, resample=Image.Resampling.BICUBIC)
+    tw, th = chip.size
+    x0 = ax - tw // 2
+    y0 = ay - th // 2
+    _paste_rgba_clipped(out, chip, (x0, y0))
+    return out, [x0, y0, x0 + tw, y0 + th]
+
+
 def _resolve_layout_label_text(label: dict, token_map: dict) -> tuple[str, Path | None]:
     """Return (display text, optional rating art path) for a layout label."""
+    from services.format_badge_keys import FORMAT_ARTED_TOKENS, TOKEN_TO_FAMILY
+    from services.format_badge_packs import default_pack_id, resolve_badge_asset_path
+
     token = str(label.get("token") or "").strip()
     art_path = None
     text = str(token_map.get(token, "") or "").strip()
@@ -1516,6 +1601,22 @@ def _resolve_layout_label_text(label: dict, token_map: dict) -> tuple[str, Path 
         from services.poster_layouts import render_custom_chip_text
 
         text = render_custom_chip_text(str(label.get("custom_text") or ""), token_map)
+    elif token in FORMAT_ARTED_TOKENS:
+        arted = bool(label.get("arted")) and str(label.get("style") or "chip").strip().lower() != "banner"
+        badge_key = str(token_map.get(f"{token}Key") or "").strip().lower()
+        if arted:
+            text = ""
+            if badge_key:
+                pack_id = (
+                    str(label.get("badge_pack") or "").strip()
+                    or str(token_map.get("FormatBadgePack") or "").strip()
+                    or default_pack_id()
+                )
+                family = TOKEN_TO_FAMILY.get(token, "")
+                art_path = resolve_badge_asset_path(pack_id, family, badge_key)
+        else:
+            text = str(token_map.get(token, "") or "").strip()
+            art_path = None
     elif token == "Rating":
         prefer = str(label.get("rating_source") or "").strip().lower()
         arted = bool(label.get("arted")) and str(label.get("style") or "chip").strip().lower() != "banner"
@@ -1695,6 +1796,22 @@ def apply_layout_overlay(
             # Legacy ``#RRGGBBAA``: alpha 00 meant no stroke.
             legacy = _parse_hex_rgba(str(label.get("border_color") or "#00000000"))
             border_opacity = legacy[3] / 255.0
+        from services.format_badge_keys import FORMAT_ARTED_TOKENS
+
+        if token in FORMAT_ARTED_TOKENS and art_path is not None and not str(text or "").strip():
+            logo_opacity = float(label.get("logo_opacity") if label.get("logo_opacity") is not None else 1.0)
+            out, _ = _draw_format_badge_chip(
+                out,
+                token=token,
+                anchor=(ax, ay),
+                art_path=art_path,
+                size=label_size,
+                size_scale=size_scale,
+                logo_opacity=logo_opacity,
+                rotation=normalize_rotation(label.get("rotation")),
+                landscape=landscape,
+            )
+            continue
         art_layout = "left"
         if token == "Rating" and art_path is not None:
             art_layout = str(label.get("rating_art_layout") or "left").strip().lower() or "left"
@@ -1829,6 +1946,21 @@ def _paint_one_layout_label(
     if border_opacity is None:
         legacy = _parse_hex_rgba(str(label.get("border_color") or "#00000000"))
         border_opacity = legacy[3] / 255.0
+    from services.format_badge_keys import FORMAT_ARTED_TOKENS
+
+    if token in FORMAT_ARTED_TOKENS and art_path is not None and not str(text or "").strip():
+        logo_opacity = float(label.get("logo_opacity") if label.get("logo_opacity") is not None else 1.0)
+        return _draw_format_badge_chip(
+            out,
+            token=token,
+            anchor=(ax, ay),
+            art_path=art_path,
+            size=label_size,
+            size_scale=size_scale,
+            logo_opacity=logo_opacity,
+            rotation=normalize_rotation(label.get("rotation")),
+            landscape=landscape,
+        )
     art_layout = "left"
     if token == "Rating" and art_path is not None:
         art_layout = str(label.get("rating_art_layout") or "left").strip().lower() or "left"
@@ -2111,6 +2243,40 @@ def save_raw_poster_from_url(
     if img is None:
         return False
     return save_jpeg(img, path, quality=quality)
+
+
+def composite_poster_to_jpeg_bytes(
+    url: str | None,
+    mode: str,
+    *,
+    landscape: bool = False,
+    overlay_text: str | None = None,
+    layout_labels: list | None = None,
+    layout_tokens: dict | None = None,
+    layout_cols: int | None = None,
+    layout_rows: int | None = None,
+    grayscale: bool | None = None,
+    quality: int = 88,
+) -> bytes | None:
+    """Compose overlay art in memory and return JPEG bytes (API upload path)."""
+    img = composite_poster_from_url(
+        url,
+        mode,
+        landscape=landscape,
+        overlay_text=overlay_text,
+        layout_labels=layout_labels,
+        layout_tokens=layout_tokens,
+        layout_cols=layout_cols,
+        layout_rows=layout_rows,
+        grayscale=grayscale,
+    )
+    if img is None:
+        return None
+    import io
+
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=True)
+    return buf.getvalue()
 
 
 def composite_poster_from_url(

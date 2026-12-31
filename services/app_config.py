@@ -72,6 +72,7 @@ ART_BACKFILL_SETTING_KEYS = frozenset(
         "PLACEHOLDER_POSTER_COMING_SOON_BANNER",
         "PLACEHOLDER_POSTER_LAYOUTS",
         "PLACEHOLDER_LAYOUT_LOCALE",
+        "POSTER_PRIMARY_SOURCE",
         "ENABLE_PREFERRED_POSTER_LANGUAGE",
         "PREFERRED_POSTER_LANGUAGE",
         "PREFER_ORIGINAL_POSTER_LANGUAGE",
@@ -413,10 +414,28 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
                 "section": "Optional APIs",
                 "label": "Trakt Client ID",
                 "description": (
-                    "Trakt API Client ID for Collections (public lists and charts). "
+                    "Trakt API Client ID for Collections (public lists and charts) and Trakt "
+                    "scores on real-library overlay Rating chips when your layout asks for Trakt. "
                     "Creating a Trakt API application currently requires Trakt VIP "
                     "(trakt.tv/oauth/applications). Paste the Client ID here once you have one. "
-                    "Optional; only needed for Trakt collection sources."
+                    "Optional."
+                ),
+                "type": "string",
+                "required": False,
+                "secret": True,
+                "restart_required": False,
+            },
+        ),
+        (
+            "OMDB_API_KEY",
+            {
+                "section": "Optional APIs",
+                "label": "OMDb API Key",
+                "description": (
+                    "OMDb API key for IMDb, Rotten Tomatoes, and Metacritic scores on real-library "
+                    "overlay Rating chips when your layout asks for those sources. Get a free key at "
+                    "omdbapi.com/apikey.aspx. Optional unless your real overlay profile uses those "
+                    "rating sources for server-only titles."
                 ),
                 "type": "string",
                 "required": False,
@@ -487,8 +506,7 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
                 "label": "Default Plex Movies library",
                 "description": (
                     "Plex section ID for the default Movies destination (Library Root / movies). Required when Plex is "
-                    "enabled; ignored for Jellyfin/Emby (they refresh by folder path). Mapped destinations can pick a "
-                    "different library."
+                    "enabled. Mapped destinations can pick a different library."
                 ),
                 "type": "int",
                 "required": False,
@@ -502,12 +520,68 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
                 "section": "Paths",
                 "label": "Default Plex TV library",
                 "description": (
-                    "Plex section ID for the default TV destination (Library Root / tv). Required when Plex is enabled; "
-                    "ignored for Jellyfin/Emby (they refresh by folder path). Mapped destinations can pick a different library."
+                    "Plex section ID for the default TV destination (Library Root / tv). Required when Plex is enabled. "
+                    "Mapped destinations can pick a different library."
                 ),
                 "type": "int",
                 "required": False,
                 "min": 1,
+                "restart_required": False,
+            },
+        ),
+        (
+            "JELLYFIN_MOVIE_LIBRARY_ID",
+            {
+                "section": "Paths",
+                "label": "Default Jellyfin Movies library",
+                "description": (
+                    "Jellyfin virtual library ItemId for the default Movies destination (Library Root / movies). "
+                    "Required when Jellyfin is enabled. Mapped destinations can pick a different library."
+                ),
+                "type": "string",
+                "required": False,
+                "restart_required": False,
+            },
+        ),
+        (
+            "JELLYFIN_TV_LIBRARY_ID",
+            {
+                "section": "Paths",
+                "label": "Default Jellyfin TV library",
+                "description": (
+                    "Jellyfin virtual library ItemId for the default TV destination (Library Root / tv). "
+                    "Required when Jellyfin is enabled. Mapped destinations can pick a different library."
+                ),
+                "type": "string",
+                "required": False,
+                "restart_required": False,
+            },
+        ),
+        (
+            "EMBY_MOVIE_LIBRARY_ID",
+            {
+                "section": "Paths",
+                "label": "Default Emby Movies library",
+                "description": (
+                    "Emby virtual library ItemId for the default Movies destination (Library Root / movies). "
+                    "Required when Emby is enabled. Mapped destinations can pick a different library."
+                ),
+                "type": "string",
+                "required": False,
+                "restart_required": False,
+            },
+        ),
+        (
+            "EMBY_TV_LIBRARY_ID",
+            {
+                "section": "Paths",
+                "label": "Default Emby TV library",
+                "description": (
+                    "Emby virtual library ItemId for the default TV destination (Library Root / tv). "
+                    "Required when Emby is enabled. Mapped destinations can pick a different library."
+                ),
+                "type": "string",
+                "required": False,
                 "restart_required": False,
             },
         ),
@@ -517,9 +591,9 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
                 "section": "Paths",
                 "label": "Library destinations",
                 "description": (
-                    "Optional map of Arr root folders to Placeholdarr destination folders and Plex libraries. "
-                    "Unmapped roots keep the default destinations from Library Root (movies/tv) and the Plex libraries "
-                    "above. Jellyfin and Emby do not need library IDs; they refresh by path. "
+                    "Optional map of Arr root folders to Placeholdarr destination folders and media-server libraries "
+                    "(Plex section IDs; Jellyfin/Emby library ItemIds per row). Unmapped roots keep the default "
+                    "destinations from Library Root (movies/tv) and the default libraries above. "
                     "Changing destinations rematerializes placeholders (Apply now or next full sync)."
                 ),
                 "type": "string",
@@ -625,6 +699,45 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
                 ),
                 "type": "task_schedule",
                 "default_task": "collections_sync",
+                "restart_required": False,
+            },
+        ),
+        (
+            "OVERLAYS_SYNC_SCHEDULE",
+            {
+                "section": "Library sync",
+                "label": "Overlay sync schedule",
+                "description": (
+                    "When to run enabled overlays that have libraries attached. "
+                    "Run now is always available from Posters → Overlays."
+                ),
+                "type": "task_schedule",
+                "default_task": "overlays_sync",
+                "restart_required": False,
+            },
+        ),
+        (
+            "OVERLAY_METADATA_RECHECK_DAYS",
+            {
+                "section": "Library sync",
+                "label": "Overlay metadata recheck (days)",
+                "description": (
+                    "Controls how long a title's overlay stays valid before it expires and gets a full "
+                    "metadata check on the next overlay sync (scheduled or manual) or Run now on a recipe. "
+                    "This is not its own scheduled task. When something changed, a new overlay is baked; "
+                    "when nothing changed, the clock advances without unnecessary work.\n\n"
+                    "Full and lite Arr sync can flag a title sooner when Radarr or Sonarr updates ratings, "
+                    "genres, posters, and similar overlay fields. Calendar sync updates placeholder Coming "
+                    "Soon dates and countdowns on its own schedule; those art updates do not reset this "
+                    "metadata timer. Overlay sync still runs full checks on the cadence you set here.\n\n"
+                    "Especially helps libraries with titles not routed through Radarr or Sonarr; "
+                    "Placeholdarr does not otherwise track metadata changes for those titles. "
+                    "A lower value checks overlays more often and keeps them more current, but each "
+                    "overlay sync does more work and hits TMDB or player APIs more."
+                ),
+                "type": "int",
+                "min": 1,
+                "max": 90,
                 "restart_required": False,
             },
         ),
@@ -1349,7 +1462,7 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
         (
             "PLACEHOLDER_POSTER_GRAYSCALE",
             {
-                "section": "Poster Art",
+                "section": "Posters",
                 "label": "Grayscale",
                 "description": "",
                 "type": "bool",
@@ -1360,7 +1473,7 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
         (
             "PLACEHOLDER_POSTER_BADGE",
             {
-                "section": "Poster Art",
+                "section": "Posters",
                 "label": "Placeholdarr badge",
                 "description": "",
                 "type": "bool",
@@ -1371,7 +1484,7 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
         (
             "PLACEHOLDER_POSTER_BADGE_POSITION",
             {
-                "section": "Poster Art",
+                "section": "Posters",
                 "label": "Badge position",
                 "description": "",
                 "type": "choice",
@@ -1390,7 +1503,7 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
         (
             "PLACEHOLDER_POSTER_PLACEHOLDER_BANNER",
             {
-                "section": "Poster Art",
+                "section": "Posters",
                 "label": "PLACEHOLDER banner",
                 "description": "",
                 "type": "bool",
@@ -1401,7 +1514,7 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
         (
             "PLACEHOLDER_POSTER_COMING_SOON_BANNER",
             {
-                "section": "Poster Art",
+                "section": "Posters",
                 "label": "Coming Soon banner",
                 "description": "",
                 "type": "bool",
@@ -1412,7 +1525,7 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
         (
             "PLACEHOLDER_POSTER_BANNER_POSITION",
             {
-                "section": "Poster Art",
+                "section": "Posters",
                 "label": "Banner position",
                 "description": "",
                 "type": "choice",
@@ -1425,11 +1538,27 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
             },
         ),
         (
+            "POSTER_PRIMARY_SOURCE",
+            {
+                "section": "Posters",
+                "label": "Primary poster source",
+                "description": "",
+                "type": "choice",
+                "restart_required": False,
+                "default": "arr",
+                "options": [
+                    {"value": "arr", "label": "Radarr / Sonarr"},
+                    {"value": "tmdb", "label": "TMDB (language)"},
+                    {"value": "player", "label": "Media server"},
+                ],
+            },
+        ),
+        (
             "ENABLE_PREFERRED_POSTER_LANGUAGE",
             {
-                "section": "Poster Art",
+                "section": "Posters",
                 "label": "Fetch from TMDB",
-                "description": "",
+                "description": "Legacy mirror of primary source; synced automatically.",
                 "type": "bool",
                 "restart_required": False,
                 "default": False,
@@ -1438,27 +1567,25 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
         (
             "PREFER_ORIGINAL_POSTER_LANGUAGE",
             {
-                "section": "Poster Art",
+                "section": "Posters",
                 "label": "Original language first",
                 "description": "",
                 "type": "bool",
                 "restart_required": False,
                 "default": False,
-                "depends_on": "ENABLE_PREFERRED_POSTER_LANGUAGE",
                 "nested": True,
             },
         ),
         (
             "PREFERRED_POSTER_LANGUAGE",
             {
-                "section": "Poster Art",
+                "section": "Posters",
                 "label": "Language",
                 "description": "",
                 "type": "choice",
                 "restart_required": False,
                 "default": "en",
                 "options": list(_POSTER_LANGUAGE_OPTIONS),
-                "depends_on": "ENABLE_PREFERRED_POSTER_LANGUAGE",
                 "nested": True,
             },
         ),
@@ -2246,6 +2373,8 @@ def _validate_value(key: str, raw_value: Any) -> Any:
         value = _coerce_int(raw_value)
         if "min" in meta and value < int(meta["min"]):
             raise ValueError(f"must be >= {meta['min']}")
+        if "max" in meta and value > int(meta["max"]):
+            raise ValueError(f"must be <= {meta['max']}")
     elif value_type == "url":
         value = _coerce_url(raw_value)
     elif value_type == "path":
@@ -3148,6 +3277,55 @@ def migrate_watchlist_arr_targets_from_legacy(session=None) -> dict[str, Any]:
             session.close()
 
 
+def migrate_poster_primary_source(session=None) -> dict[str, Any]:
+    """Ensure POSTER_PRIMARY_SOURCE exists; migrate from legacy Fetch-from-TMDB bool."""
+    owns_session = session is None
+    session = session or get_session()
+    wrote: list[str] = []
+    try:
+        row = _get_row(session, "POSTER_PRIMARY_SOURCE")
+        if row is None or _is_blank(row.value):
+            legacy = _get_row(session, "ENABLE_PREFERRED_POSTER_LANGUAGE")
+            legacy_on = False
+            if legacy is not None and legacy.value is not None:
+                legacy_on = str(legacy.value).strip().lower() in {"1", "true", "yes", "on"}
+            primary = "tmdb" if legacy_on else "arr"
+            _upsert_string_config(session, "POSTER_PRIMARY_SOURCE", primary)
+            wrote.append("POSTER_PRIMARY_SOURCE")
+
+        primary_row = _get_row(session, "POSTER_PRIMARY_SOURCE")
+        primary_val = str(getattr(primary_row, "value", None) or "arr").strip().lower()
+        if primary_val not in {"arr", "tmdb", "player"}:
+            primary_val = "arr"
+            _upsert_string_config(session, "POSTER_PRIMARY_SOURCE", primary_val)
+            wrote.append("POSTER_PRIMARY_SOURCE")
+
+        sync_bool = primary_val == "tmdb"
+        enable_row = _get_row(session, "ENABLE_PREFERRED_POSTER_LANGUAGE")
+        enable_on = (
+            str(enable_row.value).strip().lower() in {"1", "true", "yes", "on"}
+            if enable_row is not None and enable_row.value is not None
+            else False
+        )
+        if enable_on != sync_bool:
+            _upsert_bool_config(session, "ENABLE_PREFERRED_POSTER_LANGUAGE", sync_bool)
+            wrote.append("ENABLE_PREFERRED_POSTER_LANGUAGE")
+
+        if wrote:
+            session.commit()
+        return {"ok": True, "wrote": wrote}
+    except Exception as exc:
+        session.rollback()
+        logger.warning(
+            f"Poster primary source migration failed: {exc}",
+            extra={"emoji_type": "warning"},
+        )
+        return {"ok": False, "wrote": wrote, "error": str(exc)}
+    finally:
+        if owns_session:
+            session.close()
+
+
 def migrate_poster_overlay_layers(session=None) -> dict[str, Any]:
     """Map legacy exclusive overlay mode (+ New Ep. toggle) onto layered settings."""
     owns_session = session is None
@@ -3227,6 +3405,7 @@ def apply_persisted_settings(session=None) -> dict[str, Any]:
         migrate_playback_filters_to_dest_lists()
         migrate_play_also_instances_from_legacy()
         migrate_poster_overlay_layers()
+        migrate_poster_primary_source(session)
         migrate_watchlist_arr_targets_from_legacy()
         try:
             from services.task_schedule import migrate_interval_hours_to_schedules
@@ -3367,6 +3546,10 @@ def get_settings_payload(session=None) -> dict[str, Any]:
                 entry["nested"] = True
             if meta.get("playback_dest_filter"):
                 entry["playback_dest_filter"] = True
+            if "min" in meta:
+                entry["min"] = int(meta["min"])
+            if "max" in meta:
+                entry["max"] = int(meta["max"])
             if key == "ARR_INSTANCES_JSON":
                 redacted_value, any_saved = _redact_arr_instances_json_for_payload(effective_value)
                 entry["value"] = redacted_value
@@ -3433,10 +3616,25 @@ def save_settings(
                         validated[key] = _validate_value(key, raw_value)
                 elif key in {"PLEX_MOVIE_SECTION_ID", "PLEX_TV_SECTION_ID"} and _is_blank(raw_value):
                     validated[key] = None
+                elif key in {
+                    "JELLYFIN_MOVIE_LIBRARY_ID",
+                    "JELLYFIN_TV_LIBRARY_ID",
+                    "EMBY_MOVIE_LIBRARY_ID",
+                    "EMBY_TV_LIBRARY_ID",
+                } and _is_blank(raw_value):
+                    validated[key] = None
                 else:
                     validated[key] = _validate_value(key, raw_value)
             except Exception as exc:
                 errors[key] = str(exc)
+
+        if "POSTER_PRIMARY_SOURCE" in validated:
+            primary = str(validated.get("POSTER_PRIMARY_SOURCE") or "arr").strip().lower()
+            if primary not in {"arr", "tmdb", "player"}:
+                errors["POSTER_PRIMARY_SOURCE"] = "must be one of: arr, tmdb, player"
+            else:
+                validated["POSTER_PRIMARY_SOURCE"] = primary
+                validated["ENABLE_PREFERRED_POSTER_LANGUAGE"] = primary == "tmdb"
 
         # Default destinations: derive movie/tv folders from LIBRARY_ROOT.
         if "LIBRARY_ROOT" in validated:
@@ -3516,6 +3714,50 @@ def save_settings(
                         errors[section_key] = "must be a positive integer"
                 except Exception:
                     errors[section_key] = "must be a positive integer"
+
+        enable_jellyfin = bool(validated.get("ENABLE_JELLYFIN", getattr(settings, "ENABLE_JELLYFIN", False)))
+        if enable_jellyfin:
+            jf_required = {
+                "JELLYFIN_URL": "is required when Jellyfin is enabled",
+                "JELLYFIN_TOKEN": "is required when Jellyfin is enabled",
+            }
+            ctx = context if isinstance(context, dict) else {}
+            step_key = str(ctx.get("stepKey") or "").strip().lower()
+            touching_jf_libraries = any(
+                not _is_blank(values.get(key))
+                for key in ("JELLYFIN_MOVIE_LIBRARY_ID", "JELLYFIN_TV_LIBRARY_ID")
+                if key in values
+            )
+            require_jf_libraries = step_key == "paths" or touching_jf_libraries
+            if require_jf_libraries:
+                jf_required["JELLYFIN_MOVIE_LIBRARY_ID"] = "is required when Jellyfin is enabled"
+                jf_required["JELLYFIN_TV_LIBRARY_ID"] = "is required when Jellyfin is enabled"
+            for required_key, message in jf_required.items():
+                value = validated.get(required_key, getattr(settings, required_key, None))
+                if _is_blank(value):
+                    errors[required_key] = message
+
+        enable_emby = bool(validated.get("ENABLE_EMBY", getattr(settings, "ENABLE_EMBY", False)))
+        if enable_emby:
+            emby_required = {
+                "EMBY_URL": "is required when Emby is enabled",
+                "EMBY_TOKEN": "is required when Emby is enabled",
+            }
+            ctx = context if isinstance(context, dict) else {}
+            step_key = str(ctx.get("stepKey") or "").strip().lower()
+            touching_emby_libraries = any(
+                not _is_blank(values.get(key))
+                for key in ("EMBY_MOVIE_LIBRARY_ID", "EMBY_TV_LIBRARY_ID")
+                if key in values
+            )
+            require_emby_libraries = step_key == "paths" or touching_emby_libraries
+            if require_emby_libraries:
+                emby_required["EMBY_MOVIE_LIBRARY_ID"] = "is required when Emby is enabled"
+                emby_required["EMBY_TV_LIBRARY_ID"] = "is required when Emby is enabled"
+            for required_key, message in emby_required.items():
+                value = validated.get(required_key, getattr(settings, required_key, None))
+                if _is_blank(value):
+                    errors[required_key] = message
 
         def _setting_value_changed(key: str) -> bool:
             """Compare with normalized types so bool false is not treated as blank."""
@@ -3817,6 +4059,7 @@ def save_settings(
             "FULL_SYNC_SCHEDULE",
             "LITE_SYNC_SCHEDULE",
             "COLLECTIONS_SYNC_SCHEDULE",
+            "OVERLAYS_SYNC_SCHEDULE",
             "CALENDAR_SYNC_SCHEDULE",
         }
         schedule_keys_changed: set[str] = set()
@@ -3954,6 +4197,7 @@ def save_settings(
                     "FULL_SYNC_SCHEDULE": "full_sync",
                     "LITE_SYNC_SCHEDULE": "lite_sync",
                     "COLLECTIONS_SYNC_SCHEDULE": "collections_sync",
+                    "OVERLAYS_SYNC_SCHEDULE": "overlays_sync",
                     "CALENDAR_SYNC_SCHEDULE": "calendar_sync",
                 }
                 # Rebuild jobs; clear persisted next-run only for schedules
@@ -3980,6 +4224,7 @@ def save_settings(
         art_backfill_summary: dict[str, Any] | None = None
         language_poster_cleanup_needed = bool(
             {
+                "POSTER_PRIMARY_SOURCE",
                 "ENABLE_PREFERRED_POSTER_LANGUAGE",
                 "PREFERRED_POSTER_LANGUAGE",
                 "PREFER_ORIGINAL_POSTER_LANGUAGE",
@@ -4025,6 +4270,7 @@ def save_settings(
             # Poster language must apply to existing placeholders too; never leave them on a stale language.
             language_keys_changed = bool(
                 {
+                    "POSTER_PRIMARY_SOURCE",
                     "ENABLE_PREFERRED_POSTER_LANGUAGE",
                     "PREFERRED_POSTER_LANGUAGE",
                     "PREFER_ORIGINAL_POSTER_LANGUAGE",

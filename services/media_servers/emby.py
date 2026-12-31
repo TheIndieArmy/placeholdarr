@@ -429,6 +429,15 @@ def update_emby_item_text(item_id: str, *, title: str, overview: str) -> bool:
         if not isinstance(full, dict):
             logger.debug(f"Emby direct update lookup failed item_id={target}", extra={"emoji_type": "debug"})
             return False
+        from services.library_destinations import media_server_item_in_placeholder_library
+
+        if not media_server_item_in_placeholder_library("emby", full):
+            logger.warning(
+                "Emby: refusing to update title/summary on non-placeholder library item "
+                f"(item_id={target})",
+                extra={"emoji_type": "warning"},
+            )
+            return False
         full["Name"] = str(title or "")
         full["Overview"] = str(overview or "")
         post = sess.post(_build_url(f"Items/{target}"), json=full, timeout=20)
@@ -467,7 +476,7 @@ def refresh_emby_item_metadata(item_id: str, *, refresh_images: bool = False) ->
     endpoint = _build_url(f"Items/{target}/Refresh")
     params = {
         "MetadataRefreshMode": "Default",
-        "ImageRefreshMode": "Full" if refresh_images else "Default",
+        "ImageRefreshMode": "FullRefresh" if refresh_images else "None",
         "ReplaceAllMetadata": "false",
         "ReplaceAllImages": "true" if refresh_images else "false",
     }

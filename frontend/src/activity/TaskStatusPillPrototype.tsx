@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { ConfirmModal } from "../ConfirmModal";
 import type { ThemeMode } from "../brandTypes";
 import { TaskLiveProgress, type TaskLiveProgressModel } from "./TaskLiveProgress";
-import { taskLiveFromApi } from "./taskLiveProgress";
+import { realArtLiveFallbackFromSummary, taskLiveFromApi } from "./taskLiveProgress";
 import { TASK_KEYS_WITH_STOP_SUPPORT, TASK_STOP_CONFIRM_MESSAGE } from "./taskStopConfirm";
 import type { TaskRunRow } from "../types/api";
 
@@ -146,9 +146,14 @@ export function TaskStatusPillPrototype(props: {
   const panelId = useId();
 
   const workingRun = useMemo(() => {
-    return (props.taskRuns || []).find(
-      (run) => String(run.status || "").toUpperCase() === "WORKING" && run.live,
-    );
+    return (props.taskRuns || []).find((run) => {
+      if (String(run.status || "").toUpperCase() !== "WORKING") return false;
+      if (run.live) return true;
+      return (
+        String(run.task_key || "").trim().toLowerCase() === "real_art_refresh" &&
+        Boolean(run.real_art)
+      );
+    });
   }, [props.taskRuns]);
 
   const canStop = Boolean(
@@ -157,7 +162,13 @@ export function TaskStatusPillPrototype(props: {
       TASK_KEYS_WITH_STOP_SUPPORT.has(String(workingRun.task_key || "").trim().toLowerCase()),
   );
 
-  const liveModel = useMemo(() => taskLiveFromApi(workingRun?.live), [workingRun]);
+  const liveModel = useMemo(() => {
+    if (!workingRun) return null;
+    return (
+      taskLiveFromApi(workingRun.live) ??
+      realArtLiveFallbackFromSummary(String(workingRun.task_key || ""), workingRun.real_art)
+    );
+  }, [workingRun]);
 
   useEffect(() => {
     if (!liveModel) {

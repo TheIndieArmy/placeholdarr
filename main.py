@@ -310,6 +310,18 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"Failed to apply persisted app settings: {e}", extra={'emoji_type': 'warning'})
 
+        try:
+            from services.overlay_recipes import ensure_overlay_recipes_migrated
+
+            mig = ensure_overlay_recipes_migrated()
+            if mig.get("migrated"):
+                logger.info(
+                    f"Overlays migrated count={mig.get('recipe_count')} skipped={mig.get('skipped', 0)}",
+                    extra={"emoji_type": "info"},
+                )
+        except Exception as e:
+            logger.warning(f"Overlay recipe migration skipped: {e}", extra={"emoji_type": "warning"})
+
         onboarding_complete = _onboarding_is_complete()
         if not onboarding_complete:
             startup_sync_complete.set()
@@ -640,6 +652,12 @@ app.include_router(messages_router)
 # Poster / thumb grid layout designer
 from routes.poster_layouts import router as poster_layouts_router
 app.include_router(poster_layouts_router)
+
+from routes.real_art import router as real_art_router
+app.include_router(real_art_router)
+
+from routes.overlay_recipes import router as overlay_recipes_router
+app.include_router(overlay_recipes_router)
 
 from routes.whats_new import router as whats_new_router
 app.include_router(whats_new_router)
