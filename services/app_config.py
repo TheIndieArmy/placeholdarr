@@ -717,6 +717,31 @@ SETTINGS_SCHEMA: "OrderedDict[str, dict[str, Any]]" = OrderedDict(
             },
         ),
         (
+            "OVERLAY_METADATA_RECHECK_DAYS",
+            {
+                "section": "Library sync",
+                "label": "Overlay metadata recheck (days)",
+                "description": (
+                    "Controls how long a title's overlay stays valid before it expires and gets a full "
+                    "metadata check on the next overlay sync (scheduled or manual) or Run now on a recipe. "
+                    "This is not its own scheduled task. When something changed, a new overlay is baked; "
+                    "when nothing changed, the clock advances without unnecessary work.\n\n"
+                    "Full and lite Arr sync can flag a title sooner when Radarr or Sonarr updates ratings, "
+                    "genres, posters, and similar overlay fields. Calendar sync updates placeholder Coming "
+                    "Soon dates and countdowns on its own schedule; those art updates do not reset this "
+                    "metadata timer. Overlay sync still runs full checks on the cadence you set here.\n\n"
+                    "Especially helps libraries with titles not routed through Radarr or Sonarr; "
+                    "Placeholdarr does not otherwise track metadata changes for those titles. "
+                    "A lower value checks overlays more often and keeps them more current, but each "
+                    "overlay sync does more work and hits TMDB or player APIs more."
+                ),
+                "type": "int",
+                "min": 1,
+                "max": 90,
+                "restart_required": False,
+            },
+        ),
+        (
             "INCLUDE_SPECIALS",
             {
                 "section": "Library sync",
@@ -2348,6 +2373,8 @@ def _validate_value(key: str, raw_value: Any) -> Any:
         value = _coerce_int(raw_value)
         if "min" in meta and value < int(meta["min"]):
             raise ValueError(f"must be >= {meta['min']}")
+        if "max" in meta and value > int(meta["max"]):
+            raise ValueError(f"must be <= {meta['max']}")
     elif value_type == "url":
         value = _coerce_url(raw_value)
     elif value_type == "path":
@@ -3519,6 +3546,10 @@ def get_settings_payload(session=None) -> dict[str, Any]:
                 entry["nested"] = True
             if meta.get("playback_dest_filter"):
                 entry["playback_dest_filter"] = True
+            if "min" in meta:
+                entry["min"] = int(meta["min"])
+            if "max" in meta:
+                entry["max"] = int(meta["max"])
             if key == "ARR_INSTANCES_JSON":
                 redacted_value, any_saved = _redact_arr_instances_json_for_payload(effective_value)
                 entry["value"] = redacted_value

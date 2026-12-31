@@ -350,7 +350,12 @@ def process_series_add_event(payload: dict[str, Any], instance: str | None = Non
             season_row.is_deleted = False
             session.add(season_row)
 
-        _apply_season_remote_posters(season_rows_by_number, series_entry)
+        _apply_season_remote_posters(
+            season_rows_by_number,
+            series_entry,
+            session=session,
+            series_row=series_row,
+        )
         if filled_art.get("remote_poster"):
             series_row.remote_poster = filled_art["remote_poster"]
         if filled_art.get("remote_fanart"):

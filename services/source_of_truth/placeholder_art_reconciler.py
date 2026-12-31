@@ -931,7 +931,11 @@ def enqueue_art_refresh_for_calendar_date_changes(
         unique.append(pid)
     if not unique:
         return {"ok": True, "placeholder_count": 0, "enqueued": False, "reason": "no_placeholders"}
-    return enqueue_placeholder_art_refresh(unique, session=session)
+    return enqueue_placeholder_art_refresh(
+        unique,
+        session=session,
+        payload_extras={"art_backfill_source": "calendar_date_refresh"},
+    )
 
 
 def adopt_orphaned_calendar_art_jobs(
@@ -1655,6 +1659,12 @@ def _art_refresh_load_work_items(session, ids: list[int], *, art_scope: str) -> 
     return items
 
 
+def _placeholder_art_stamps_metadata_clock(payload: dict[str, Any]) -> bool:
+    """Calendar art updates Coming Soon labels only; do not reset N-day metadata clocks."""
+    src = str(payload.get("art_backfill_source") or "").strip().lower()
+    return not (src.startswith("calendar") or ":calendar" in src)
+
+
 def _art_refresh_release_handler_session(session) -> None:
     """Return the worker pool connection before long HTTP/FS work."""
     try:
@@ -1705,6 +1715,7 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
     from services.task_run_phases import accumulate_art_backfill_counts, empty_art_counts
 
     art_scope = str(payload.get("art_scope") or "all").strip().lower() or "all"
+    stamp_recheck_clock = _placeholder_art_stamps_metadata_clock(payload)
     layout_art = payload.get("layout_art") if isinstance(payload.get("layout_art"), dict) else None
     recipe_token = None
     recipe_id: int | None = None
@@ -1836,7 +1847,11 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
                     from services.placeholder_art_delivery import strip_composited_sidecar_for_released
 
                     strip_composited_sidecar_for_released(folder, media_kind="movie")
-                result = ensure_movie_art(movie, path)
+                result = ensure_movie_art(
+                    movie,
+                    path,
+                    stamp_recheck_clock=stamp_recheck_clock,
+                )
                 pk = _profile_key_for_entity(media_kind="movie", coming_soon=bool(coming_soon))
                 api_deliver_movies.append(
                     (movie, folder, bool(coming_soon), pk, item.get("placeholder"))
@@ -1868,42 +1883,50 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
                 continue
 
             sid = int(series.id)
+            series_folder_abs = os.path.abspath(str(series_folder or "")) if series_folder else ""
+            from services.placeholder_poster_art import (
+                _series_or_season_banner_state,
+                series_art_needs_refresh,
+            )
+
+            _stext, coming_soon_tv, _slabel = _series_or_season_banner_state(
+                None, series=series, season=season
+            )
             if sid not in processed_series:
                 processed_series.add(sid)
-                if write_series_posters is not False:
-                    from services.placeholder_poster_art import _series_or_season_banner_state
-
-                    _stext, coming_soon_tv, _slabel = _series_or_season_banner_state(
-                        None, series=series, season=season
-                    )
-                    series_folder_abs = os.path.abspath(str(series_folder or "")) if series_folder else ""
-                    if series_folder_abs and not coming_soon_tv:
+                series_result = None
+                if write_series_posters is not False and series_folder_abs:
+                    if not coming_soon_tv:
                         from services.placeholder_art_delivery import strip_composited_sidecar_for_released
 
                         strip_composited_sidecar_for_released(series_folder_abs, media_kind="tv")
-                    series_result = ensure_series_art(series, series_folder=series_folder)
+                    if series_art_needs_refresh(series, series_folder=series_folder_abs):
+                        series_result = ensure_series_art(
+                            series,
+                            series_folder=series_folder,
+                            stamp_recheck_clock=stamp_recheck_clock,
+                        )
                     pk_tv = _profile_key_for_entity(media_kind="tv", coming_soon=bool(coming_soon_tv))
+                    api_deliver_series.append(
+                        (series, series_folder_abs, bool(coming_soon_tv), pk_tv, item.get("placeholder"))
+                    )
+                if series_result is not None and series_result.wrote_any:
+                    wrote += 1
+                    stitle = str(getattr(series, "title", "") or "").strip() or str(series_folder or "")
+                    logger.debug(
+                        f'Placeholder art bake: series "{stitle}" posters wrote folder={series_folder!r} '
+                        f"recipe_id={recipe_id if recipe_id is not None else '-'}",
+                        extra={"emoji_type": "debug"},
+                    )
+                    rewritten_series.append(series)
+                    for k, v in series_result.art_counts.items():
+                        batch_counts[k] = int(batch_counts.get(k, 0)) + int(v)
                     if series_folder_abs:
-                        api_deliver_series.append(
-                            (series, series_folder_abs, bool(coming_soon_tv), pk_tv, item.get("placeholder"))
-                        )
-                    if series_result.wrote_any:
-                        wrote += 1
-                        stitle = str(getattr(series, "title", "") or "").strip() or str(series_folder or "")
-                        logger.debug(
-                            f'Placeholder art bake: series "{stitle}" posters wrote folder={series_folder!r} '
-                            f"recipe_id={recipe_id if recipe_id is not None else '-'}",
-                            extra={"emoji_type": "debug"},
-                        )
-                        rewritten_series.append(series)
-                        for k, v in series_result.art_counts.items():
-                            batch_counts[k] = int(batch_counts.get(k, 0)) + int(v)
-                        if series_folder_abs:
-                            refresh_paths.add(series_folder_abs)
-                        from services.placeholder_art_delivery import sidecar_refresh_needed
+                        refresh_paths.add(series_folder_abs)
+                    from services.placeholder_art_delivery import sidecar_refresh_needed
 
-                        if sidecar_refresh_needed(bool(coming_soon_tv)):
-                            sidecar_refresh_series.append(series)
+                    if sidecar_refresh_needed(bool(coming_soon_tv)):
+                        sidecar_refresh_series.append(series)
 
             if not episode or not season or not path:
                 continue
@@ -1912,7 +1935,13 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
             if write_episode_stills is None and not item.get("write_episode_still"):
                 continue
 
-            still_result = ensure_episode_still_art(episode, season, series, path)
+            still_result = ensure_episode_still_art(
+                episode,
+                season,
+                series,
+                path,
+                stamp_recheck_clock=stamp_recheck_clock,
+            )
             if still_result.wrote_any:
                 wrote += 1
                 for k, v in still_result.art_counts.items():

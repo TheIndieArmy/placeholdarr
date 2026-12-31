@@ -648,6 +648,9 @@ export interface SettingsField {
   nested?: boolean;
   /** When true, Settings/Play render destination multi-select instead of freeform chips. */
   playback_dest_filter?: boolean;
+  /** Inclusive bounds for `type: "int"` fields (enforced on save and in the UI). */
+  min?: number;
+  max?: number;
 }
 
 export interface SettingsSection {

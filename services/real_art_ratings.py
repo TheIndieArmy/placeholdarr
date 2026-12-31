@@ -82,12 +82,15 @@ def _arr_endpoint_for_item(item: ServerLibraryItem) -> tuple[str, str]:
 def _fetch_arr_lookup_ratings(
     item: ServerLibraryItem,
     row: RealMediaMetadataCache | None,
+    *,
+    force_refresh: bool = False,
 ) -> dict[str, float]:
     """Radarr/Sonarr metadata lookup (title need not be in the library)."""
     cache_key = _lookup_cache_key(item, row)
-    cached = _cache_get(cache_key)
-    if cached is not None:
-        return cached
+    if not force_refresh:
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            return cached
 
     url, api_key = _arr_endpoint_for_item(item)
     if not url or not api_key:
@@ -173,10 +176,11 @@ def _fetch_missing_ratings(
     *,
     item: ServerLibraryItem,
     row: RealMediaMetadataCache | None,
+    force_refresh: bool = False,
 ) -> dict[str, float]:
     if not missing:
         return {}
-    arr_all = _fetch_arr_lookup_ratings(item, row)
+    arr_all = _fetch_arr_lookup_ratings(item, row, force_refresh=force_refresh)
     if not arr_all:
         return {}
     return {src: val for src, val in arr_all.items() if src in missing and val > 0}
@@ -189,6 +193,7 @@ def ensure_metadata_ratings_for_profile(
     *,
     profile_key: str,
     metadata_json: dict[str, Any] | None,
+    force_refresh: bool = False,
 ) -> dict[str, Any]:
     """Merge profile-required ratings from Arr lookup into metadata (server fields applied at compose)."""
     meta = dict(metadata_json or {})
@@ -201,7 +206,7 @@ def ensure_metadata_ratings_for_profile(
     missing = _sources_still_needed(needed, item=item, meta_json=meta)
     if not missing:
         return meta
-    fetched = _fetch_missing_ratings(missing, item=item, row=row)
+    fetched = _fetch_missing_ratings(missing, item=item, row=row, force_refresh=force_refresh)
     if not fetched:
         return meta
     ext = dict(meta.get("external_ratings") or {})

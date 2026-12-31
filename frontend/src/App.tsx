@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type FocusEventHandler,
   type FormEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
@@ -535,6 +536,50 @@ function tmdbApiKeyConfiguredFromSettings(
 
 function settingsFieldIsNested(field: SettingsField): boolean {
   return Boolean(field.nested);
+}
+
+/** `min` / `max` / blur clamp for integer settings fields. */
+function settingsIntInputProps(
+  field: SettingsField,
+  onValueChange: (key: string, value: unknown) => void,
+): { min?: number; max?: number; step: number; onBlur: FocusEventHandler<HTMLInputElement> } | Record<string, never> {
+  if (field.type !== "int") {
+    return {};
+  }
+  const props: {
+    min?: number;
+    max?: number;
+    step: number;
+    onBlur: FocusEventHandler<HTMLInputElement>;
+  } = { step: 1, onBlur: () => {} };
+  if (typeof field.min === "number") {
+    props.min = field.min;
+  }
+  if (typeof field.max === "number") {
+    props.max = field.max;
+  }
+  props.onBlur = (e) => {
+    const raw = e.target.value.trim();
+    if (raw === "") {
+      return;
+    }
+    const n = Number(raw);
+    if (!Number.isFinite(n)) {
+      return;
+    }
+    let v = n;
+    if (typeof field.min === "number" && v < field.min) {
+      v = field.min;
+    }
+    if (typeof field.max === "number" && v > field.max) {
+      v = field.max;
+    }
+    const next = String(v);
+    if (next !== raw) {
+      onValueChange(field.key, next);
+    }
+  };
+  return props;
 }
 
 /** Virtual settings sections backed by their own API endpoint, not `/api/settings/current`. */
@@ -7488,6 +7533,7 @@ function LibraryPathsForm(props: {
         placeholder={ph}
         disabled={opts?.disabled}
         onChange={(e) => props.onValueChange(field.key, e.target.value)}
+        {...settingsIntInputProps(field, props.onValueChange)}
       />
     );
   }
@@ -7645,6 +7691,7 @@ function LibraryPathsForm(props: {
               value={String(value ?? "")}
               placeholder={field.secret && field.has_saved_value ? "Saved value retained unless overwritten" : `Enter ${field.label.toLowerCase()}...`}
               onChange={(e) => props.onValueChange(field.key, e.target.value)}
+              {...settingsIntInputProps(field, props.onValueChange)}
             />
             {testTarget && props.runTest && (
               <button type="button" onClick={() => props.runTest!(field)}
@@ -10888,6 +10935,7 @@ const LIBRARY_SYNC_SCHEDULE_KEYS = [
   "CALENDAR_SYNC_SCHEDULE",
   "COLLECTIONS_SYNC_SCHEDULE",
   "OVERLAYS_SYNC_SCHEDULE",
+  "OVERLAY_METADATA_RECHECK_DAYS",
 ] as const;
 
 const LIBRARY_SYNC_PLACEHOLDER_RULE_KEYS = [
@@ -11582,7 +11630,17 @@ function SettingsPanel(props: {
               ) : field.key === "ENABLE_COMING_SOON_COUNTDOWN" ? (
                 <ComingSoonCountdownDescription spacing="settings" />
               ) : field.description && !isPlexSectionIdField(field.key) && !isPosterLanguageFieldKey(field.key) ? (
-                <p className="ui-field-description mt-1">{field.description}</p>
+                field.description.includes("\n\n") ? (
+                  <div className="mt-1 space-y-3">
+                    {field.description.split("\n\n").map((para, i) => (
+                      <p key={`${field.key}-desc-${i}`} className="ui-field-description">
+                        {para}
+                      </p>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="ui-field-description mt-1">{field.description}</p>
+                )
               ) : null)}
           </div>
         </div>
@@ -11667,6 +11725,7 @@ function SettingsPanel(props: {
               value={String(value ?? "")}
               placeholder={field.secret && field.has_saved_value ? "Saved value retained unless overwritten" : `Enter ${field.label.toLowerCase()}...`}
               onChange={e => handleSettingsValueChange(field.key, e.target.value)}
+              {...settingsIntInputProps(field, handleSettingsValueChange)}
             />
             {testTarget && (
               <button type="button" onClick={() => runTest(field)}
@@ -14958,6 +15017,7 @@ function MediaServerConfigModal(props: {
                           : `Enter ${field.label.toLowerCase()}...`
                       }
                       onChange={(e) => props.onFieldChange(field.key, e.target.value)}
+                      {...settingsIntInputProps(field, props.onFieldChange)}
                     />
                   )}
                 </div>
@@ -15689,6 +15749,7 @@ function OnboardingWizard(props: {
               value={String(displayValue ?? "")}
               placeholder={field.secret && field.has_saved_value ? "Saved value retained unless overwritten" : `Enter ${field.label.toLowerCase()}...`}
               onChange={(e) => handleWizardValueChange(field.key, e.target.value)}
+              {...settingsIntInputProps(field, handleWizardValueChange)}
             />
             {testTarget && (
               <button type="button" onClick={() => runTest(field)}

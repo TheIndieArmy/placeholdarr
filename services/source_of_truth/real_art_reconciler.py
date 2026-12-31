@@ -106,6 +106,7 @@ def _metadata_json_for_server_compose(
     entity_type: str,
     profile_key: str | None = None,
     metadata_json: dict[str, Any] | None = None,
+    force_refresh: bool = False,
 ) -> dict[str, Any]:
     meta_json = dict(metadata_json or {})
     if meta_row and isinstance(meta_row.metadata_json, dict):
@@ -121,6 +122,7 @@ def _metadata_json_for_server_compose(
         meta_row,
         profile_key=pk,
         metadata_json=meta_json,
+        force_refresh=force_refresh,
     )
 
 
@@ -134,6 +136,7 @@ class _PlayerFirstComposeResult:
     item: Any
     parent_show_item: Any
     skip_reason: str | None
+    metadata_refresh_ok: bool = True
 
 
 def _compose_player_first_overlay(
@@ -158,6 +161,7 @@ def _compose_player_first_overlay(
     episodes_with_files: list[Any] | None = None,
     recipe_id: int | None = None,
     overwrite_manual: bool | None = None,
+    metadata_force_refresh: bool = False,
 ) -> _PlayerFirstComposeResult:
     """Resolve media-server primary art (TMDB fallback), then preview overlay JPEG."""
     rk = str(rating_key or "").strip()
@@ -174,7 +178,7 @@ def _compose_player_first_overlay(
     )
     if item is None:
         return _PlayerFirstComposeResult(
-            None, "", "", "", None, None, None, "server_item_metadata_unavailable"
+            None, "", "", "", None, None, None, "server_item_metadata_unavailable", False
         )
     if et == "season" and season_number is not None:
         item.season_number = int(season_number)
@@ -196,7 +200,7 @@ def _compose_player_first_overlay(
         overwrite_manual=overwrite_manual,
     )
     if block:
-        return _PlayerFirstComposeResult(None, "", "", "", None, item, parent_show_item, block)
+        return _PlayerFirstComposeResult(None, "", "", "", None, item, parent_show_item, block, False)
     prior_backup = str(state.original_backup_path or "") if state else ""
     overlay_sha = str(state.uploaded_jpeg_sha256 or "").strip() if state else ""
     source_url, backup_path = resolve_non_arr_source_art(
@@ -211,13 +215,20 @@ def _compose_player_first_overlay(
     )
     if not source_url:
         return _PlayerFirstComposeResult(
-            None, "", "", "", backup_path, item, parent_show_item, "no_poster_art_source"
+            None, "", "", "", backup_path, item, parent_show_item, "no_poster_art_source", False
         )
     meta_source_item = parent_show_item if et == "season" and parent_show_item is not None else item
     enrich_item = parent_show_item if et == "season" and parent_show_item is not None else item
+    fetch_meta = (not fingerprint_only) or bool(metadata_force_refresh)
+    refresh_outcome: list[str] = []
     meta_row = get_or_fetch_metadata_row(
-        session, meta_source_item, fetch_if_missing=not fingerprint_only
+        session,
+        meta_source_item,
+        fetch_if_missing=fetch_meta,
+        force_refresh=bool(metadata_force_refresh),
+        refresh_outcome=refresh_outcome,
     )
+    metadata_refresh_ok = (not metadata_force_refresh) or ("ok" in refresh_outcome)
     meta_json = _metadata_json_for_server_compose(
         session,
         item=enrich_item,
@@ -225,6 +236,7 @@ def _compose_player_first_overlay(
         entity_type=et,
         profile_key=profile_key,
         metadata_json=dict(show_meta_json or {}),
+        force_refresh=bool(metadata_force_refresh),
     )
     display_title = show_title or title or str(item.title or "")
     profile_override = None
@@ -257,13 +269,31 @@ def _compose_player_first_overlay(
     )
     if not str(src or "").strip():
         return _PlayerFirstComposeResult(
-            None, pk, src, fp, backup_path, item, parent_show_item, "compose_failed_no_poster_art"
+            None,
+            pk,
+            src,
+            fp,
+            backup_path,
+            item,
+            parent_show_item,
+            "compose_failed_no_poster_art",
+            metadata_refresh_ok,
         )
     if not fingerprint_only and jpeg is None:
         return _PlayerFirstComposeResult(
-            None, pk, src, fp, backup_path, item, parent_show_item, "compose_failed_no_poster_art"
+            None,
+            pk,
+            src,
+            fp,
+            backup_path,
+            item,
+            parent_show_item,
+            "compose_failed_no_poster_art",
+            metadata_refresh_ok,
         )
-    return _PlayerFirstComposeResult(jpeg, pk, src, fp, backup_path, item, parent_show_item, None)
+    return _PlayerFirstComposeResult(
+        jpeg, pk, src, fp, backup_path, item, parent_show_item, None, metadata_refresh_ok
+    )
 
 
 def _target_dict(
@@ -888,6 +918,32 @@ def _unchanged_real_art_state(
     return bool(digest) and str(state.uploaded_jpeg_sha256 or "") == digest
 
 
+def _slide_unchanged_metadata_recheck(
+    session,
+    *,
+    state: RealMediaArtState | None,
+    entity: Any | None,
+    fingerprint_only: bool,
+    metadata_force_refresh: bool,
+    metadata_refresh_ok: bool,
+    skip_reason: str | None,
+) -> bool:
+    from services.overlay_metadata_recheck import real_art_state_needs_metadata_recheck, slide_real_art_content_checked
+
+    if not metadata_force_refresh:
+        return False
+    if not metadata_refresh_ok:
+        return False
+    if skip_reason:
+        return False
+    if state is None:
+        return False
+    if not real_art_state_needs_metadata_recheck(state, entity=entity):
+        return False
+    slide_real_art_content_checked(session, state, entity=entity)
+    return True
+
+
 def _is_configured_placeholder_library(server_type: str, section_id: int | str) -> bool:
     st = normalize_server_type(server_type)
     configured = all_placeholder_library_ids(st)
@@ -957,6 +1013,10 @@ def _decide_movie_target(
     if not getattr(movie, "has_file", False) and scope != REAL_POSTER_SCOPE_FULL_LIBRARY:
         return None, "arr_no_file_on_disk"
     guid_keys = list(hit.get("guid_keys") or [])
+    state_pre = _lookup_state(session, server_type=server_type, section_id=section_id, rating_key=rk)
+    from services.overlay_metadata_recheck import real_art_state_needs_metadata_recheck
+
+    metadata_force_refresh = real_art_state_needs_metadata_recheck(state_pre, entity=movie)
     composed = _compose_player_first_overlay(
         session,
         server_type=server_type,
@@ -969,6 +1029,7 @@ def _decide_movie_target(
         arr_movie=movie,
         recipe_id=recipe_id,
         overwrite_manual=overwrite_manual,
+        metadata_force_refresh=metadata_force_refresh,
     )
     if composed.skip_reason:
         return None, composed.skip_reason
@@ -979,6 +1040,16 @@ def _decide_movie_target(
         jpeg=composed.jpeg,
         fingerprint_only=fingerprint_only,
     ):
+        if _slide_unchanged_metadata_recheck(
+            session,
+            state=state,
+            entity=movie,
+            fingerprint_only=fingerprint_only,
+            metadata_force_refresh=metadata_force_refresh,
+            metadata_refresh_ok=composed.metadata_refresh_ok,
+            skip_reason=None,
+        ):
+            return None, "unchanged_fingerprint_recheck_slid"
         return None, "unchanged_fingerprint" if fingerprint_only else "unchanged_fingerprint_and_jpeg"
     pk = composed.profile_key
     if parse_profile_variant(pk) not in variants:
@@ -1031,6 +1102,10 @@ def _decide_series_target(
         return None, "arr_no_episode_files"
     eps = _series_episodes_with_files(session, int(series.id))
     guid_keys = list(hit.get("guid_keys") or [])
+    state_pre = _lookup_state(session, server_type=server_type, section_id=section_id, rating_key=rk)
+    from services.overlay_metadata_recheck import real_art_state_needs_metadata_recheck
+
+    metadata_force_refresh = real_art_state_needs_metadata_recheck(state_pre, entity=series)
     composed = _compose_player_first_overlay(
         session,
         server_type=server_type,
@@ -1044,6 +1119,7 @@ def _decide_series_target(
         episodes_with_files=eps,
         recipe_id=recipe_id,
         overwrite_manual=overwrite_manual,
+        metadata_force_refresh=metadata_force_refresh,
     )
     if composed.skip_reason:
         return None, composed.skip_reason
@@ -1054,6 +1130,16 @@ def _decide_series_target(
         jpeg=composed.jpeg,
         fingerprint_only=fingerprint_only,
     ):
+        if _slide_unchanged_metadata_recheck(
+            session,
+            state=state,
+            entity=series,
+            fingerprint_only=fingerprint_only,
+            metadata_force_refresh=metadata_force_refresh,
+            metadata_refresh_ok=composed.metadata_refresh_ok,
+            skip_reason=None,
+        ):
+            return None, "unchanged_fingerprint_recheck_slid"
         return None, "unchanged_fingerprint" if fingerprint_only else "unchanged_fingerprint_and_jpeg"
     pk = composed.profile_key
     if parse_profile_variant(pk) not in variants:
@@ -1099,6 +1185,10 @@ def _decide_server_library_target(
     if _server_item_blocked_as_placeholder(hit, placeholder_path_keys=placeholder_path_keys or frozenset()):
         return None, "placeholder_item_blocked"
     rk = str(hit.get("rating_key") or "")
+    state_pre = _lookup_state(session, server_type=server_type, section_id=section_id, rating_key=rk)
+    from services.overlay_metadata_recheck import real_art_state_needs_metadata_recheck
+
+    metadata_force_refresh = real_art_state_needs_metadata_recheck(state_pre, entity=None)
     composed = _compose_player_first_overlay(
         session,
         server_type=server_type,
@@ -1110,6 +1200,7 @@ def _decide_server_library_target(
         fingerprint_only=fingerprint_only,
         recipe_id=recipe_id,
         overwrite_manual=overwrite_manual,
+        metadata_force_refresh=metadata_force_refresh,
     )
     if composed.skip_reason:
         return None, composed.skip_reason
@@ -1120,6 +1211,16 @@ def _decide_server_library_target(
         jpeg=composed.jpeg,
         fingerprint_only=fingerprint_only,
     ):
+        if _slide_unchanged_metadata_recheck(
+            session,
+            state=state,
+            entity=None,
+            fingerprint_only=fingerprint_only,
+            metadata_force_refresh=metadata_force_refresh,
+            metadata_refresh_ok=composed.metadata_refresh_ok,
+            skip_reason=None,
+        ):
+            return None, "unchanged_fingerprint_recheck_slid"
         return None, "unchanged_fingerprint" if fingerprint_only else "unchanged_fingerprint_and_jpeg"
     pk = composed.profile_key
     if parse_profile_variant(pk) not in variants:
@@ -1415,6 +1516,12 @@ def _decide_server_season_target(
     del tmdb_id  # season art resolved from player item; catalog used only as fallback inside resolve
     if _is_configured_placeholder_library(server_type, section_id):
         return None, "placeholder_section_blocked"
+    state_pre = _lookup_state(
+        session, server_type=server_type, section_id=section_id, rating_key=season_rating_key
+    )
+    from services.overlay_metadata_recheck import real_art_state_needs_metadata_recheck
+
+    metadata_force_refresh = real_art_state_needs_metadata_recheck(state_pre, entity=arr_series)
     composed = _compose_player_first_overlay(
         session,
         server_type=server_type,
@@ -1434,6 +1541,7 @@ def _decide_server_season_target(
         episodes_with_files=episodes_with_files,
         recipe_id=recipe_id,
         overwrite_manual=overwrite_manual,
+        metadata_force_refresh=metadata_force_refresh,
     )
     if composed.skip_reason:
         if composed.skip_reason == "server_item_metadata_unavailable":
@@ -1448,6 +1556,16 @@ def _decide_server_season_target(
         jpeg=composed.jpeg,
         fingerprint_only=fingerprint_only,
     ):
+        if _slide_unchanged_metadata_recheck(
+            session,
+            state=state,
+            entity=arr_series,
+            fingerprint_only=fingerprint_only,
+            metadata_force_refresh=metadata_force_refresh,
+            metadata_refresh_ok=composed.metadata_refresh_ok,
+            skip_reason=None,
+        ):
+            return None, "unchanged_fingerprint_recheck_slid"
         return None, "unchanged_fingerprint" if fingerprint_only else "unchanged_fingerprint_and_jpeg"
     pk = composed.profile_key
     if parse_profile_variant(pk) not in variants:
@@ -1759,6 +1877,47 @@ def _section_title_for_id(server_type: str, section_id: int | str) -> str:
     return f"section_{sid_key}"
 
 
+def _seen_rating_keys_from_index(index: dict[str, dict[str, Any]]) -> set[str]:
+    seen: set[str] = set()
+    for meta in (index or {}).values():
+        if not isinstance(meta, dict):
+            continue
+        rk = str(meta.get("rating_key") or "").strip()
+        if rk:
+            seen.add(rk)
+    return seen
+
+
+def _maybe_prune_orphan_real_art_after_section(
+    session,
+    *,
+    server_type: str,
+    section_id: int | str,
+    index: dict[str, dict[str, Any]],
+    seen_extra: set[str] | None,
+    section_complete: bool,
+    collect_stats: dict[str, int] | None,
+) -> None:
+    if not section_complete:
+        return
+    seen = _seen_rating_keys_from_index(index)
+    if seen_extra:
+        seen |= {str(k).strip() for k in seen_extra if str(k).strip()}
+    from services.source_of_truth.real_art_orphan_cleanup import (
+        prune_orphaned_real_art_for_section,
+        prune_stale_real_metadata_cache,
+    )
+
+    prune_orphaned_real_art_for_section(
+        session,
+        server_type=server_type,
+        section_id=section_id,
+        seen_rating_keys=seen,
+        collect_stats=collect_stats,
+    )
+    prune_stale_real_metadata_cache(session, collect_stats=collect_stats)
+
+
 def collect_real_art_targets(
     session,
     *,
@@ -1805,6 +1964,7 @@ def collect_real_art_targets(
         jobs_created = [0]
     stream_batches = bool(stream_batches or on_batch is not None)
     stream_batch_tracker = _StreamBatchTracker() if stream_batches else None
+    section_complete = not movie_ids and not series_ids
 
     for lib in libraries:
         server_type = str(lib.get("server_type") or "plex")
@@ -1843,6 +2003,15 @@ def collect_real_art_targets(
                 series_ids=series_ids,
                 stream_batch_tracker=stream_batch_tracker,
                 placeholder_path_keys=placeholder_path_keys,
+            )
+            _maybe_prune_orphan_real_art_after_section(
+                session,
+                server_type=server_type,
+                section_id=sid,
+                index=index,
+                seen_extra=None,
+                section_complete=section_complete,
+                collect_stats=collect_stats,
             )
             continue
         queued_rks: set[str] = set()
@@ -2056,6 +2225,15 @@ def collect_real_art_targets(
             f"Real art scan done: section={sid} ({section_title}) queued={len(queued_rks)} "
             f"of provider_index={len(index)} scope=arr_catalog",
             extra={"emoji_type": "refresh"},
+        )
+        _maybe_prune_orphan_real_art_after_section(
+            session,
+            server_type=server_type,
+            section_id=sid,
+            index=index,
+            seen_extra=queued_rks,
+            section_complete=section_complete,
+            collect_stats=collect_stats,
         )
     if stream_batches and pending_batch:
         _flush_real_art_target_batch(
@@ -2451,6 +2629,11 @@ def _apply_target(session, target: dict[str, Any]) -> str:
         last_error=None,
         original_backup_path=backup_path,
     )
+    applied_state = _lookup_state(session, server_type=server_type, section_id=sid, rating_key=rk)
+    if applied_state is not None:
+        from services.overlay_metadata_recheck import stamp_real_art_content_checked_on_apply
+
+        stamp_real_art_content_checked_on_apply(session, applied_state)
     return "applied"
 
 

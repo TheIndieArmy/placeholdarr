@@ -597,6 +597,30 @@ def _output_entry(meta: dict | None, meta_key: str, *, legacy_source_url: str = 
     return entry
 
 
+def _write_meta_preserve_entry(
+    meta_path: str,
+    *,
+    meta_key: str,
+    entry: dict[str, Any],
+    meta: dict[str, Any] | None = None,
+) -> None:
+    """Rewrite sidecar JSON keeping folder-level keys; used for rolling recheck slides."""
+    from services.placeholders import _apply_dir_chain_permissions, _ensure_open_permissions
+
+    existing = dict(meta) if isinstance(meta, dict) else (_read_meta(meta_path) or {})
+    outputs = _normalize_outputs_map(existing.get("outputs"))
+    outputs[meta_key] = dict(entry)
+    payload = dict(existing)
+    payload["outputs"] = outputs
+    parent = os.path.dirname(meta_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    _apply_dir_chain_permissions(meta_path)
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, separators=(",", ":"))
+    _ensure_open_permissions(meta_path)
+
+
 def _write_meta(
     meta_path: str,
     *,
@@ -609,9 +633,12 @@ def _write_meta(
     grayscale: bool | None = None,
     profile_key: str | None = None,
     preferred_source_url: str | None = None,
+    layout_tokens: dict | None = None,
+    stamp_recheck_clock: bool = True,
 ) -> None:
     existing = _read_meta(meta_path) or {}
     outputs = _normalize_outputs_map(existing.get("outputs"))
+    prior_entry = outputs.get(meta_key) if isinstance(outputs.get(meta_key), dict) else None
     entry_layers = _layers_stamp_from_settings(grayscale=grayscale, profile_key=profile_key)
     entry: dict[str, Any] = {
         "file": output_basename,
@@ -626,6 +653,18 @@ def _write_meta(
     desired_text = _effective_overlay_text(mode, overlay_text)
     if desired_text:
         entry["overlay_text"] = desired_text
+    if mode not in {"off"} and layout_tokens:
+        from services.overlay_metadata_recheck import compute_placeholder_tokens_hash
+
+        entry["tokens_hash"] = compute_placeholder_tokens_hash(layout_tokens)
+        if stamp_recheck_clock:
+            from datetime import datetime, timezone
+
+            entry["checked_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        else:
+            prior_checked = str((prior_entry or {}).get("checked_at") or "").strip()
+            if prior_checked:
+                entry["checked_at"] = prior_checked
     outputs[meta_key] = entry
     # Folder-level layer keys remain for humans / older readers; skip/regen uses
     # per-output ``layers`` so a sibling write cannot mark unwritten files current.
@@ -663,6 +702,9 @@ def _needs_regenerate(
     grayscale: bool | None = None,
     profile_key: str | None = None,
     art_ctx=None,
+    rolling_entity: Any = None,
+    rolling_tokens: dict | None = None,
+    rolling_session=None,
 ) -> bool:
     source_url = _normalize_art_url(source_url)
     if not source_url:
@@ -710,6 +752,23 @@ def _needs_regenerate(
     desired_text = _effective_overlay_text(mode, overlay_text)
     stored_text = str(entry.get("overlay_text") or "").strip()
     if _overlay_text_mismatch(stored_text, desired_text, mode=str(mode or "")):
+        return True
+    if rolling_entity is not None or rolling_tokens is not None:
+        from services.overlay_metadata_recheck import rolling_placeholder_sidecar_needs_regenerate
+
+        rolling = rolling_placeholder_sidecar_needs_regenerate(
+            entry=entry if isinstance(entry, dict) else None,
+            meta_path=meta_path,
+            meta_key=meta_key,
+            tokens=rolling_tokens,
+            entity=rolling_entity,
+            session=rolling_session,
+        )
+        if rolling is True:
+            return True
+        if rolling is False:
+            return False
+    if rolling_entity is not None and bool(getattr(rolling_entity, "overlay_recheck_due", False)):
         return True
     return False
 
@@ -844,6 +903,7 @@ def _attempt_write_art_file(
     grayscale: bool | None = None,
     profile_key: str | None = None,
     preferred_source_url: str | None = None,
+    stamp_recheck_clock: bool = True,
 ) -> bool:
     """Download/composite ``source_url`` and write meta. Returns True on successful write."""
     url = _normalize_art_url(source_url)
@@ -881,6 +941,8 @@ def _attempt_write_art_file(
         grayscale=grayscale,
         profile_key=profile_key,
         preferred_source_url=preferred_source_url,
+        layout_tokens=layout_tokens,
+        stamp_recheck_clock=stamp_recheck_clock,
     )
     artifacts = [output_path, meta_path]
     if meta_key == "series_poster":
@@ -972,6 +1034,9 @@ def _candidates_art_needs_refresh(
     grayscale: bool | None,
     profile_key: str | None,
     art_ctx=None,
+    rolling_entity: Any = None,
+    rolling_tokens: dict | None = None,
+    rolling_session=None,
 ) -> bool:
     """True when a candidate write would change on-disk art (#226)."""
     if not candidates:
@@ -984,6 +1049,9 @@ def _candidates_art_needs_refresh(
         grayscale=grayscale,
         profile_key=profile_key,
         art_ctx=art_ctx,
+        rolling_entity=rolling_entity,
+        rolling_tokens=rolling_tokens,
+        rolling_session=rolling_session,
     )
     if not _is_valid_art_file(output_path, art_ctx=art_ctx):
         return True
@@ -1032,6 +1100,7 @@ def _write_art_from_candidates(
     grayscale: bool | None = None,
     profile_key: str | None = None,
     log_label: str = "Poster",
+    stamp_recheck_clock: bool = True,
 ) -> tuple[bool, str]:
     """Try candidates in order; return (wrote, source_kind). Remembers preferred URL (#226)."""
     if not candidates:
@@ -1073,6 +1142,7 @@ def _write_art_from_candidates(
                     grayscale=grayscale,
                     profile_key=profile_key,
                     preferred_source_url=remember_preferred,
+                    stamp_recheck_clock=stamp_recheck_clock,
                 )
             return False, kind
         remember_preferred = preferred_url if kind != candidates[0][1] else None
@@ -1091,6 +1161,7 @@ def _write_art_from_candidates(
             grayscale=grayscale,
             profile_key=profile_key,
             preferred_source_url=remember_preferred,
+            stamp_recheck_clock=stamp_recheck_clock,
         ):
             if kind != candidates[0][1]:
                 logger.info(
@@ -1261,6 +1332,8 @@ def movie_art_needs_refresh(movie: Any, media_path: str, *, art_ctx=None) -> boo
         grayscale=layout_kw.get("grayscale"),
         profile_key=layout_kw.get("profile_key"),
         art_ctx=art_ctx,
+        rolling_entity=movie,
+        rolling_tokens=layout_kw.get("layout_tokens"),
     )
 
 
@@ -1298,6 +1371,8 @@ def season_art_needs_refresh(season: Any, series: Any, series_folder: str, *, ar
         grayscale=layout_kw.get("grayscale"),
         profile_key=layout_kw.get("profile_key"),
         art_ctx=art_ctx,
+        rolling_entity=series,
+        rolling_tokens=layout_kw.get("layout_tokens"),
     )
 
 
@@ -1338,6 +1413,8 @@ def series_art_needs_refresh(
         grayscale=layout_kw.get("grayscale"),
         profile_key=layout_kw.get("profile_key"),
         art_ctx=art_ctx,
+        rolling_entity=series,
+        rolling_tokens=layout_kw.get("layout_tokens"),
     ):
         return True
 
@@ -1367,6 +1444,7 @@ def episode_still_art_needs_refresh(
     media_path: str,
     *,
     art_ctx=None,
+    rolling_session=None,
 ) -> bool:
     """True when ``ensure_episode_still_art`` would rewrite the episode thumb.
 
@@ -1399,10 +1477,19 @@ def episode_still_art_needs_refresh(
         grayscale=layout_kw.get("grayscale"),
         profile_key=layout_kw.get("profile_key"),
         art_ctx=art_ctx,
+        rolling_entity=series,
+        rolling_tokens=layout_kw.get("layout_tokens"),
+        rolling_session=rolling_session,
     )
 
 
-def ensure_movie_art(movie: Any, media_path: str) -> ArtResult:
+def ensure_movie_art(
+    movie: Any,
+    media_path: str,
+    *,
+    rolling_session=None,
+    stamp_recheck_clock: bool = True,
+) -> ArtResult:
     """Write movie poster.jpg (overlay or raw).
 
     Tries remote poster, then fanart, local file, then branded art when downloads
@@ -1431,6 +1518,9 @@ def ensure_movie_art(movie: Any, media_path: str) -> ArtResult:
         overlay_text=overlay_text,
         grayscale=layout_kw.get("grayscale"),
         profile_key=layout_kw.get("profile_key"),
+        rolling_entity=movie,
+        rolling_tokens=layout_kw.get("layout_tokens"),
+        rolling_session=rolling_session,
     ):
         ensure_library_grid_poster_for_movie(movie, media_path)
         return result
@@ -1448,6 +1538,7 @@ def ensure_movie_art(movie: Any, media_path: str) -> ArtResult:
         grayscale=layout_kw.get("grayscale"),
         profile_key=layout_kw.get("profile_key"),
         log_label="Movie poster",
+        stamp_recheck_clock=stamp_recheck_clock,
     )
     if wrote:
         result.local_art.poster = POSTER_JPEG
@@ -1457,6 +1548,10 @@ def ensure_movie_art(movie: Any, media_path: str) -> ArtResult:
     ensure_library_grid_poster_for_movie(movie, media_path)
     if result.wrote_any:
         _note_local_poster_changed("movie", movie)
+        if stamp_recheck_clock:
+            from services.overlay_metadata_recheck import clear_entity_overlay_recheck_durable
+
+            clear_entity_overlay_recheck_durable(movie)
     return result
 
 
@@ -1568,7 +1663,14 @@ def _copy_series_poster_to_season(
     return True
 
 
-def ensure_season_art(season: Any, series: Any, series_folder: str) -> ArtResult:
+def ensure_season_art(
+    season: Any,
+    series: Any,
+    series_folder: str,
+    *,
+    rolling_session=None,
+    stamp_recheck_clock: bool = True,
+) -> ArtResult:
     """Write seasonNN-poster.jpg at the series root.
 
     On download failure (for example HTTP 403), tries series poster, fanart, local
@@ -1607,6 +1709,9 @@ def ensure_season_art(season: Any, series: Any, series_folder: str) -> ArtResult
         overlay_text=overlay_text,
         grayscale=layout_kw.get("grayscale"),
         profile_key=layout_kw.get("profile_key"),
+        rolling_entity=series,
+        rolling_tokens=layout_kw.get("layout_tokens"),
+        rolling_session=rolling_session,
     ):
         return result
     wrote, _kind = _write_art_from_candidates(
@@ -1623,11 +1728,16 @@ def ensure_season_art(season: Any, series: Any, series_folder: str) -> ArtResult
         grayscale=layout_kw.get("grayscale"),
         profile_key=layout_kw.get("profile_key"),
         log_label="Season poster",
+        stamp_recheck_clock=stamp_recheck_clock,
     )
     if wrote:
         result.local_art.poster = filename
         result.wrote_any = True
         result.art_counts["season"] = 1
+        if stamp_recheck_clock:
+            from services.overlay_metadata_recheck import clear_entity_overlay_recheck_durable
+
+            clear_entity_overlay_recheck_durable(series)
     return result
 
 
@@ -1635,6 +1745,9 @@ def ensure_series_art(
     series: Any,
     series_folder: str | None = None,
     seasons: list[Any] | None = None,
+    *,
+    rolling_session=None,
+    stamp_recheck_clock: bool = True,
 ) -> ArtResult:
     """Write series poster/folder.jpg and all season posters for a show.
 
@@ -1669,6 +1782,9 @@ def ensure_series_art(
         overlay_text=overlay_text,
         grayscale=layout_kw.get("grayscale"),
         profile_key=layout_kw.get("profile_key"),
+        rolling_entity=series,
+        rolling_tokens=layout_kw.get("layout_tokens"),
+        rolling_session=rolling_session,
     ):
         wrote, _kind = _write_art_from_candidates(
             out_path,
@@ -1684,6 +1800,7 @@ def ensure_series_art(
             grayscale=layout_kw.get("grayscale"),
             profile_key=layout_kw.get("profile_key"),
             log_label="Series poster",
+            stamp_recheck_clock=stamp_recheck_clock,
         )
         if wrote:
             result.local_art.poster = POSTER_JPEG
@@ -1755,7 +1872,13 @@ def ensure_series_art(
                 profile_key=layout_kw.get("profile_key"),
             ):
                 continue
-        one = ensure_season_art(season, series, folder)
+        one = ensure_season_art(
+            season,
+            series,
+            folder,
+            rolling_session=rolling_session,
+            stamp_recheck_clock=stamp_recheck_clock,
+        )
         if one.wrote_any:
             result.wrote_any = True
             result.merge_counts(one)
@@ -1764,6 +1887,10 @@ def ensure_series_art(
     ensure_library_grid_poster_for_series(series, folder)
     if result.wrote_any:
         _note_local_poster_changed("series", series)
+        if stamp_recheck_clock:
+            from services.overlay_metadata_recheck import clear_entity_overlay_recheck_durable
+
+            clear_entity_overlay_recheck_durable(series)
     return result
 
 
@@ -1772,6 +1899,9 @@ def ensure_episode_still_art(
     season: Any,
     series: Any,
     media_path: str,
+    *,
+    rolling_session=None,
+    stamp_recheck_clock: bool = True,
 ) -> ArtResult:
     """Write episode *-thumb.jpg beside the placeholder file.
 
@@ -1805,9 +1935,20 @@ def ensure_episode_still_art(
         layout_cols=layout_pass.get("layout_cols"),
         layout_rows=layout_pass.get("layout_rows"),
     )
-    if not episode_still_art_needs_refresh(episode, season, series, media_path):
+    if not episode_still_art_needs_refresh(
+        episode,
+        season,
+        series,
+        media_path,
+        rolling_session=rolling_session,
+    ):
         return result
 
+    rolling_kw = dict(
+        rolling_entity=series,
+        rolling_tokens=layout_tokens,
+        rolling_session=rolling_session,
+    )
     preferred_url = candidates[0][0]
     for url, kind in candidates:
         if not _needs_regenerate(
@@ -1819,6 +1960,7 @@ def ensure_episode_still_art(
             overlay_text=overlay_text,
             grayscale=layout_pass.get("grayscale"),
             profile_key=layout_pass.get("profile_key"),
+            **rolling_kw,
         ):
             # Already current for this (lower) source after higher ones failed.
             # Refresh preferred stamp when a newer preferred URL also failed, so the
@@ -1839,6 +1981,7 @@ def ensure_episode_still_art(
                     grayscale=layout_pass.get("grayscale"),
                     profile_key=layout_pass.get("profile_key"),
                     preferred_source_url=remember_preferred,
+                    stamp_recheck_clock=stamp_recheck_clock,
                 )
             return result
         # Remember the top preferred URL when settling on a lower fallback so later
@@ -1859,6 +2002,7 @@ def ensure_episode_still_art(
             grayscale=layout_pass.get("grayscale"),
             profile_key=layout_pass.get("profile_key"),
             preferred_source_url=remember_preferred,
+            stamp_recheck_clock=stamp_recheck_clock,
         ):
             result.local_art.thumb = thumb_name
             result.wrote_any = True
@@ -1869,6 +2013,10 @@ def ensure_episode_still_art(
                     extra={"emoji_type": "info"},
                 )
             return result
+    if result.wrote_any and stamp_recheck_clock:
+        from services.overlay_metadata_recheck import clear_entity_overlay_recheck_durable
+
+        clear_entity_overlay_recheck_durable(series)
     return result
 
 

@@ -38,7 +38,12 @@ DEFAULT_METADATA_TTL_DAYS = 30
 
 
 def _ttl_days() -> int:
-    return DEFAULT_METADATA_TTL_DAYS
+    try:
+        from services.overlay_metadata_recheck import overlay_metadata_recheck_days
+
+        return int(overlay_metadata_recheck_days())
+    except Exception:
+        return DEFAULT_METADATA_TTL_DAYS
 
 
 def _provider_key_for_item(item: ServerLibraryItem) -> tuple[str, str, str] | None:
@@ -122,6 +127,8 @@ def get_or_fetch_metadata_row(
     item: ServerLibraryItem,
     *,
     fetch_if_missing: bool = True,
+    force_refresh: bool = False,
+    refresh_outcome: list[str] | None = None,
 ) -> RealMediaMetadataCache | None:
     key = _provider_key_for_item(item)
     if not key:
@@ -137,11 +144,13 @@ def get_or_fetch_metadata_row(
         )
         .first()
     )
-    if row:
+    if row and not force_refresh:
         if row.expires_at and row.expires_at > now:
             return row
         if not fetch_if_missing:
             return row
+    if row and force_refresh and not fetch_if_missing:
+        fetch_if_missing = True
     if not tmdb_configured():
         return row
     tmdb_id = _resolve_tmdb_id(item)
@@ -151,7 +160,11 @@ def get_or_fetch_metadata_row(
     try:
         details = fetch_real_overlay_item_details(mt, int(tmdb_id))
     except TmdbError:
+        if refresh_outcome is not None and force_refresh:
+            refresh_outcome.append("failed")
         return row
+    if refresh_outcome is not None and force_refresh:
+        refresh_outcome.append("ok")
     poster_default = poster_image_url(details.get("poster_path"))
     loc_url, loc_lang = _localized_poster_url(mt, int(tmdb_id))
     meta_json: dict[str, Any] = {

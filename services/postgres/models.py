@@ -87,6 +87,7 @@ class Movie(Base):
     radarr_progress = Column(Integer, nullable=True, default=0)
     radarr_status = Column(String, nullable=True)
     is_deleted = Column(Boolean, default=False)
+    overlay_recheck_due = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     # persisted canonical determination (one of: obsolete_placeholder, not_needed, placeholder_exists, needs_placeholder)
     determination = Column(String, nullable=True)
     determination_updated_at = Column(DateTime(timezone=True), nullable=True)
@@ -490,6 +491,8 @@ class RealMediaArtState(Base):
     original_backup_path = Column(String(1024), nullable=True)
     status = Column(String(32), nullable=False, default="applied")
     last_error = Column(String(1024), nullable=True)
+    content_checked_at = Column(DateTime(timezone=True), nullable=True)
+    recheck_due = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     updated_at = Column(DateTime(timezone=True), server_default=text("now()"), onupdate=func.now())
 
 
@@ -745,6 +748,7 @@ class Series(Base):
     plex_dummy_id = Column(String, nullable=True)
     plex_overview = Column(String, nullable=True)
     is_deleted = Column(Boolean, default=False)
+    overlay_recheck_due = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     created_at = Column(DateTime(timezone=True), server_default=text('now()'))
     updated_at = Column(DateTime(timezone=True), server_default=text('now()'))
     # Last time this season metadata was observed in Sonarr

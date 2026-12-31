@@ -175,6 +175,9 @@ def _upsert_placeholder_api_state(
     row.uploaded_thumb_token = str(thumb_token or "") or None
     row.status = "applied"
     row.last_error = None
+    from services.overlay_metadata_recheck import stamp_real_art_content_checked_on_apply
+
+    stamp_real_art_content_checked_on_apply(session, row)
 
 
 def resolve_placeholder_movie_item_id(

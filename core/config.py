@@ -273,6 +273,7 @@ class Settings(BaseSettings):
     LITE_SYNC_SCHEDULE: Optional[dict] = None
     COLLECTIONS_SYNC_SCHEDULE: Optional[dict] = None
     OVERLAYS_SYNC_SCHEDULE: Optional[dict] = None
+    OVERLAY_METADATA_RECHECK_DAYS: int = 7
     CALENDAR_SYNC_SCHEDULE: Optional[dict] = None
     # Dashboard clock display for schedules / next-run (values still stored as HH:MM).
     UI_CLOCK_FORMAT: str = "12h"
