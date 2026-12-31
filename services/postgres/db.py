@@ -477,6 +477,14 @@ def init_db(engine=None, convert_ts: bool | None = None):
                         extra={'emoji_type': 'error'},
                     )
 
+                try:
+                    _migrate_real_media_art_state_string_widths(engine)
+                except Exception as ex:
+                    logger.error(
+                        f"Runtime real_media_art_state string width migration failed: {ex}",
+                        extra={'emoji_type': 'error'},
+                    )
+
                 # Optionally perform timestamp conversions if configured
                 try:
                     if os.getenv('CONVERT_TS') == '1':
@@ -790,6 +798,54 @@ def _ensure_job_notify_trigger(engine):
         f"server_major={server_major or 'unknown'})",
         extra={'emoji_type': 'success'},
     )
+
+
+def _migrate_real_media_art_state_string_widths(engine) -> None:
+    """Widen VARCHAR columns when an older DB schema is too narrow for current values."""
+    if engine.dialect.name != "postgresql":
+        return
+    inspector = inspect(engine)
+    if "real_media_art_state" not in inspector.get_table_names():
+        return
+    min_widths = {
+        "entity_type": 32,
+        "layout_hash": 32,
+        "desired_fingerprint": 64,
+        "uploaded_jpeg_sha256": 64,
+    }
+    try:
+        with engine.connect() as conn:
+            for col, need in min_widths.items():
+                row = conn.execute(
+                    text(
+                        """
+                        SELECT character_maximum_length
+                        FROM information_schema.columns
+                        WHERE table_schema = current_schema()
+                          AND table_name = 'real_media_art_state'
+                          AND column_name = :c
+                        """
+                    ),
+                    {"c": col},
+                ).fetchone()
+                if row is None or row[0] is None:
+                    continue
+                current = int(row[0])
+                if current >= need:
+                    continue
+                conn.execute(
+                    text(f'ALTER TABLE real_media_art_state ALTER COLUMN "{col}" TYPE VARCHAR({need})')
+                )
+                conn.commit()
+                logger.info(
+                    f"Widened real_media_art_state.{col} from VARCHAR({current}) to VARCHAR({need})",
+                    extra={"emoji_type": "success"},
+                )
+    except Exception as ex:
+        logger.warning(
+            f"real_media_art_state string width migration skipped or partial: {ex}",
+            extra={"emoji_type": "warning"},
+        )
 
 
 def _migrate_overlay_library_attachment_slot(engine) -> None:

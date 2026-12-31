@@ -23,7 +23,7 @@ def upgrade() -> None:
         sa.Column("server_type", sa.String(16), nullable=False),
         sa.Column("section_id", sa.String(32), nullable=False),
         sa.Column("server_item_id", sa.String(64), nullable=False),
-        sa.Column("entity_type", sa.String(16), nullable=False),
+        sa.Column("entity_type", sa.String(32), nullable=False),
         sa.Column("entity_id", sa.Integer(), nullable=False),
         sa.Column("profile_key", sa.String(64), nullable=False),
         sa.Column("layout_hash", sa.String(32), nullable=False, server_default=""),

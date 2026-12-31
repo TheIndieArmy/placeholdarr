@@ -479,7 +479,7 @@ class RealMediaArtState(Base):
     server_type = Column(String(16), nullable=False)
     section_id = Column(String(64), nullable=False)
     server_item_id = Column(String(64), nullable=False)
-    entity_type = Column(String(16), nullable=False)
+    entity_type = Column(String(32), nullable=False)
     entity_id = Column(Integer, nullable=False)
     profile_key = Column(String(64), nullable=False)
     recipe_id = Column(Integer, ForeignKey("overlay_recipe.id", ondelete="SET NULL"), nullable=True)
