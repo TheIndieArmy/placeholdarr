@@ -1584,7 +1584,7 @@ def _art_refresh_load_work_items(session, ids: list[int], *, art_scope: str) -> 
                 getattr(movie, "plex_id", None),
                 getattr(movie, "plex_dummy_id", None),
             )
-            items.append({"kind": "movie", "movie": movie, "path": path})
+            items.append({"kind": "movie", "movie": movie, "path": path, "placeholder": placeholder})
             continue
 
         series = None
@@ -1641,6 +1641,7 @@ def _art_refresh_load_work_items(session, ids: list[int], *, art_scope: str) -> 
                 "episode": episode if episode and bool(getattr(episode, "has_placeholder", False)) else None,
                 "path": path,
                 "series_folder": series_folder,
+                "placeholder": placeholder,
                 "write_episode_still": bool(
                     episode
                     and season
@@ -1739,6 +1740,10 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
     refresh_paths: set[str] = set()
     rewritten_movies: list = []
     rewritten_series: list = []
+    sidecar_refresh_movies: list = []
+    sidecar_refresh_series: list = []
+    api_deliver_movies: list[tuple] = []
+    api_deliver_series: list[tuple] = []
     processed_movies: set[int] = set()
     processed_series: set[int] = set()
     loop_pos = [0]
@@ -1791,6 +1796,20 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
     from services.task_run_cancel import TaskRunCancelled, ensure_task_run_not_cancelled
     from services.worker import is_claim_revoked
 
+    def _profile_key_for_entity(*, media_kind: str, coming_soon: bool) -> str:
+        if recipe_id is not None:
+            try:
+                from services.overlay_recipes import get_recipe, recipe_profile_key
+
+                row = get_recipe(int(recipe_id))
+                if row is not None:
+                    return recipe_profile_key(row)
+            except Exception:
+                pass
+        from services.poster_layouts import pick_profile_key
+
+        return pick_profile_key(media_kind, coming_soon=coming_soon)
+
     cancelled = False
     try:
         for item in work_items:
@@ -1809,7 +1828,19 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
                 if mid in processed_movies:
                     continue
                 processed_movies.add(mid)
+                folder = os.path.dirname(os.path.abspath(path))
+                from services.placeholder_poster_art import _movie_or_episode_banner_state
+
+                _text, coming_soon, _cs = _movie_or_episode_banner_state(None, movie=movie)
+                if not coming_soon:
+                    from services.placeholder_art_delivery import strip_composited_sidecar_for_released
+
+                    strip_composited_sidecar_for_released(folder, media_kind="movie")
                 result = ensure_movie_art(movie, path)
+                pk = _profile_key_for_entity(media_kind="movie", coming_soon=bool(coming_soon))
+                api_deliver_movies.append(
+                    (movie, folder, bool(coming_soon), pk, item.get("placeholder"))
+                )
                 if result.wrote_any:
                     wrote += 1
                     title = str(getattr(movie, "title", "") or "").strip() or os.path.basename(path)
@@ -1821,7 +1852,11 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
                     rewritten_movies.append(movie)
                     for k, v in result.art_counts.items():
                         batch_counts[k] = int(batch_counts.get(k, 0)) + int(v)
-                    refresh_paths.add(os.path.dirname(os.path.abspath(path)))
+                    refresh_paths.add(folder)
+                from services.placeholder_art_delivery import sidecar_refresh_needed
+
+                if result.wrote_any and sidecar_refresh_needed(bool(coming_soon)):
+                    sidecar_refresh_movies.append(movie)
                 continue
 
             series = item.get("series")
@@ -1836,7 +1871,22 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
             if sid not in processed_series:
                 processed_series.add(sid)
                 if write_series_posters is not False:
+                    from services.placeholder_poster_art import _series_or_season_banner_state
+
+                    _stext, coming_soon_tv, _slabel = _series_or_season_banner_state(
+                        None, series=series, season=season
+                    )
+                    series_folder_abs = os.path.abspath(str(series_folder or "")) if series_folder else ""
+                    if series_folder_abs and not coming_soon_tv:
+                        from services.placeholder_art_delivery import strip_composited_sidecar_for_released
+
+                        strip_composited_sidecar_for_released(series_folder_abs, media_kind="tv")
                     series_result = ensure_series_art(series, series_folder=series_folder)
+                    pk_tv = _profile_key_for_entity(media_kind="tv", coming_soon=bool(coming_soon_tv))
+                    if series_folder_abs:
+                        api_deliver_series.append(
+                            (series, series_folder_abs, bool(coming_soon_tv), pk_tv, item.get("placeholder"))
+                        )
                     if series_result.wrote_any:
                         wrote += 1
                         stitle = str(getattr(series, "title", "") or "").strip() or str(series_folder or "")
@@ -1848,8 +1898,12 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
                         rewritten_series.append(series)
                         for k, v in series_result.art_counts.items():
                             batch_counts[k] = int(batch_counts.get(k, 0)) + int(v)
-                        if series_folder:
-                            refresh_paths.add(os.path.abspath(str(series_folder)))
+                        if series_folder_abs:
+                            refresh_paths.add(series_folder_abs)
+                        from services.placeholder_art_delivery import sidecar_refresh_needed
+
+                        if sidecar_refresh_needed(bool(coming_soon_tv)):
+                            sidecar_refresh_series.append(series)
 
             if not episode or not season or not path:
                 continue
@@ -1951,6 +2005,48 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
             "series_count": len(processed_series),
         }
 
+    if api_deliver_movies or api_deliver_series:
+        from services.placeholder_art_delivery import (
+            deliver_placeholder_movie_poster,
+            deliver_placeholder_series_poster,
+        )
+        from services.postgres.db import session_scope
+
+        for movie, folder, cs, pk, ph in api_deliver_movies:
+            try:
+                with session_scope() as deliver_session:
+                    deliver_placeholder_movie_poster(
+                        deliver_session,
+                        movie=movie,
+                        folder=folder,
+                        coming_soon=cs,
+                        profile_key=pk,
+                        recipe_id=recipe_id,
+                        placeholder=ph,
+                    )
+            except Exception as exc:
+                logger.debug(
+                    f"placeholder API movie delivery failed movie_id={getattr(movie, 'id', None)}: {exc}",
+                    extra={"emoji_type": "debug"},
+                )
+        for series, folder, cs, pk, ph in api_deliver_series:
+            try:
+                with session_scope() as deliver_session:
+                    deliver_placeholder_series_poster(
+                        deliver_session,
+                        series=series,
+                        series_folder=folder,
+                        coming_soon=cs,
+                        profile_key=pk,
+                        recipe_id=recipe_id,
+                        placeholder=ph,
+                    )
+            except Exception as exc:
+                logger.debug(
+                    f"placeholder API series delivery failed series_id={getattr(series, 'id', None)}: {exc}",
+                    extra={"emoji_type": "debug"},
+                )
+
     # Always path/item refresh rewritten art (#181). Bulk runs used to defer to a
     # force full-section metadata refresh on the last batch.
     if refresh_paths:
@@ -1965,16 +2061,16 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
         except Exception as exc:
             logger.warning(f"placeholder_art_refresh path refresh failed: {exc}", extra={"emoji_type": "warning"})
 
-    # Path scans do not update Plex posters; refresh rewritten titles at item level.
-    if rewritten_movies or rewritten_series:
+    # Plex Coming Soon: sidecar-only; item refresh so Plex picks up folder poster.jpg.
+    if sidecar_refresh_movies or sidecar_refresh_series:
         try:
             refresh_players_after_local_art_rewrite(
-                movies=rewritten_movies,
-                series_rows=rewritten_series,
+                movies=sidecar_refresh_movies,
+                series_rows=sidecar_refresh_series,
             )
         except Exception as exc:
             logger.warning(
-                f"placeholder_art_refresh player item refresh failed: {exc}",
+                f"placeholder_art_refresh sidecar player refresh failed: {exc}",
                 extra={"emoji_type": "warning"},
             )
 

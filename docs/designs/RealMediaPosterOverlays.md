@@ -64,7 +64,7 @@ Goal: retire the legacy 12-slot `PLACEHOLDER_POSTER_LAYOUTS` matrix on hot paths
 
 ---
 
-## Phase 6: Placeholder delivery split (sidecar vs API) (next)
+## Phase 6: Placeholder delivery split (sidecar vs API) (shipped on branch)
 
 Today, **all** placeholder overlay output is written to **disk sidecars** (`poster.jpg`, `folder.jpg`, season/episode thumbs) with `.meta` fingerprints, regardless of server type. Real libraries already use **API upload** with `real_media_art_state`.
 
@@ -83,7 +83,8 @@ flowchart LR
 - **Plex Coming Soon**: continue sidecar-only delivery to avoid cumulative Plex `Metadata/Uploads` bloat; keep existing `.meta` skip logic.
 - **Emby and Jellyfin Coming Soon**: upload composited JPEG via existing JF/Emby real-art adapters (shared folders, per-server poster on the item).
 - **Released placeholders (Plex, Jellyfin, Emby)**: API upload with fingerprint state keyed by `(server_type, section_id, rating_key or path key, recipe_id)` analogous to `real_media_art_state`, skipping unchanged uploads.
-- Implementation touchpoints: [`placeholder_art_reconciler.py`](../../services/source_of_truth/placeholder_art_reconciler.py) bake completion, shared upload helpers in [`plex_real_art.py`](../../services/media_servers/plex_real_art.py) / JF / Emby modules, new or extended Postgres state for placeholder API delivery (TBD schema).
+- Implementation: [`services/placeholder_art_delivery.py`](../../services/placeholder_art_delivery.py) routes delivery; API path reuses `upload_poster_jpeg` and `real_media_art_state` (`entity_type` `placeholder_movie` / `placeholder_series`) for fingerprint skip.
+- Wired after compose in [`placeholder_art_reconciler.py`](../../services/source_of_truth/placeholder_art_reconciler.py) bake jobs and [`entity_reconcile.py`](../../services/source_of_truth/entity_reconcile.py) single-title refresh (fresh DB session for API delivery).
 
 ### 6b: Coming Soon to Released transitions and ordering
 
