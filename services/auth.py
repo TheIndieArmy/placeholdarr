@@ -550,6 +550,7 @@ def is_auth_allowlisted(method: str, path: str) -> bool:
         "/favicon-16x16.png",
         "/favicon-32x32.png",
         "/apple-touch-icon.png",
+        "/dev/format-badge-gallery",
     }:
         return True
     return False

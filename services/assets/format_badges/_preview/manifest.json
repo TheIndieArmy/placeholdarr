@@ -1,0 +1,96 @@
+{
+  "families": {
+    "resolution": [
+      {
+        "source_id": "kometa-defaults",
+        "source_name": "Kometa defaults",
+        "blurb": "Horizontal chips; full ladder under <code>defaults/overlays/images/resolution/</code>.",
+        "file": "resolution/kometa-defaults/4k.png",
+        "url": "https://raw.githubusercontent.com/Kometa-Team/Kometa/master/defaults/overlays/images/resolution/4k.png"
+      },
+      {
+        "source_id": "jmxd-media-info",
+        "source_name": "jmxd / media_info",
+        "blurb": "Custom 2024 pack; combined layout lines. <a href=\"https://github.com/jmxd/Kometa\">jmxd/Kometa</a>.",
+        "file": "resolution/jmxd-media-info/Ultra-HD.png",
+        "url": "https://raw.githubusercontent.com/jmxd/Kometa/main/overlays/images/media_info/resolution/Ultra-HD.png"
+      },
+      {
+        "source_id": "fatpancake-pmm",
+        "source_name": "FatPancake PMM",
+        "blurb": "Corner badge from a public PMM config repo.",
+        "file": "resolution/fatpancake-pmm/4K_v04.png",
+        "url": "https://raw.githubusercontent.com/FatPancake-14/plex-meta-manager/main/config/overlays/4K/4K_v04.png"
+      }
+    ],
+    "hdr": [
+      {
+        "source_id": "kometa-defaults",
+        "source_name": "Kometa defaults",
+        "blurb": "Standalone <code>dv</code>, <code>hdr</code>, <code>plus</code> in resolution folder.",
+        "file": "hdr/kometa-defaults/dv.png",
+        "url": "https://raw.githubusercontent.com/Kometa-Team/Kometa/master/defaults/overlays/images/resolution/dv.png"
+      },
+      {
+        "source_id": "jmxd-media-info",
+        "source_name": "jmxd / media_info",
+        "blurb": "Matches the media_info gradient strip aesthetic.",
+        "file": "hdr/jmxd-media-info/HDR.png",
+        "url": "https://raw.githubusercontent.com/jmxd/Kometa/main/overlays/images/media_info/codec/HDR.png"
+      },
+      {
+        "source_id": "pmm-community-gitea",
+        "source_name": "PMM Community (mirror)",
+        "blurb": "Classic Magic815-style PMM set (GitHub raw 404; Gitea mirror).",
+        "file": "hdr/pmm-community-gitea/HDR.png",
+        "url": "https://gitea.sickgaming.net/CopyBot/Kometa-Community-Configs/raw/commit/a85db6c4b951a6e9998b800b868495157f85a2f5/PMM/overlays/images/HDR.png"
+      }
+    ],
+    "audio": [
+      {
+        "source_id": "kometa-standard",
+        "source_name": "Kometa standard",
+        "blurb": "<code>audio_codec/standard/</code> tall brand logos.",
+        "file": "audio/kometa-standard/truehd_atmos.png",
+        "url": "https://raw.githubusercontent.com/Kometa-Team/Kometa/master/defaults/overlays/images/audio_codec/standard/truehd_atmos.png"
+      },
+      {
+        "source_id": "jmxd-media-info",
+        "source_name": "jmxd / media_info",
+        "blurb": "Single wide combined strip (DV + TrueHD Atmos).",
+        "file": "audio/jmxd-media-info/DV-TrueHD-Atmos.png",
+        "url": "https://raw.githubusercontent.com/jmxd/Kometa/main/overlays/images/media_info/codec/DV-TrueHD-Atmos.png"
+      },
+      {
+        "source_id": "pmm-community-gitea",
+        "source_name": "PMM Community (mirror)",
+        "blurb": "Legacy PMM Dolby Atmos corner badge.",
+        "file": "audio/pmm-community-gitea/Dolby-Atmos.png",
+        "url": "https://gitea.sickgaming.net/CopyBot/Kometa-Community-Configs/raw/commit/a85db6c4b951a6e9998b800b868495157f85a2f5/PMM/overlays/images/Dolby-Atmos.png"
+      }
+    ],
+    "edition": [
+      {
+        "source_id": "kometa-defaults",
+        "source_name": "Kometa defaults",
+        "blurb": "<code>defaults/overlays/images/edition/</code> text plates.",
+        "file": "edition/kometa-defaults/imax.png",
+        "url": "https://raw.githubusercontent.com/Kometa-Team/Kometa/master/defaults/overlays/images/edition/imax.png"
+      },
+      {
+        "source_id": "jmxd-media-info",
+        "source_name": "jmxd / media_info",
+        "blurb": "Edition line art aligned with media_info overlays.",
+        "file": "edition/jmxd-media-info/IMAX.png",
+        "url": "https://raw.githubusercontent.com/jmxd/Kometa/main/overlays/images/media_info/edition/IMAX.png"
+      },
+      {
+        "source_id": "kometa-defaults-alt",
+        "source_name": "Kometa defaults (Criterion)",
+        "blurb": "Same pack; wider logo-style glyph for layout stress.",
+        "file": "edition/kometa-defaults-alt/criterion.png",
+        "url": "https://raw.githubusercontent.com/Kometa-Team/Kometa/master/defaults/overlays/images/edition/criterion.png"
+      }
+    ]
+  }
+}

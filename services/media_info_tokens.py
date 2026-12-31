@@ -275,15 +275,37 @@ def attach_real_media_tokens(
     series: Any = None,
     episode: Any = None,
     episodes_with_files: list[Any] | None = None,
+    filepath: str = "",
 ) -> dict[str, str]:
+    from services.format_badge_keys import attach_format_badge_token_fields, resolve_format_keys
+
     out = dict(tokens)
     kind = str(entity_type or "").strip().lower()
+    mi: dict[str, Any] | None = None
+    edition = ""
     if kind == "movie" and movie is not None:
         out.update(media_info_from_movie(movie))
+        payload = getattr(movie, "radarr_payload_raw", None)
+        mi = _first_media_info(payload if isinstance(payload, dict) else None)
+        edition = _edition_label(payload if isinstance(payload, dict) else None)
     elif kind == "series" and series is not None:
         out.update(media_info_aggregate_for_series(series, episodes_with_files))
+        if episodes_with_files:
+            ep0 = episodes_with_files[0]
+            payload = getattr(ep0, "sonarr_episodefile_payload_raw", None)
+            mi = _first_media_info(payload if isinstance(payload, dict) else None)
     elif kind == "episode" and episode is not None:
         out.update(media_info_from_episode(episode))
+        payload = getattr(episode, "sonarr_episodefile_payload_raw", None)
+        mi = _first_media_info(payload if isinstance(payload, dict) else None)
     for key in ("Resolution", "HDR", "Audio", "AudioChannels", "Quality", "Edition"):
         out.setdefault(key, "")
+    path = str(filepath or out.get("FilePath") or "").strip()
+    if not path:
+        if kind == "movie" and movie is not None:
+            path = str(getattr(movie, "radarr_filepath", "") or "").strip()
+        elif kind == "episode" and episode is not None:
+            path = str(getattr(episode, "sonarr_filepath", "") or "").strip()
+    keys = resolve_format_keys(mi, edition=edition, filepath=path)
+    out = attach_format_badge_token_fields(out, keys)
     return out

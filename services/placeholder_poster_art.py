@@ -385,7 +385,9 @@ def _layout_compose_kwargs(
 ) -> dict[str, Any]:
     """Build apply_overlay layout kwargs for the active profile."""
     from services.poster_layouts import (
+        attach_format_badge_pack_token,
         ensure_layouts_persisted,
+        get_layout_doc,
         get_profile,
         grid_size_for_profile,
         pick_profile_key,
@@ -426,6 +428,7 @@ def _layout_compose_kwargs(
         coming_soon_label=coming_soon_label,
         art_ctx=art_ctx,
     )
+    attach_format_badge_pack_token(tokens, get_layout_doc())
     return {
         "layout_labels": labels,
         "layout_tokens": tokens,

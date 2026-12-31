@@ -684,6 +684,34 @@ async def dashboard_next_path(path: str):
     return RedirectResponse(url=target, status_code=307)
 
 
+def _format_badge_gallery_path() -> str:
+    return os.path.normpath(
+        os.path.join(
+            os.path.dirname(__file__),
+            "..",
+            "services",
+            "assets",
+            "format_badges",
+            "_preview",
+            "gallery.embedded.html",
+        )
+    )
+
+
+@router.get("/dev/format-badge-gallery", response_class=HTMLResponse)
+async def dev_format_badge_gallery():
+    """Phase 10a preview: self-contained badge gallery (avoids IDE file:// snapshot issues)."""
+    file_path = _format_badge_gallery_path()
+    if not os.path.isfile(file_path):
+        return HTMLResponse(
+            "<p>gallery.embedded.html missing. Run "
+            "<code>python3 services/assets/format_badges/_preview/build_gallery.py</code></p>",
+            status_code=404,
+        )
+    with open(file_path, encoding="utf-8") as fh:
+        return HTMLResponse(fh.read())
+
+
 @router.get("/assets/{asset_path:path}")
 async def dashboard_next_assets(asset_path: str):
     """Serve frontend build assets for the React dashboard."""

@@ -29,6 +29,7 @@ import {
   normalizeSeasonFormat,
 } from "../seasonEpisodeFormats";
 import { UI_SECTION_FRAME_CLASS } from "../uiSectionFrame";
+import FormatBadgePackPreviewModal from "./FormatBadgePackPreviewModal";
 import {
   buildLayoutExportPayload,
   downloadJsonFile,
@@ -79,6 +80,8 @@ export type PosterLayoutLabel = {
   size_scale?: number;
   /** Arted Rating logo placement: left / right / above / below / fill. */
   rating_art_layout?: "left" | "right" | "above" | "below" | "fill";
+  /** Override default doc pack when arted format badge. */
+  badge_pack?: string;
   /** Legacy single depth; prefer y_end - y_start. */
   thickness: number;
   /** Horizontal coverage start/end (0..1). */
@@ -126,6 +129,20 @@ export type PosterLayoutCatalog = {
   custom_season_formats?: Array<{ id: string; label: string; example: string }>;
   custom_episode_formats?: Array<{ id: string; label: string; example: string }>;
   rating_art_layouts?: Array<"left" | "right" | "above" | "below" | "fill">;
+  format_badge_pack?: string;
+  format_arted_tokens?: string[];
+  format_badges?: {
+    default_pack_id: string;
+    packs: Array<{
+      id: string;
+      display_name: string;
+      source: string;
+      default?: boolean;
+      keys: Record<string, string[]>;
+    }>;
+    families: string[];
+    display_by_key: Record<string, string>;
+  };
   size_scale_min?: number;
   size_scale_max?: number;
   size_scale_presets?: Record<string, number>;
@@ -134,7 +151,7 @@ export type PosterLayoutCatalog = {
 const LABEL_SIZES: LabelSize[] = ["small", "medium", "large"];
 const SIZE_SCALE_PRESETS: Record<LabelSize, number> = { small: 0.85, medium: 1.1, large: 1.4 };
 const SIZE_SCALE_MIN = 0.5;
-const SIZE_SCALE_MAX = 2.0;
+const SIZE_SCALE_MAX = 4.0;
 /** Common angle presets (slider allows any degree). */
 const ROTATION_STEPS = [-135, -90, -45, 0, 45, 90, 135, 180] as const;
 
@@ -409,6 +426,10 @@ const POSTER_TEXT_TOKEN_META: Record<string, Omit<PosterTextTokenMeta, "name">> 
   Genres: { label: "Genres", group: "Media" },
   Runtime: { label: "Runtime", group: "Media" },
   Rating: { label: "Rating", group: "Media" },
+  Resolution: { label: "Resolution", group: "Media" },
+  HDR: { label: "HDR", group: "Media" },
+  Audio: { label: "Audio", group: "Media" },
+  Edition: { label: "Edition", group: "Media" },
   Sep: { label: "Separator", group: "Media" },
   TheatricalDate: { label: "Theatrical date", group: "Movie" },
   DigitalDate: { label: "Digital date", group: "Movie" },
@@ -420,6 +441,18 @@ const POSTER_TEXT_TOKEN_META: Record<string, Omit<PosterTextTokenMeta, "name">> 
   SXXEYY: { label: "Season/Episode (SxxEyy)", group: "TV" },
 };
 const POSTER_TEXT_TOKEN_GROUP_ORDER = ["Media", "Movie", "TV"];
+
+const FORMAT_ARTED_TOKEN_SET = new Set(["Resolution", "HDR", "Audio", "Edition"]);
+const FORMAT_TOKEN_TO_FAMILY: Record<string, string> = {
+  Resolution: "resolution",
+  HDR: "hdr",
+  Audio: "audio",
+  Edition: "edition",
+};
+
+function isFormatArtedToken(token: string): boolean {
+  return FORMAT_ARTED_TOKEN_SET.has(token);
+}
 
 /** Fresh regex each call (global flag must not share ``lastIndex``). */
 function customDateTokenRe(): RegExp {
@@ -1874,6 +1907,9 @@ export default function PosterLayoutDesigner(props: Props) {
   const [previewArtTokens, setPreviewArtTokens] = useState<Record<string, string> | null>(null);
   const [previewArtBusy, setPreviewArtBusy] = useState(false);
   const [previewArtError, setPreviewArtError] = useState<string | null>(null);
+  const [formatBadgePack, setFormatBadgePack] = useState("placeholdarr-rail");
+  const [packPreviewOpen, setPackPreviewOpen] = useState(false);
+  const [formatPreviewKeys, setFormatPreviewKeys] = useState<Record<string, string>>({});
 
   const activeKey = profileKey(kind, availability, variant);
   const studioLocked = Boolean(props.recipeStudio);
@@ -1885,6 +1921,9 @@ export default function PosterLayoutDesigner(props: Props) {
     const data = await fetchJson<PosterLayoutCatalog>("/api/settings/poster-layouts");
     setCatalog(data);
     setDraft(cloneProfiles(data.profiles || {}));
+    setFormatBadgePack(
+      String(data.format_badge_pack || data.format_badges?.default_pack_id || "placeholdarr-rail"),
+    );
     setLoadError(null);
   }, []);
 
@@ -1941,7 +1980,20 @@ export default function PosterLayoutDesigner(props: Props) {
 
   const sampleTokens = useMemo(() => {
     const catalogSampleTokens = catalog?.sample_tokens?.[activeKey] || {};
-    if (!previewArtTokens || Object.keys(previewArtTokens).length === 0) return catalogSampleTokens;
+    const applyFormatPackDemo = (base: Record<string, string>) => {
+      const out = { ...base, FormatBadgePack: formatBadgePack };
+      const displayByKey = catalog?.format_badges?.display_by_key || {};
+      for (const [token, key] of Object.entries(formatPreviewKeys)) {
+        if (!key) continue;
+        out[`${token}Key`] = key;
+        const label = displayByKey[key];
+        if (label) out[token] = label;
+      }
+      return out;
+    };
+    if (!previewArtTokens || Object.keys(previewArtTokens).length === 0) {
+      return applyFormatPackDemo(catalogSampleTokens);
+    }
     // Drop title-specific catalog demos when preview art is active. Rating sources with
     // no value for this title stay blank (bake shows —); they must not keep leftover demos.
     const structural = new Set(["FillRectangle", "PLACEHOLDER", "Badge", "Sep", "Custom"]);
@@ -1960,8 +2012,31 @@ export default function PosterLayoutDesigner(props: Props) {
     }
     if (!("Rating" in merged)) merged.Rating = "";
     if (!("RatingSource" in merged)) merged.RatingSource = "";
-    return merged;
-  }, [activeKey, catalog?.sample_tokens, previewArtTokens, ratingSourcesForKind]);
+    const formatDemoKeys = [
+      "Resolution",
+      "HDR",
+      "Audio",
+      "Edition",
+      "ResolutionKey",
+      "HDRKey",
+      "AudioKey",
+      "EditionKey",
+    ] as const;
+    for (const fk of formatDemoKeys) {
+      if (fk in catalogSampleTokens && !(fk in previewArtTokens)) {
+        merged[fk] = String(catalogSampleTokens[fk] ?? "");
+      }
+    }
+    return applyFormatPackDemo(merged);
+  }, [
+    activeKey,
+    catalog?.sample_tokens,
+    previewArtTokens,
+    ratingSourcesForKind,
+    formatBadgePack,
+    formatPreviewKeys,
+    catalog?.format_badges?.display_by_key,
+  ]);
 
   const whenUsed = variantWhenUsed(kind);
 
@@ -2525,6 +2600,7 @@ export default function PosterLayoutDesigner(props: Props) {
       style: "chip",
       arted: placeToken === "Rating",
       rating_source: placeToken === "Rating" ? "imdb" : "auto",
+      badge_pack: "",
       custom_text: placeToken === "Custom" ? "{Title} {Sep} {Year}" : "",
     };
     updateActiveLabels([...labels, next]);
@@ -2638,12 +2714,14 @@ export default function PosterLayoutDesigner(props: Props) {
           body: JSON.stringify({
             version: catalog?.version,
             profiles: draft,
+            format_badge_pack: formatBadgePack,
             apply_scope: scope,
           }),
         },
       );
       setCatalog(data);
       setDraft(cloneProfiles(data.profiles || {}));
+      setFormatBadgePack(String(data.format_badge_pack || formatBadgePack));
       setApplyOpen(false);
       if (data.changed === false) setSaveMsg("No layout changes to apply.");
       else if (scope === "now") setSaveMsg("Saved. Art refresh queued for the library.");
@@ -2935,6 +3013,32 @@ export default function PosterLayoutDesigner(props: Props) {
 
       {studioLocked ? (
         <p className="text-[12px] font-mono text-slate-500">{studioProfileKey}</p>
+      ) : null}
+
+      {!studioLocked && availability === "real" ? (
+        <div className="flex flex-wrap items-end gap-3">
+          <label className="block space-y-1 text-[12px] text-slate-400 min-w-[200px]">
+            <span>Default format badge pack</span>
+            <select
+              value={formatBadgePack}
+              onChange={(e) => setFormatBadgePack(e.target.value)}
+              className={SELECT_CLASS}
+            >
+              {(catalog.format_badges?.packs || []).map((pack) => (
+                <option key={pack.id} value={pack.id} className="bg-[#0b111b] text-slate-100">
+                  {pack.display_name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            type="button"
+            onClick={() => setPackPreviewOpen(true)}
+            className="rounded-lg border border-[#424753]/55 px-3 py-2 text-[12px] text-slate-300 hover:text-white"
+          >
+            Preview pack
+          </button>
+        </div>
       ) : null}
 
       <div className={`flex flex-wrap items-center gap-x-3 gap-y-2 ${studioLocked ? "opacity-50 pointer-events-none" : ""}`}>
@@ -3635,7 +3739,14 @@ export default function PosterLayoutDesigner(props: Props) {
                           </div>
                         </div>
                       ) : null}
-                      {(catalog?.arted_tokens || ["Rating"]).includes(selected.token) ? (
+                      {isFormatArtedToken(selected.token) && availability !== "real" ? (
+                        <p className="text-[12px] leading-snug text-amber-200/90">
+                          Format badges apply only to Real library overlays. Placeholder art has no
+                          file format metadata. Switch to the Real tab or remove this element.
+                        </p>
+                      ) : null}
+                      {selected.token === "Rating" ||
+                      (isFormatArtedToken(selected.token) && availability === "real") ? (
                         <div className="space-y-2">
                           <div className="text-[12px] text-slate-400">Chip look</div>
                           <div className="flex flex-wrap gap-2">
@@ -3650,20 +3761,24 @@ export default function PosterLayoutDesigner(props: Props) {
                                   type="button"
                                   onClick={() => {
                                     if (opt.id) {
-                                      const preferred =
-                                        selected.rating_source && selected.rating_source !== "auto"
-                                          ? selected.rating_source
-                                          : "imdb";
-                                      const source = ratingSourcesForKind.includes(preferred)
-                                        ? preferred
-                                        : ratingSourcesForKind[0] || "imdb";
-                                      patchSelected({
-                                        arted: true,
-                                        rating_source: source,
-                                        rating_art_layout: normalizeRatingArtLayout(
-                                          selected.rating_art_layout,
-                                        ),
-                                      });
+                                      if (selected.token === "Rating") {
+                                        const preferred =
+                                          selected.rating_source && selected.rating_source !== "auto"
+                                            ? selected.rating_source
+                                            : "imdb";
+                                        const source = ratingSourcesForKind.includes(preferred)
+                                          ? preferred
+                                          : ratingSourcesForKind[0] || "imdb";
+                                        patchSelected({
+                                          arted: true,
+                                          rating_source: source,
+                                          rating_art_layout: normalizeRatingArtLayout(
+                                            selected.rating_art_layout,
+                                          ),
+                                        });
+                                        return;
+                                      }
+                                      patchSelected({ arted: true });
                                       return;
                                     }
                                     patchSelected({ arted: false, rating_art_layout: "left" });
@@ -3679,48 +3794,116 @@ export default function PosterLayoutDesigner(props: Props) {
                               );
                             })}
                           </div>
-                          <label
-                            className={`block space-y-1 text-[12px] min-w-0 ${
-                              selected.arted
-                                ? "text-slate-400"
-                                : "pointer-events-none text-slate-600 opacity-40"
-                            }`}
-                            aria-hidden={!selected.arted}
-                          >
-                            <span>Rating source</span>
-                            <select
-                              value={
-                                selected.rating_source &&
-                                selected.rating_source !== "auto" &&
-                                ratingSourcesForKind.includes(selected.rating_source)
-                                  ? selected.rating_source
-                                  : ratingSourcesForKind[0] || "imdb"
-                              }
-                              disabled={!selected.arted}
-                              tabIndex={selected.arted ? undefined : -1}
-                              onChange={(e) => patchSelected({ rating_source: e.target.value })}
-                              className={SELECT_CLASS}
+                          {selected.token === "Rating" ? (
+                            <label
+                              className={`block space-y-1 text-[12px] min-w-0 ${
+                                selected.arted
+                                  ? "text-slate-400"
+                                  : "pointer-events-none text-slate-600 opacity-40"
+                              }`}
+                              aria-hidden={!selected.arted}
                             >
-                              {ratingSourcesForKind.map((source) => (
-                                <option key={source} value={source} className="bg-[#0b111b] text-slate-100">
-                                  {source === "rottentomatoes"
-                                    ? "Rotten Tomatoes"
-                                    : source === "tmdb"
-                                      ? "TMDB"
-                                      : source === "imdb"
-                                        ? "IMDb"
-                                        : source.charAt(0).toUpperCase() + source.slice(1)}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
+                              <span>Rating source</span>
+                              <select
+                                value={
+                                  selected.rating_source &&
+                                  selected.rating_source !== "auto" &&
+                                  ratingSourcesForKind.includes(selected.rating_source)
+                                    ? selected.rating_source
+                                    : ratingSourcesForKind[0] || "imdb"
+                                }
+                                disabled={!selected.arted}
+                                tabIndex={selected.arted ? undefined : -1}
+                                onChange={(e) => patchSelected({ rating_source: e.target.value })}
+                                className={SELECT_CLASS}
+                              >
+                                {ratingSourcesForKind.map((source) => (
+                                  <option key={source} value={source} className="bg-[#0b111b] text-slate-100">
+                                    {source === "rottentomatoes"
+                                      ? "Rotten Tomatoes"
+                                      : source === "tmdb"
+                                        ? "TMDB"
+                                        : source === "imdb"
+                                          ? "IMDb"
+                                          : source.charAt(0).toUpperCase() + source.slice(1)}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          ) : null}
+                          {isFormatArtedToken(selected.token) && availability === "real" ? (
+                            <div className="space-y-2">
+                              {selected.arted ? (
+                              <label className="block space-y-1 text-[12px] text-slate-400 min-w-0">
+                                <span>Badge pack</span>
+                                <select
+                                  value={selected.badge_pack || formatBadgePack}
+                                  onChange={(e) =>
+                                    patchSelected({
+                                      badge_pack: e.target.value === formatBadgePack ? "" : e.target.value,
+                                    })
+                                  }
+                                  className={SELECT_CLASS}
+                                >
+                                  {(catalog?.format_badges?.packs || []).map((pack) => (
+                                    <option key={pack.id} value={pack.id} className="bg-[#0b111b] text-slate-100">
+                                      {pack.display_name}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                              ) : null}
+                              <label className="block space-y-1 text-[12px] text-slate-400 min-w-0">
+                                <span>{selected.arted ? "Preview icon" : "Preview value"}</span>
+                                <select
+                                  value={
+                                    formatPreviewKeys[selected.token] ||
+                                    sampleTokens[`${selected.token}Key`] ||
+                                    ""
+                                  }
+                                  onChange={(e) =>
+                                    setFormatPreviewKeys((prev) => ({
+                                      ...prev,
+                                      [selected.token]: e.target.value,
+                                    }))
+                                  }
+                                  className={SELECT_CLASS}
+                                >
+                                  {(
+                                    catalog?.format_badges?.packs?.find(
+                                      (p) => p.id === (selected.badge_pack || formatBadgePack),
+                                    )?.keys?.[FORMAT_TOKEN_TO_FAMILY[selected.token] || ""] || []
+                                  ).map((key) => (
+                                    <option key={key} value={key} className="bg-[#0b111b] text-slate-100">
+                                      {catalog?.format_badges?.display_by_key?.[key] || key}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                              {selected.arted ? (
+                                <label className="block space-y-1 text-[12px] text-slate-400">
+                                  <span>Logo opacity ({Math.round((selected.logo_opacity ?? 1) * 100)}%)</span>
+                                  <input
+                                    type="range"
+                                    min={0}
+                                    max={100}
+                                    value={Math.round((selected.logo_opacity ?? 1) * 100)}
+                                    onChange={(e) =>
+                                      patchSelected({ logo_opacity: Number(e.target.value) / 100 })
+                                    }
+                                    className="w-full accent-[var(--brand-accent)]"
+                                  />
+                                </label>
+                              ) : null}
+                            </div>
+                          ) : null}
                           <div
                             className={`space-y-2 ${
-                              selected.arted
+                              selected.arted && selected.token === "Rating"
                                 ? ""
-                                : "pointer-events-none opacity-40"
+                                : "pointer-events-none opacity-40 hidden"
                             }`}
-                            aria-hidden={!selected.arted}
+                            aria-hidden={!selected.arted || selected.token !== "Rating"}
                           >
                             <div className="text-[12px] text-slate-400">Logo placement</div>
                             <div className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-end sm:gap-4">
@@ -3768,7 +3951,8 @@ export default function PosterLayoutDesigner(props: Props) {
                           </div>
                         </div>
                       ) : null}
-                      {selected.token !== "Badge" ? (
+                      {selected.token !== "Badge" &&
+                      !(isFormatArtedToken(selected.token) && selected.arted) ? (
                         <div className="flex min-w-0 flex-col gap-3">
                           <div className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-end sm:gap-4">
                             <div className="min-w-0 shrink-0">
@@ -4007,6 +4191,13 @@ export default function PosterLayoutDesigner(props: Props) {
           onCommit={(next) => patchSelected({ custom_text: next })}
         />
       ) : null}
+
+      <FormatBadgePackPreviewModal
+        open={packPreviewOpen}
+        packId={formatBadgePack}
+        catalog={catalog}
+        onClose={() => setPackPreviewOpen(false)}
+      />
 
       {tokenFormatPicker ? (
         <div

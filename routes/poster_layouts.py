@@ -6,7 +6,7 @@ import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from services.poster_layouts import (
     PROFILE_KEYS,
@@ -61,7 +61,12 @@ async def put_poster_layouts(request: Request):
         prior = get_layout_doc()
         prior_fp = layout_fingerprint(prior)
         normalized = normalize_doc(
-            {"version": body.get("version"), "profiles": profiles_in},
+            {
+                "version": body.get("version"),
+                "profiles": profiles_in,
+                "format_badge_pack": body.get("format_badge_pack"),
+                "art_library_synced": body.get("art_library_synced"),
+            },
             seed_if_empty=False,
         )
         # Preserve migration flag across designer saves (not part of the PUT body).
@@ -191,3 +196,30 @@ async def reload_poster_layouts():
     """Force cache reload (tests / ops)."""
     reload_layout_cache()
     return JSONResponse(content={"ok": True, **serialize_layout_catalog()})
+
+
+@router.get("/format-badge-packs")
+async def list_format_badge_packs():
+    from services.format_badge_packs import serialize_packs_catalog
+
+    return JSONResponse(content={"ok": True, **serialize_packs_catalog()})
+
+
+@router.get("/format-badge-packs/{pack_id}/{family}/{filename}")
+async def get_format_badge_pack_asset(pack_id: str, family: str, filename: str):
+    from services.format_badge_keys import KEYS_BY_FAMILY
+    from services.format_badge_packs import resolve_badge_asset_path
+
+    fam = str(family or "").strip().lower()
+    if fam not in KEYS_BY_FAMILY:
+        raise HTTPException(status_code=404, detail="Unknown family")
+    name = str(filename or "").strip()
+    if not name.endswith(".png") or "/" in name or "\\" in name:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    key = name[:-4]
+    if key.endswith("_custom"):
+        key = key[: -len("_custom")]
+    path = resolve_badge_asset_path(pack_id, fam, key)
+    if path is None or not path.is_file():
+        raise HTTPException(status_code=404, detail="Asset not found")
+    return FileResponse(path, media_type="image/png")

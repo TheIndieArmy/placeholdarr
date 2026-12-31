@@ -17,6 +17,7 @@ import uuid
 from datetime import date, datetime
 from typing import Any
 
+from services.format_badge_keys import DEFAULT_FORMAT_BADGE_PACK, FORMAT_ARTED_TOKENS
 from services.postgres.db import get_session
 from services.postgres.models import AppConfig
 
@@ -72,6 +73,10 @@ LABEL_TOKENS: tuple[str, ...] = (
     "Custom",
     "Badge",
     "Rating",
+    "Resolution",
+    "HDR",
+    "Audio",
+    "Edition",
 )
 
 MOVIE_TOKENS = frozenset(LABEL_TOKENS)
@@ -237,7 +242,9 @@ LABEL_SIZES: tuple[str, ...] = ("small", "medium", "large")
 # Chip/badge size_scale presets (1.0 ≈ prior "small"). Kept compact so L stays on-poster.
 _SIZE_MULT: dict[str, float] = {"small": 0.85, "medium": 1.1, "large": 1.4}
 _SIZE_SCALE_MIN = 0.5
-_SIZE_SCALE_MAX = 2.0
+# Studio chip scale ceiling; bundled format badge PNGs use the same factor in
+# services/assets/format_badges/render_format_badge_packs.py (BADGE_RASTER_SCALE).
+_SIZE_SCALE_MAX = 4.0
 # Arted Rating logo placement relative to the score.
 _RATING_ART_LAYOUTS: tuple[str, ...] = ("left", "right", "above", "below", "fill")
 _RATING_ART_LAYOUT_DEFAULT = "left"
@@ -248,7 +255,7 @@ BANNER_ORIENTATIONS: tuple[str, ...] = ("horizontal", "vertical")  # legacy migr
 FILL_RECTANGLE_TOKEN = "FillRectangle"
 BANNER_TOKEN = FILL_RECTANGLE_TOKEN  # alias
 _LEGACY_BANNER_TOKEN = "Banner"
-_ARTED_TOKENS = frozenset({"Rating"})
+_ARTED_TOKENS = frozenset({"Rating", *FORMAT_ARTED_TOKENS})
 _RATING_SOURCES: tuple[str, ...] = ("imdb", "tmdb", "trakt", "rottentomatoes", "metacritic")
 # Sonarr series ratings are a flat IMDb score only; do not offer sources we cannot bake.
 _TV_RATING_SOURCES: tuple[str, ...] = ("imdb",)
@@ -331,12 +338,16 @@ def grid_size_for_profile(profile_key: str) -> tuple[int, int]:
 
 
 def tokens_for_profile(profile_key: str) -> frozenset[str]:
-    kind = str(profile_key or "").split(".", 1)[0]
+    kind, availability, _ = parse_profile_key(profile_key)
     if kind == "movie":
-        return MOVIE_TOKENS
-    if kind == "episode":
-        return EPISODE_TOKENS
-    return TV_TOKENS
+        base = MOVIE_TOKENS
+    elif kind == "episode":
+        base = EPISODE_TOKENS
+    else:
+        base = TV_TOKENS
+    if availability != "real":
+        return frozenset(t for t in base if t not in FORMAT_ARTED_TOKENS)
+    return base
 
 
 def _new_label_id() -> str:
@@ -1346,8 +1357,91 @@ def normalize_label(
             media_kind=media_kind,
         ),
         "rating_art_layout": rating_art_layout if token == "Rating" else _RATING_ART_LAYOUT_DEFAULT,
+        "badge_pack": _normalize_badge_pack(raw.get("badge_pack")),
         "custom_text": _normalize_custom_text(custom_text_raw, token=token),
     }
+
+
+def _normalize_badge_pack(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text or ".." in text or "/" in text or "\\" in text:
+        return ""
+    return text
+
+
+def collect_format_badge_pack_ids(doc: dict[str, Any] | None) -> list[str]:
+    """Pack ids referenced by the layout doc (default + per-label overrides)."""
+    data = doc if isinstance(doc, dict) else {}
+    default = _normalize_badge_pack(data.get("format_badge_pack")) or DEFAULT_FORMAT_BADGE_PACK
+    found: set[str] = {default}
+    for prof in (data.get("profiles") or {}).values():
+        if not isinstance(prof, dict):
+            continue
+        for lab in prof.get("labels") or []:
+            if not isinstance(lab, dict):
+                continue
+            bp = _normalize_badge_pack(lab.get("badge_pack"))
+            if bp:
+                found.add(bp)
+    return sorted(found)
+
+
+def _profile_uses_format_arted(prof: dict[str, Any] | None) -> bool:
+    profile = prof if isinstance(prof, dict) else {}
+    for lab in profile.get("labels") or []:
+        if not isinstance(lab, dict):
+            continue
+        token = str(lab.get("token") or "").strip()
+        if token in FORMAT_ARTED_TOKENS and bool(lab.get("arted")):
+            return True
+    return False
+
+
+def format_pack_digests_for_doc(doc: dict[str, Any] | None) -> dict[str, str]:
+    from services.format_badge_packs import pack_asset_digest
+
+    pack_ids = set(collect_format_badge_pack_ids(doc))
+    data = doc if isinstance(doc, dict) else {}
+    for prof in (data.get("profiles") or {}).values():
+        if _profile_uses_format_arted(prof if isinstance(prof, dict) else None):
+            pack_ids.add(DEFAULT_FORMAT_BADGE_PACK)
+            break
+    out: dict[str, str] = {}
+    for pid in sorted(pack_ids):
+        digest = pack_asset_digest(pid)
+        if digest:
+            out[pid] = digest
+    return out
+
+
+def format_pack_digests_for_profile(prof: dict[str, Any] | None, doc: dict[str, Any] | None) -> dict[str, str]:
+    from services.format_badge_packs import pack_asset_digest
+
+    data = doc if isinstance(doc, dict) else get_layout_doc()
+    profile = prof if isinstance(prof, dict) else {}
+    default = _normalize_badge_pack(data.get("format_badge_pack")) or DEFAULT_FORMAT_BADGE_PACK
+    found: set[str] = {default}
+    for lab in profile.get("labels") or []:
+        if not isinstance(lab, dict):
+            continue
+        bp = _normalize_badge_pack(lab.get("badge_pack"))
+        if bp:
+            found.add(bp)
+    if _profile_uses_format_arted(profile):
+        found.add(DEFAULT_FORMAT_BADGE_PACK)
+    out: dict[str, str] = {}
+    for pid in sorted(found):
+        digest = pack_asset_digest(pid)
+        if digest:
+            out[pid] = digest
+    return out
+
+
+def attach_format_badge_pack_token(tokens: dict[str, str], doc: dict[str, Any] | None = None) -> dict[str, str]:
+    data = doc if isinstance(doc, dict) else get_layout_doc()
+    pack = _normalize_badge_pack(data.get("format_badge_pack")) or DEFAULT_FORMAT_BADGE_PACK
+    tokens["FormatBadgePack"] = pack
+    return tokens
 
 
 def _expand_legacy_text_banners(raw_labels: Any, *, cols: int, rows: int) -> list[Any]:
@@ -1454,6 +1548,7 @@ def _empty_doc() -> dict[str, Any]:
         "version": LAYOUT_DOC_VERSION,
         "profiles": {key: {"labels": [], "grayscale": False} for key in PROFILE_KEYS},
         "art_library_synced": False,
+        "format_badge_pack": DEFAULT_FORMAT_BADGE_PACK,
     }
 
 
@@ -1748,11 +1843,14 @@ def normalize_doc(payload: Any, *, seed_if_empty: bool = True) -> dict[str, Any]
         seeded = seed_profiles_from_legacy_settings()
         seeded["art_library_synced"] = bool(payload.get("art_library_synced")) if isinstance(payload, dict) else False
         return seeded
+    pack_raw = payload.get("format_badge_pack") if isinstance(payload, dict) else None
+    format_badge_pack = _normalize_badge_pack(pack_raw) or DEFAULT_FORMAT_BADGE_PACK
     return {
         "version": LAYOUT_DOC_VERSION,
         "profiles": profiles,
         # False until the first layout-driven art pass finishes enqueue (legacy JPEG migration).
         "art_library_synced": bool(payload.get("art_library_synced")),
+        "format_badge_pack": format_badge_pack,
     }
 
 
@@ -1762,6 +1860,8 @@ def layout_fingerprint(doc: dict[str, Any] | None = None) -> str:
     payload = {
         "version": data.get("version"),
         "profiles": data.get("profiles") or {},
+        "format_badge_pack": _normalize_badge_pack(data.get("format_badge_pack")) or DEFAULT_FORMAT_BADGE_PACK,
+        "format_pack_digests": format_pack_digests_for_doc(data),
     }
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:24]
@@ -1881,6 +1981,8 @@ def profile_layout_fingerprint(profile_key: str, doc: dict[str, Any] | None = No
     payload = {
         "version": int(data.get("version") or LAYOUT_DOC_VERSION),
         "profile_key": key,
+        "format_badge_pack": _normalize_badge_pack(data.get("format_badge_pack")) or DEFAULT_FORMAT_BADGE_PACK,
+        "format_pack_digests": format_pack_digests_for_profile(prof, data),
         "profile": prof,
     }
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
@@ -1891,9 +1993,12 @@ def profile_layout_fingerprint_for_body(profile_key: str, profile: dict[str, Any
     """Hash a profile body for overlay recipe art (without reading PLACEHOLDER_POSTER_LAYOUTS)."""
     key = str(profile_key or "").strip() or "movie.placeholder.default"
     prof = profile if isinstance(profile, dict) else {"labels": [], "grayscale": False}
+    doc = get_layout_doc()
     payload = {
         "version": int(LAYOUT_DOC_VERSION),
         "profile_key": key,
+        "format_badge_pack": _normalize_badge_pack(doc.get("format_badge_pack")) or DEFAULT_FORMAT_BADGE_PACK,
+        "format_pack_digests": format_pack_digests_for_profile(prof, doc),
         "profile": prof,
     }
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
@@ -2498,6 +2603,10 @@ def sample_tokens_for_profile(profile_key: str) -> dict[str, str]:
         base["AudioChannels"] = "7.1"
         base["Quality"] = "Bluray-2160p"
         base["Edition"] = "Director's Cut"
+        base["ResolutionKey"] = "4k"
+        base["HDRKey"] = "dv"
+        base["AudioKey"] = "truehd_atmos"
+        base["EditionKey"] = "directors_cut"
     return base
 
 
@@ -2506,11 +2615,17 @@ def serialize_layout_catalog() -> dict[str, Any]:
     from services.layout_locale import get_layout_locale, layout_locale_catalog
 
     doc = get_layout_doc()
+    from services.format_badge_packs import serialize_packs_catalog
+
     token_meta = [
         {"name": "FillRectangle", "label": "Fill rectangle"},
         {"name": "Custom", "label": "Text"},
         {"name": "Badge", "label": "Placeholdarr badge"},
         {"name": "Rating", "label": "Rating"},
+        {"name": "Resolution", "label": "Resolution"},
+        {"name": "HDR", "label": "HDR"},
+        {"name": "Audio", "label": "Audio"},
+        {"name": "Edition", "label": "Edition"},
     ]
     grids = {key: {"cols": grid_size_for_profile(key)[0], "rows": grid_size_for_profile(key)[1]} for key in PROFILE_KEYS}
     allowed = {key: [t for t in LABEL_TOKENS if t in tokens_for_profile(key)] for key in PROFILE_KEYS}
@@ -2542,6 +2657,9 @@ def serialize_layout_catalog() -> dict[str, Any]:
             "episode": list(rating_sources_for_media("episode")),
         },
         "rating_art_layouts": list(_RATING_ART_LAYOUTS),
+        "format_badge_pack": str(doc.get("format_badge_pack") or DEFAULT_FORMAT_BADGE_PACK),
+        "format_arted_tokens": sorted(FORMAT_ARTED_TOKENS),
+        "format_badges": serialize_packs_catalog(),
         "size_scale_min": _SIZE_SCALE_MIN,
         "size_scale_max": _SIZE_SCALE_MAX,
         "size_scale_presets": dict(_SIZE_MULT),

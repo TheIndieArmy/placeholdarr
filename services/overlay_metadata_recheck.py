@@ -135,6 +135,11 @@ def compute_placeholder_tokens_hash(tokens: dict[str, Any] | None) -> str:
         "AudioChannels",
         "Quality",
         "Edition",
+        "ResolutionKey",
+        "HDRKey",
+        "AudioKey",
+        "EditionKey",
+        "FormatBadgePack",
         "PLACEHOLDER",
     )
     parts: list[str] = []

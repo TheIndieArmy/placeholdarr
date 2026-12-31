@@ -12,7 +12,9 @@ from services.poster_layouts import (
     _attach_rating_tokens,
     _format_runtime_minutes,
     _genres_short,
+    attach_format_badge_pack_token,
     ensure_layouts_persisted,
+    get_layout_doc,
     get_profile,
     grid_size_for_profile,
     parse_profile_key,
@@ -53,6 +55,20 @@ def jpeg_sha256(data: bytes | None) -> str:
     if not data:
         return ""
     return hashlib.sha256(data).hexdigest()
+
+
+def _arr_filepath_for_tokens(
+    *,
+    entity_type: str,
+    movie: Any = None,
+    episode: Any = None,
+) -> str:
+    kind = str(entity_type or "").strip().lower()
+    if kind == "movie" and movie is not None:
+        return str(getattr(movie, "radarr_filepath", "") or "").strip()
+    if kind == "episode" and episode is not None:
+        return str(getattr(episode, "sonarr_filepath", "") or "").strip()
+    return ""
 
 
 def _ratings_payload_for_server_item(
@@ -272,7 +288,13 @@ def compose_real_poster_jpeg_for_server_item(
         series=arr_series if kind in {"series", "season", "episode"} else None,
         episode=arr_episode if kind == "episode" else None,
         episodes_with_files=episodes_with_files if kind in {"series", "season"} else None,
+        filepath=_arr_filepath_for_tokens(
+            entity_type=et_attach,
+            movie=arr_movie if kind == "movie" else None,
+            episode=arr_episode if kind == "episode" else None,
+        ),
     )
+    attach_format_badge_pack_token(tokens, get_layout_doc())
     tokens["PLACEHOLDER"] = ""
     src = str(source_url or "").strip()
     fp_body = profile if profile_override and isinstance(profile_override, dict) else None
@@ -346,14 +368,17 @@ def compose_real_poster_jpeg(
         episode=episode,
         coming_soon_label=None,
     )
+    et = kind if kind in {"movie", "series", "season", "episode"} else "series"
     tokens = attach_real_media_tokens(
         tokens,
-        entity_type=kind if kind in {"movie", "series", "season", "episode"} else "series",
+        entity_type=et,
         movie=movie,
         series=series,
         episode=episode,
         episodes_with_files=episodes_with_files,
+        filepath=_arr_filepath_for_tokens(entity_type=et, movie=movie, episode=episode),
     )
+    attach_format_badge_pack_token(tokens, get_layout_doc())
     tokens["PLACEHOLDER"] = ""
 
     fingerprint = compute_desired_fingerprint(

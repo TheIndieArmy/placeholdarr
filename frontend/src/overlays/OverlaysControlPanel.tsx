@@ -614,8 +614,8 @@ export function OverlaysControlPanel(props: {
         <div className="h-2 w-2 rounded-full bg-green-500" />
         <span className={`text-[12px] font-headline uppercase tracking-widest ${theme.iconMuted}`}>Poster layouts</span>
       </div>
-      <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 max-w-3xl">
+      <div className="mb-6 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div className="min-w-0 flex-1 max-w-3xl">
           <h1
             className={`text-[32px] font-black tracking-tight font-headline ${isLight ? "text-slate-900" : "text-white"}`}
           >
@@ -626,34 +626,34 @@ export function OverlaysControlPanel(props: {
             Enabled overlays follow the overlay sync schedule (Settings → Library sync).
           </p>
         </div>
-        <div className="flex flex-wrap items-start justify-end gap-2">
-          <input
-            ref={importInputRef}
-            type="file"
-            accept="application/json,.json"
-            className="hidden"
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) void handleImportFile(f);
-            }}
-          />
-          <button
-            type="button"
-            disabled={ioBusy}
-            title="Import overlays from JSON (adds new rows only)"
-            onClick={() => importInputRef.current?.click()}
-            className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[14px] font-headline uppercase tracking-wider disabled:cursor-not-allowed disabled:opacity-40 ${
-              isLight
-                ? "border-slate-200 text-slate-700 hover:bg-slate-50"
-                : "border-[#424753]/60 text-slate-200 hover:bg-[#1e2430]"
-            }`}
-          >
-            <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
-              upload
-            </span>
-            Import
-          </button>
-          <div className="flex flex-col items-stretch gap-2">
+        <div className="flex shrink-0 flex-col items-end gap-2 sm:ml-4">
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <input
+              ref={importInputRef}
+              type="file"
+              accept="application/json,.json"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void handleImportFile(f);
+              }}
+            />
+            <button
+              type="button"
+              disabled={ioBusy}
+              title="Import overlays from JSON (adds new rows only)"
+              onClick={() => importInputRef.current?.click()}
+              className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[14px] font-headline uppercase tracking-wider disabled:cursor-not-allowed disabled:opacity-40 ${
+                isLight
+                  ? "border-slate-200 text-slate-700 hover:bg-slate-50"
+                  : "border-[#424753]/60 text-slate-200 hover:bg-[#1e2430]"
+              }`}
+            >
+              <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
+                upload
+              </span>
+              Import
+            </button>
             <button
               type="button"
               className={`flex items-center justify-center gap-1.5 rounded-lg px-4 py-2 text-[14px] font-headline uppercase tracking-wider ${FG_ON_ACCENT_TEXT_CLASS}`}
@@ -665,23 +665,23 @@ export function OverlaysControlPanel(props: {
               </span>
               New overlay
             </button>
-            {props.onOpenPosterLanguageSettings ? (
-              <button
-                type="button"
-                className={`flex items-center justify-center gap-1.5 rounded-lg border px-4 py-2 text-[14px] font-headline uppercase tracking-wider ${
-                  isLight
-                    ? "border-slate-200 text-slate-700 hover:bg-slate-50"
-                    : "border-[#424753]/60 text-slate-200 hover:bg-[#1e2430]"
-                }`}
-                onClick={props.onOpenPosterLanguageSettings}
-              >
-                <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
-                  translate
-                </span>
-                Poster language
-              </button>
-            ) : null}
           </div>
+          {props.onOpenPosterLanguageSettings ? (
+            <button
+              type="button"
+              className={`flex items-center justify-center gap-1.5 rounded-lg border px-4 py-2 text-[14px] font-headline uppercase tracking-wider ${
+                isLight
+                  ? "border-slate-200 text-slate-700 hover:bg-slate-50"
+                  : "border-[#424753]/60 text-slate-200 hover:bg-[#1e2430]"
+              }`}
+              onClick={props.onOpenPosterLanguageSettings}
+            >
+              <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
+                translate
+              </span>
+              Poster language
+            </button>
+          ) : null}
         </div>
       </div>
 
