@@ -15,11 +15,14 @@ from services.real_art_server_ops import (
     fetch_server_library_item,
     fetch_thumb_token,
     fetch_thumb_token_after_poster_change,
+    list_episode_stubs,
     list_season_stubs,
     normalize_server_type,
+    revert_episode_thumb,
     revert_poster,
     section_provider_index,
     unique_items_for_section,
+    upload_episode_thumb_jpeg,
     upload_poster_jpeg,
 )
 from services.real_art_metadata_cache import (
@@ -60,7 +63,43 @@ _REAL_ART_INDEX_PAGE_SIZE = 250
 _REAL_ART_CANCEL_CHECK_EVERY = 25
 
 
-def _maybe_check_real_art_cancel(task_run_id: int | None, counter: int) -> None:
+def _real_art_commit_and_reset_session(session) -> None:
+    """End the current transaction and clear the identity map (keep the session open)."""
+    try:
+        session.commit()
+    except Exception:
+        try:
+            session.rollback()
+        except Exception:
+            pass
+    try:
+        session.expunge_all()
+    except Exception:
+        pass
+
+
+def _real_art_release_handler_session(session) -> None:
+    """Return the worker pool connection before long HTTP or image I/O (placeholder bake pattern)."""
+    _real_art_commit_and_reset_session(session)
+    try:
+        session.close()
+    except Exception:
+        pass
+
+
+def _maybe_pulse_real_art_collect_session(session, counter: int) -> None:
+    if int(counter) % _REAL_ART_CANCEL_CHECK_EVERY != 0:
+        return
+    _real_art_commit_and_reset_session(session)
+
+
+def _maybe_check_real_art_cancel(
+    task_run_id: int | None,
+    counter: int,
+    session=None,
+) -> None:
+    if session is not None:
+        _maybe_pulse_real_art_collect_session(session, counter)
     if task_run_id is None:
         return
     if int(counter) % _REAL_ART_CANCEL_CHECK_EVERY != 0:
@@ -158,6 +197,8 @@ def _compose_player_first_overlay(
     arr_movie: Any = None,
     arr_series: Any = None,
     arr_season: Any = None,
+    arr_episode: Any = None,
+    episode_number: int | None = None,
     episodes_with_files: list[Any] | None = None,
     recipe_id: int | None = None,
     overwrite_manual: bool | None = None,
@@ -182,9 +223,21 @@ def _compose_player_first_overlay(
         )
     if et == "season" and season_number is not None:
         item.season_number = int(season_number)
+    if et == "episode" and episode_number is not None:
+        item.episode_number = int(episode_number)
+    if et == "episode" and season_number is not None:
+        item.season_number = int(season_number)
     parent_show_item = show_item
     parent_rk = str(parent_rating_key or "").strip()
     if et == "season" and parent_show_item is None and parent_rk:
+        parent_show_item = fetch_server_library_item(
+            st,
+            section_id=sid,
+            item_id=parent_rk,
+            entity_type="series",
+            guid_keys=list(guid_keys or []),
+        )
+    if et == "episode" and parent_show_item is None and parent_rk:
         parent_show_item = fetch_server_library_item(
             st,
             section_id=sid,
@@ -217,7 +270,11 @@ def _compose_player_first_overlay(
         return _PlayerFirstComposeResult(
             None, "", "", "", backup_path, item, parent_show_item, "no_poster_art_source", False
         )
-    meta_source_item = parent_show_item if et == "season" and parent_show_item is not None else item
+    meta_source_item = (
+        parent_show_item
+        if et in {"season", "episode"} and parent_show_item is not None
+        else item
+    )
     enrich_item = parent_show_item if et == "season" and parent_show_item is not None else item
     fetch_meta = (not fingerprint_only) or bool(metadata_force_refresh)
     refresh_outcome: list[str] = []
@@ -264,6 +321,8 @@ def _compose_player_first_overlay(
         arr_movie=arr_movie,
         arr_series=arr_series,
         arr_season=arr_season,
+        arr_episode=arr_episode,
+        episode_number=episode_number,
         episodes_with_files=episodes_with_files,
         profile_override=profile_override,
     )
@@ -475,6 +534,7 @@ def _upsert_state(
     status: str,
     last_error: str | None = None,
     original_backup_path: str | None = None,
+    recipe_id: int | None = None,
 ) -> None:
     st = normalize_server_type(server_type)
     row = _lookup_state(session, server_type=st, section_id=section_id, rating_key=rating_key)
@@ -498,6 +558,8 @@ def _upsert_state(
         row.last_error = str(last_error or "")[:1024] or None
     if original_backup_path is not None:
         row.original_backup_path = str(original_backup_path or "")[:1024] or None
+    if recipe_id is not None:
+        row.recipe_id = int(recipe_id)
     row.updated_at = func.now()
     session.add(row)
 
@@ -668,6 +730,68 @@ def _series_episodes_with_files(session, series_id: int) -> list[Episode]:
             Episode.is_deleted == False,  # noqa: E712
         )
         .all()
+    )
+
+
+def _episode_file_map(session, series_id: int) -> dict[tuple[int, int], Episode]:
+    eps = _series_episodes_with_files(session, int(series_id))
+    if not eps:
+        return {}
+    season_ids = {int(e.season_id) for e in eps}
+    seasons = session.query(Season).filter(Season.id.in_(list(season_ids))).all()
+    sn_by_id = {int(s.id): int(s.season_number) for s in seasons}
+    out: dict[tuple[int, int], Episode] = {}
+    for ep in eps:
+        sn = sn_by_id.get(int(ep.season_id))
+        if sn is None:
+            continue
+        out[(int(sn), int(ep.episode_number))] = ep
+    return out
+
+
+def _has_episode_recipe_attachment(lib: dict[str, Any]) -> bool:
+    attachments = lib.get("recipe_attachments")
+    if isinstance(attachments, list):
+        for row in attachments:
+            if str(row.get("media_type") or "").strip().lower() == "episode":
+                return True
+    return str(lib.get("media_type") or "").strip().lower() == "episode"
+
+
+def _episode_recipe_context(lib: dict[str, Any]) -> _RealLibRecipeCtx | None:
+    if not _has_episode_recipe_attachment(lib):
+        return None
+    attachments = lib.get("recipe_attachments")
+    if isinstance(attachments, list) and attachments:
+        picked = _pick_real_recipe_attachment(attachments, media_type="episode")
+        if picked is not None:
+            att = picked
+        else:
+            return None
+    else:
+        att = _real_recipe_attachment_from_row(lib)
+        if str(att.get("media_type") or "").strip().lower() != "episode":
+            return None
+    pk = str(att.get("profile_key") or lib.get("profile_key") or "")
+    variant = parse_profile_variant(pk)
+    rid = att.get("recipe_id")
+    if rid is None:
+        rid = lib.get("recipe_id")
+    try:
+        recipe_id = int(rid) if rid is not None else None
+    except (TypeError, ValueError):
+        recipe_id = None
+    ow = att.get("overwrite_manual")
+    if ow is not None:
+        overwrite_manual = bool(ow)
+    else:
+        lib_ow = lib.get("overwrite_manual")
+        overwrite_manual = bool(lib_ow) if lib_ow is not None else None
+    return _RealLibRecipeCtx(
+        recipe_id=recipe_id,
+        overwrite_manual=overwrite_manual,
+        profile_key=pk,
+        variants=frozenset({variant}),
     )
 
 
@@ -1289,9 +1413,11 @@ def _collect_season_targets_for_series(
     queued_total: list[int] | None = None,
     collect_stats: dict[str, int] | None = None,
     stream_batch_tracker: _StreamBatchTracker | None = None,
+    scanned_rks: set[str] | None = None,
 ) -> None:
     pending_batch = pending_batch if pending_batch is not None else []
     jobs_created = jobs_created if jobs_created is not None else [0]
+    scan_seen = scanned_rks if scanned_rks is not None else set()
     if not lib.get("include_seasons"):
         return
     server_type = str(lib.get("server_type") or "plex")
@@ -1337,6 +1463,7 @@ def _collect_season_targets_for_series(
                     collect_stats=collect_stats,
                 )
                 break
+            scan_seen.add(srk)
             item_target, reason = _decide_server_season_target(
                 session,
                 server_type=server_type,
@@ -1596,6 +1723,355 @@ def _decide_server_season_target(
     )
 
 
+def _decide_server_episode_target(
+    session,
+    *,
+    server_type: str,
+    section_id: int | str,
+    episode_rating_key: str,
+    season_number: int,
+    episode_number: int,
+    episode_title: str,
+    show_rating_key: str = "",
+    show_title: str = "",
+    show_item: Any = None,
+    show_meta_json: dict[str, Any] | None = None,
+    show_guid_keys: list[str],
+    variants: set[str],
+    fingerprint_only: bool = False,
+    episode_entity_id: int = 0,
+    arr_series: Any = None,
+    arr_season: Any = None,
+    arr_episode: Any = None,
+    recipe_id: int | None = None,
+    overwrite_manual: bool | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    if _is_configured_placeholder_library(server_type, section_id):
+        return None, "placeholder_section_blocked"
+    state_pre = _lookup_state(
+        session, server_type=server_type, section_id=section_id, rating_key=episode_rating_key
+    )
+    from services.overlay_metadata_recheck import real_art_state_needs_metadata_recheck
+
+    metadata_force_refresh = real_art_state_needs_metadata_recheck(state_pre, entity=arr_series)
+    ep_label = f'{show_title} S{int(season_number):02d}E{int(episode_number):02d}'
+    if episode_title:
+        ep_label = f"{ep_label} {episode_title}"
+    composed = _compose_player_first_overlay(
+        session,
+        server_type=server_type,
+        section_id=section_id,
+        rating_key=episode_rating_key,
+        entity_type="episode",
+        guid_keys=list(show_guid_keys or []),
+        title=ep_label,
+        fingerprint_only=fingerprint_only,
+        parent_rating_key=str(show_rating_key or ""),
+        show_title=show_title,
+        season_number=int(season_number),
+        episode_number=int(episode_number),
+        show_item=show_item,
+        show_meta_json=show_meta_json,
+        arr_series=arr_series,
+        arr_season=arr_season,
+        arr_episode=arr_episode,
+        recipe_id=recipe_id,
+        overwrite_manual=overwrite_manual,
+        metadata_force_refresh=metadata_force_refresh,
+    )
+    if composed.skip_reason:
+        if composed.skip_reason == "server_item_metadata_unavailable":
+            return None, "server_episode_metadata_unavailable"
+        return None, composed.skip_reason
+    state = _lookup_state(
+        session, server_type=server_type, section_id=section_id, rating_key=episode_rating_key
+    )
+    if _unchanged_real_art_state(
+        state,
+        fingerprint=composed.fingerprint,
+        jpeg=composed.jpeg,
+        fingerprint_only=fingerprint_only,
+    ):
+        if _slide_unchanged_metadata_recheck(
+            session,
+            state=state,
+            entity=arr_series,
+            fingerprint_only=fingerprint_only,
+            metadata_force_refresh=metadata_force_refresh,
+            metadata_refresh_ok=composed.metadata_refresh_ok,
+            skip_reason=None,
+        ):
+            return None, "unchanged_fingerprint_recheck_slid"
+        return None, "unchanged_fingerprint" if fingerprint_only else "unchanged_fingerprint_and_jpeg"
+    pk = composed.profile_key
+    if parse_profile_variant(pk) not in variants:
+        return None, "profile_variant_not_in_scope"
+    eid = int(episode_entity_id or 0)
+    return (
+        {
+            **_target_dict(
+                server_type=server_type,
+                section_id=section_id,
+                rating_key=episode_rating_key,
+                entity_type="episode",
+                entity_id=eid,
+                profile_key=pk,
+                recipe_id=recipe_id,
+                overwrite_manual=overwrite_manual,
+            ),
+            "title": ep_label,
+            "show_title": show_title,
+            "parent_rating_key": str(show_rating_key or ""),
+            "season_number": int(season_number),
+            "episode_number": int(episode_number),
+            "source_mode": "arr" if eid > 0 else "server",
+            "source_art_url": composed.source_url,
+            "guid_keys": list(show_guid_keys),
+            "original_backup_path": composed.backup_path,
+        },
+        "queued_for_upload",
+    )
+
+
+def _collect_episode_targets_for_series(
+    session,
+    *,
+    lib: dict[str, Any],
+    sid: int | str,
+    section_title: str,
+    series: Series | None,
+    rk: str,
+    title: str,
+    guid_keys: list[str],
+    targets: list[dict[str, Any]],
+    queued_rks: set[str],
+    variants: set[str],
+    fingerprint_only: bool = False,
+    pending_batch: list[dict[str, Any]] | None = None,
+    on_batch=None,
+    task_run_id: int | None = None,
+    source: str = "manual",
+    jobs_created: list[int] | None = None,
+    stream_batches: bool = False,
+    queued_total: list[int] | None = None,
+    collect_stats: dict[str, int] | None = None,
+    stream_batch_tracker: _StreamBatchTracker | None = None,
+    scanned_rks: set[str] | None = None,
+) -> None:
+    pending_batch = pending_batch if pending_batch is not None else []
+    jobs_created = jobs_created if jobs_created is not None else [0]
+    scan_seen = scanned_rks if scanned_rks is not None else set()
+    ep_ctx = _episode_recipe_context(lib)
+    if ep_ctx is None:
+        return
+    lib_recipe_id = ep_ctx.recipe_id
+    lib_overwrite = ep_ctx.overwrite_manual
+    episode_variants = set(ep_ctx.variants)
+    server_type = str(lib.get("server_type") or "plex")
+    ep_map: dict[tuple[int, int], Episode] = {}
+    if series is not None:
+        ep_map = _episode_file_map(session, int(series.id))
+    show_item = fetch_server_library_item(
+        server_type,
+        section_id=sid,
+        item_id=rk,
+        entity_type="series",
+        guid_keys=list(guid_keys or []),
+    )
+    show_meta_row = get_or_fetch_metadata_row(session, show_item) if show_item is not None else None
+    show_meta_json = (
+        show_meta_row.metadata_json
+        if show_meta_row and isinstance(show_meta_row.metadata_json, dict)
+        else {}
+    )
+    season_by_num: dict[int, Season] = {}
+    if series is not None:
+        for season_row in (
+            session.query(Season).filter(Season.series_id == int(series.id)).all()
+        ):
+            season_by_num[int(season_row.season_number)] = season_row
+    for eplex in list_episode_stubs(server_type, rk):
+        sn = int(eplex.get("season_number") or -1)
+        en = int(eplex.get("episode_number") or -1)
+        if sn < 0 or en < 0:
+            continue
+        arr_episode: Episode | None = None
+        arr_season: Season | None = None
+        if series is not None:
+            arr_episode = ep_map.get((sn, en))
+            if arr_episode is None:
+                continue
+            arr_season = season_by_num.get(sn)
+        erk = str(eplex.get("rating_key") or "")
+        if not erk:
+            continue
+        scan_seen.add(erk)
+        ep_title = str(eplex.get("title") or "")
+        item_target, reason = _decide_server_episode_target(
+            session,
+            server_type=server_type,
+            section_id=sid,
+            episode_rating_key=erk,
+            season_number=sn,
+            episode_number=en,
+            episode_title=ep_title,
+            show_rating_key=rk,
+            show_title=title,
+            show_item=show_item,
+            show_meta_json=show_meta_json,
+            show_guid_keys=guid_keys,
+            variants=episode_variants,
+            fingerprint_only=fingerprint_only,
+            episode_entity_id=int(arr_episode.id) if arr_episode is not None else 0,
+            arr_series=series,
+            arr_season=arr_season,
+            arr_episode=arr_episode,
+            recipe_id=lib_recipe_id,
+            overwrite_manual=lib_overwrite,
+        )
+        ep_log_title = f"{title} S{sn:02d}E{en:02d}"
+        decision = "queue" if item_target else "skip"
+        _real_art_log_item(
+            phase="collect",
+            section_id=sid,
+            section_title=section_title,
+            entity_type="episode",
+            title=ep_log_title,
+            rating_key=erk,
+            decision=decision,
+            reason=reason,
+            collect_stats=collect_stats,
+        )
+        if item_target:
+            _append_real_art_target(
+                session,
+                targets,
+                pending_batch,
+                item_target,
+                stream_batches=stream_batches,
+                on_batch=on_batch,
+                task_run_id=task_run_id,
+                source=source,
+                jobs_created=jobs_created,
+                queued_total=queued_total,
+                stream_batch_tracker=stream_batch_tracker,
+                collect_stats=collect_stats,
+            )
+            queued_rks.add(erk)
+
+
+def _collect_server_episode_targets_for_show(
+    session,
+    *,
+    lib: dict[str, Any],
+    sid: int | str,
+    section_title: str,
+    show_rk: str,
+    show_title: str,
+    guid_keys: list[str],
+    targets: list[dict[str, Any]],
+    queued_rks: set[str],
+    variants: set[str],
+    fingerprint_only: bool = False,
+    pending_batch: list[dict[str, Any]] | None = None,
+    on_batch=None,
+    task_run_id: int | None = None,
+    source: str = "manual",
+    jobs_created: list[int] | None = None,
+    stream_batches: bool = False,
+    queued_total: list[int] | None = None,
+    collect_stats: dict[str, int] | None = None,
+    stream_batch_tracker: _StreamBatchTracker | None = None,
+    scanned_rks: set[str] | None = None,
+) -> None:
+    pending_batch = pending_batch if pending_batch is not None else []
+    jobs_created = jobs_created if jobs_created is not None else [0]
+    scan_seen = scanned_rks if scanned_rks is not None else set()
+    ep_ctx = _episode_recipe_context(lib)
+    if ep_ctx is None:
+        return
+    server_type = str(lib.get("server_type") or "plex")
+    lib_recipe_id = ep_ctx.recipe_id
+    lib_overwrite = ep_ctx.overwrite_manual
+    episode_variants = set(ep_ctx.variants)
+    show_item = fetch_server_library_item(
+        server_type,
+        section_id=sid,
+        item_id=show_rk,
+        entity_type="series",
+        guid_keys=guid_keys,
+    )
+    show_meta_row = get_or_fetch_metadata_row(session, show_item) if show_item is not None else None
+    show_meta_json = (
+        show_meta_row.metadata_json
+        if show_meta_row and isinstance(show_meta_row.metadata_json, dict)
+        else {}
+    )
+    for eplex in list_episode_stubs(server_type, show_rk):
+        erk = str(eplex.get("rating_key") or "")
+        if not erk:
+            continue
+        try:
+            sn = int(eplex.get("season_number") if eplex.get("season_number") is not None else -1)
+        except (TypeError, ValueError):
+            sn = -1
+        try:
+            en = int(eplex.get("episode_number") if eplex.get("episode_number") is not None else -1)
+        except (TypeError, ValueError):
+            en = -1
+        if sn < 0 or en < 0:
+            continue
+        scan_seen.add(erk)
+        ep_title = str(eplex.get("title") or "")
+        item_target, reason = _decide_server_episode_target(
+            session,
+            server_type=server_type,
+            section_id=sid,
+            episode_rating_key=erk,
+            season_number=sn,
+            episode_number=en,
+            episode_title=ep_title,
+            show_rating_key=show_rk,
+            show_title=show_title,
+            show_item=show_item,
+            show_meta_json=show_meta_json,
+            show_guid_keys=guid_keys,
+            variants=episode_variants,
+            fingerprint_only=fingerprint_only,
+            recipe_id=lib_recipe_id,
+            overwrite_manual=lib_overwrite,
+        )
+        ep_log_title = f"{show_title} S{sn:02d}E{en:02d}"
+        decision = "queue" if item_target else "skip"
+        _real_art_log_item(
+            phase="collect",
+            section_id=sid,
+            section_title=section_title,
+            entity_type="episode",
+            title=ep_log_title,
+            rating_key=erk,
+            decision=decision,
+            reason=reason,
+            collect_stats=collect_stats,
+        )
+        if item_target:
+            _append_real_art_target(
+                session,
+                targets,
+                pending_batch,
+                item_target,
+                stream_batches=stream_batches,
+                on_batch=on_batch,
+                task_run_id=task_run_id,
+                source=source,
+                jobs_created=jobs_created,
+                queued_total=queued_total,
+                stream_batch_tracker=stream_batch_tracker,
+                collect_stats=collect_stats,
+            )
+            queued_rks.add(erk)
+
+
 def _flush_real_art_target_batch(
     session,
     batch: list[dict[str, Any]],
@@ -1708,6 +2184,7 @@ def _collect_full_library_section(
     series_ids: list[int] | None = None,
     stream_batch_tracker: _StreamBatchTracker | None = None,
     placeholder_path_keys: frozenset[str] | None = None,
+    scanned_rks: set[str] | None = None,
 ) -> None:
     pending_batch = pending_batch if pending_batch is not None else []
     jobs_created = jobs_created if jobs_created is not None else [0]
@@ -1717,13 +2194,17 @@ def _collect_full_library_section(
     server_type = str(lib.get("server_type") or "plex")
     unique = unique_items_for_section(server_type, index)
     queued_rks: set[str] = set()
+    scan_seen = scanned_rks if scanned_rks is not None else set()
     etype = "movie" if stype == "movie" else "series"
-    if (stype == "movie" and "movie" not in kinds) or (stype == "show" and "tv" not in kinds):
+    if stype == "movie" and "movie" not in kinds:
+        return
+    if stype == "show" and "tv" not in kinds and "episode" not in kinds:
         return
     if collect_stats is not None:
         collect_stats["scan_total"] = int(collect_stats.get("scan_total") or 0) + len(unique)
     for scan_i, (rk, hit) in enumerate(unique.items(), start=1):
-        _maybe_check_real_art_cancel(task_run_id, scan_i)
+        _maybe_check_real_art_cancel(task_run_id, scan_i, session)
+        scan_seen.add(str(rk))
         guid_keys = list(hit.get("guid_keys") or [])
         arr_row = _arr_row_for_guid_keys(session, section_type=stype, guid_keys=guid_keys)
         title = str(hit.get("title") or rk)
@@ -1752,7 +2233,7 @@ def _collect_full_library_section(
                 recipe_id=lib_recipe_id,
                 overwrite_manual=lib_overwrite,
             )
-        elif stype == "show" and isinstance(arr_row, Series):
+        elif stype == "show" and isinstance(arr_row, Series) and "tv" in kinds:
             item_target, reason = _decide_series_target(
                 session,
                 server_type=server_type,
@@ -1766,6 +2247,8 @@ def _collect_full_library_section(
                 recipe_id=lib_recipe_id,
                 overwrite_manual=lib_overwrite,
             )
+        elif stype == "show" and "tv" not in kinds and "episode" in kinds:
+            item_target, reason = None, "episode_only_scan"
         else:
             item_target, reason = _decide_server_library_target(
                 session,
@@ -1780,18 +2263,19 @@ def _collect_full_library_section(
                 recipe_id=lib_recipe_id,
                 overwrite_manual=lib_overwrite,
             )
-        decision = "queue" if item_target else "skip"
-        _real_art_log_item(
-            phase="collect",
-            section_id=sid,
-            section_title=section_title,
-            entity_type=etype,
-            title=title,
-            rating_key=rk,
-            decision=decision,
-            reason=reason,
-            collect_stats=collect_stats,
-        )
+        if str(reason or "") != "episode_only_scan":
+            decision = "queue" if item_target else "skip"
+            _real_art_log_item(
+                phase="collect",
+                section_id=sid,
+                section_title=section_title,
+                entity_type=etype,
+                title=title,
+                rating_key=rk,
+                decision=decision,
+                reason=reason,
+                collect_stats=collect_stats,
+            )
         if item_target:
             _append_real_art_target(
                 session,
@@ -1834,7 +2318,33 @@ def _collect_full_library_section(
                 stream_batches=stream_batches,
                 collect_stats=collect_stats,
                 stream_batch_tracker=stream_batch_tracker,
+                scanned_rks=scan_seen,
             )
+            if "episode" in kinds:
+                _collect_episode_targets_for_series(
+                    session,
+                    lib=lib,
+                    sid=sid,
+                    section_title=section_title,
+                    series=arr_row,
+                    rk=rk,
+                    title=title,
+                    guid_keys=guid_keys,
+                    targets=targets,
+                    queued_rks=queued_rks,
+                    variants=item_variants,
+                    fingerprint_only=fingerprint_only,
+                    pending_batch=pending_batch,
+                    on_batch=on_batch,
+                    task_run_id=task_run_id,
+                    source=source,
+                    jobs_created=jobs_created,
+                    queued_total=queued_total,
+                    stream_batches=stream_batches,
+                    collect_stats=collect_stats,
+                    stream_batch_tracker=stream_batch_tracker,
+                    scanned_rks=scan_seen,
+                )
         elif stype == "show" and arr_row is None:
             _collect_server_season_targets_for_show(
                 session,
@@ -1858,6 +2368,30 @@ def _collect_full_library_section(
                 collect_stats=collect_stats,
                 stream_batch_tracker=stream_batch_tracker,
             )
+            if "episode" in kinds:
+                _collect_server_episode_targets_for_show(
+                    session,
+                    lib=lib,
+                    sid=sid,
+                    section_title=section_title,
+                    show_rk=rk,
+                    show_title=title,
+                    guid_keys=guid_keys,
+                    targets=targets,
+                    queued_rks=queued_rks,
+                    variants=item_variants,
+                    fingerprint_only=fingerprint_only,
+                    pending_batch=pending_batch,
+                    on_batch=on_batch,
+                    task_run_id=task_run_id,
+                    source=source,
+                    jobs_created=jobs_created,
+                    queued_total=queued_total,
+                    stream_batches=stream_batches,
+                    collect_stats=collect_stats,
+                    stream_batch_tracker=stream_batch_tracker,
+                    scanned_rks=scan_seen,
+                )
     jc = int(jobs_created[0]) if jobs_created else 0
     _publish_real_art_scan_live(task_run_id, collect_stats, jobs_created=jc)
     logger.info(
@@ -1966,12 +2500,14 @@ def collect_real_art_targets(
     stream_batch_tracker = _StreamBatchTracker() if stream_batches else None
     section_complete = not movie_ids and not series_ids
 
-    for lib in libraries:
+    for lib_index, lib in enumerate(libraries, start=1):
+        _maybe_pulse_real_art_collect_session(session, lib_index)
         server_type = str(lib.get("server_type") or "plex")
         sid = lib["section_id"]
         stype = str(lib.get("section_type") or "movie")
         section_title = str(lib.get("title") or f"section_{sid}")
         scope = str(lib.get("overlay_scope") or real_overlay_scope()).strip().lower()
+        section_scanned: set[str] = set()
         index = section_provider_index(server_type, sid, stype)
         if scope == REAL_POSTER_SCOPE_FULL_LIBRARY:
             logger.debug(
@@ -2003,13 +2539,14 @@ def collect_real_art_targets(
                 series_ids=series_ids,
                 stream_batch_tracker=stream_batch_tracker,
                 placeholder_path_keys=placeholder_path_keys,
+                scanned_rks=section_scanned,
             )
             _maybe_prune_orphan_real_art_after_section(
                 session,
                 server_type=server_type,
                 section_id=sid,
                 index=index,
-                seen_extra=None,
+                seen_extra=section_scanned,
                 section_complete=section_complete,
                 collect_stats=collect_stats,
             )
@@ -2102,14 +2639,15 @@ def collect_real_art_targets(
                         stream_batch_tracker=stream_batch_tracker,
                     )
                     queued_rks.add(rk)
-        if stype == "show" and "tv" in kinds:
+        if stype == "show" and ("tv" in kinds or "episode" in kinds):
             q = session.query(Series).filter(
                 Series.has_files == True,  # noqa: E712
                 Series.is_deleted == False,  # noqa: E712
             )
             if series_ids:
                 q = q.filter(Series.id.in_(list(series_ids)))
-            for series in q.all():
+            for series_index, series in enumerate(q.all(), start=1):
+                _maybe_check_real_art_cancel(task_run_id, series_index, session)
                 title = str(getattr(series, "title", "") or f"series_id={series.id}")
                 tvdb = int(getattr(series, "tvdbid", 0) or 0)
                 tmdb = int(getattr(series, "sonarr_tmdbid", 0) or 0)
@@ -2130,71 +2668,99 @@ def collect_real_art_targets(
                     )
                     continue
                 tv_ctx = _real_lib_recipe_context(lib, media_type="tv")
-                item_target, reason = _decide_series_target(
-                    session,
-                    server_type=server_type,
-                    section_id=sid,
-                    series=series,
-                    hit=hit,
-                    variants=set(tv_ctx.variants),
-                    scope=scope,
-                    fingerprint_only=fingerprint_only,
-                    placeholder_path_keys=placeholder_path_keys,
-                    recipe_id=tv_ctx.recipe_id,
-                    overwrite_manual=tv_ctx.overwrite_manual,
-                )
                 rk = str(hit["rating_key"])
-                decision = "queue" if item_target else "skip"
-                _real_art_log_item(
-                    phase="collect",
-                    section_id=sid,
-                    section_title=section_title,
-                    entity_type="series",
-                    title=title,
-                    rating_key=rk,
-                    decision=decision,
-                    reason=reason,
-                    collect_stats=collect_stats,
-                )
-                if item_target:
-                    _append_real_art_target(
+                section_scanned.add(rk)
+                hit_guid_keys = list(hit.get("guid_keys") or [])
+                if "tv" in kinds:
+                    item_target, reason = _decide_series_target(
                         session,
-                        targets,
-                        pending_batch,
-                        item_target,
-                        stream_batches=stream_batches,
+                        server_type=server_type,
+                        section_id=sid,
+                        series=series,
+                        hit=hit,
+                        variants=set(tv_ctx.variants),
+                        scope=scope,
+                        fingerprint_only=fingerprint_only,
+                        placeholder_path_keys=placeholder_path_keys,
+                        recipe_id=tv_ctx.recipe_id,
+                        overwrite_manual=tv_ctx.overwrite_manual,
+                    )
+                    decision = "queue" if item_target else "skip"
+                    _real_art_log_item(
+                        phase="collect",
+                        section_id=sid,
+                        section_title=section_title,
+                        entity_type="series",
+                        title=title,
+                        rating_key=rk,
+                        decision=decision,
+                        reason=reason,
+                        collect_stats=collect_stats,
+                    )
+                    if item_target:
+                        _append_real_art_target(
+                            session,
+                            targets,
+                            pending_batch,
+                            item_target,
+                            stream_batches=stream_batches,
+                            on_batch=on_batch,
+                            task_run_id=task_run_id,
+                            source=source,
+                            jobs_created=jobs_created,
+                            queued_total=queued_total,
+                            stream_batch_tracker=stream_batch_tracker,
+                        )
+                        queued_rks.add(rk)
+                    _collect_season_targets_for_series(
+                        session,
+                        lib=lib,
+                        sid=sid,
+                        section_title=section_title,
+                        series=series,
+                        rk=rk,
+                        title=title,
+                        guid_keys=hit_guid_keys,
+                        variants=set(tv_ctx.variants),
+                        targets=targets,
+                        queued_rks=queued_rks,
+                        fingerprint_only=fingerprint_only,
+                        pending_batch=pending_batch,
                         on_batch=on_batch,
                         task_run_id=task_run_id,
                         source=source,
                         jobs_created=jobs_created,
                         queued_total=queued_total,
+                        stream_batches=stream_batches,
+                        collect_stats=collect_stats,
                         stream_batch_tracker=stream_batch_tracker,
+                        scanned_rks=section_scanned,
                     )
-                    queued_rks.add(rk)
-                hit_guid_keys = list(hit.get("guid_keys") or [])
-                _collect_season_targets_for_series(
-                    session,
-                    lib=lib,
-                    sid=sid,
-                    section_title=section_title,
-                    series=series,
-                    rk=rk,
-                    title=title,
-                    guid_keys=hit_guid_keys,
-                    variants=set(tv_ctx.variants),
-                    targets=targets,
-                    queued_rks=queued_rks,
-                    fingerprint_only=fingerprint_only,
-                    pending_batch=pending_batch,
-                    on_batch=on_batch,
-                    task_run_id=task_run_id,
-                    source=source,
-                    jobs_created=jobs_created,
-                    queued_total=queued_total,
-                    stream_batches=stream_batches,
-                    collect_stats=collect_stats,
-                    stream_batch_tracker=stream_batch_tracker,
-                )
+                if "episode" in kinds:
+                    _collect_episode_targets_for_series(
+                        session,
+                        lib=lib,
+                        sid=sid,
+                        section_title=section_title,
+                        series=series,
+                        rk=rk,
+                        title=title,
+                        guid_keys=hit_guid_keys,
+                        targets=targets,
+                        queued_rks=queued_rks,
+                        variants=set(),
+                        fingerprint_only=fingerprint_only,
+                        pending_batch=pending_batch,
+                        on_batch=on_batch,
+                        task_run_id=task_run_id,
+                        source=source,
+                        jobs_created=jobs_created,
+                        queued_total=queued_total,
+                        stream_batches=stream_batches,
+                        collect_stats=collect_stats,
+                        stream_batch_tracker=stream_batch_tracker,
+                        scanned_rks=section_scanned,
+                    )
         for guid_key, meta in index.items():
             rk = str(meta.get("rating_key") or "")
             if not rk or rk in queued_rks or rk in logged_rks:
@@ -2231,7 +2797,7 @@ def collect_real_art_targets(
             server_type=server_type,
             section_id=sid,
             index=index,
-            seen_extra=queued_rks,
+            seen_extra=queued_rks | section_scanned,
             section_complete=section_complete,
             collect_stats=collect_stats,
         )
@@ -2514,6 +3080,15 @@ def _load_entity(session, target: dict[str, Any]):
         season = session.query(Season).filter(Season.id == eid).first()
         series = session.query(Series).filter(Series.id == season.series_id).first() if season else None
         return None, series, season
+    if et == "episode":
+        ep = session.query(Episode).filter(Episode.id == eid).first()
+        if ep is None:
+            return None, None, None
+        season = session.query(Season).filter(Season.id == ep.season_id).first()
+        series = (
+            session.query(Series).filter(Series.id == season.series_id).first() if season else None
+        )
+        return None, series, season
     series = session.query(Series).filter(Series.id == eid).first()
     return None, series, None
 
@@ -2528,13 +3103,24 @@ def _apply_target(session, target: dict[str, Any]) -> str:
     guid_keys = list(target.get("guid_keys") or [])
     eid = int(target.get("entity_id") or 0)
     arr_movie, arr_series, arr_season = None, None, None
+    arr_episode: Episode | None = None
     eps: list[Any] | None = None
-    if eid > 0:
+    if et == "episode" and eid > 0:
+        arr_episode = session.query(Episode).filter(Episode.id == eid).first()
+        if arr_episode is not None:
+            arr_season = session.query(Season).filter(Season.id == arr_episode.season_id).first()
+            if arr_season is not None:
+                arr_series = (
+                    session.query(Series).filter(Series.id == arr_season.series_id).first()
+                )
+    elif eid > 0:
         arr_movie, arr_series, arr_season = _load_entity(session, target)
-        if arr_series is not None:
-            eps = _series_episodes_with_files(session, int(arr_series.id))
+    if arr_series is not None:
+        eps = _series_episodes_with_files(session, int(arr_series.id))
     sn_val = target.get("season_number")
     season_num = int(sn_val) if sn_val is not None else None
+    en_val = target.get("episode_number")
+    episode_num = int(en_val) if en_val is not None else None
     recipe_id_raw = target.get("recipe_id")
     try:
         recipe_id_apply = int(recipe_id_raw) if recipe_id_raw is not None else None
@@ -2556,9 +3142,11 @@ def _apply_target(session, target: dict[str, Any]) -> str:
         parent_rating_key=str(target.get("parent_rating_key") or ""),
         show_title=str(target.get("show_title") or ""),
         season_number=season_num,
+        episode_number=episode_num,
         arr_movie=arr_movie,
         arr_series=arr_series,
         arr_season=arr_season,
+        arr_episode=arr_episode,
         episodes_with_files=eps,
         recipe_id=recipe_id_apply,
         overwrite_manual=overwrite_apply,
@@ -2596,44 +3184,62 @@ def _apply_target(session, target: dict[str, Any]) -> str:
         prev_thumb = str(state.uploaded_thumb_token).strip()
     else:
         prev_thumb = fetch_thumb_token(server_type, rk)
-    if not upload_poster_jpeg(server_type, rk, jpeg):
-        _record_apply_failure(
-            session,
+    _real_art_release_handler_session(session)
+    if et == "episode":
+        upload_ok = upload_episode_thumb_jpeg(server_type, rk, jpeg)
+    else:
+        upload_ok = upload_poster_jpeg(server_type, rk, jpeg)
+    if not upload_ok:
+        fail_sess = get_session()
+        try:
+            _record_apply_failure(
+                fail_sess,
+                server_type=server_type,
+                section_id=sid,
+                rating_key=rk,
+                entity_type=et,
+                entity_id=eid,
+                last_error="upload_failed",
+                profile_key=pk,
+                desired_fingerprint=fp,
+            )
+            fail_sess.commit()
+        finally:
+            fail_sess.close()
+        return "upload_failed"
+    thumb = fetch_thumb_token_after_poster_change(server_type, rk, previous_token=prev_thumb)
+    if not thumb:
+        thumb = prev_thumb
+    write_sess = get_session()
+    try:
+        _upsert_state(
+            write_sess,
             server_type=server_type,
             section_id=sid,
             rating_key=rk,
             entity_type=et,
             entity_id=eid,
-            last_error="upload_failed",
             profile_key=pk,
+            layout_hash=profile_layout_fingerprint(pk),
+            source_art_url=source_url,
             desired_fingerprint=fp,
+            uploaded_jpeg_sha256=digest,
+            uploaded_thumb_token=thumb,
+            status="applied",
+            last_error=None,
+            original_backup_path=backup_path,
+            recipe_id=recipe_id_apply,
         )
-        return "upload_failed"
-    thumb = fetch_thumb_token_after_poster_change(server_type, rk, previous_token=prev_thumb)
-    if not thumb:
-        thumb = prev_thumb
-    _upsert_state(
-        session,
-        server_type=server_type,
-        section_id=sid,
-        rating_key=rk,
-        entity_type=et,
-        entity_id=eid,
-        profile_key=pk,
-        layout_hash=profile_layout_fingerprint(pk),
-        source_art_url=source_url,
-        desired_fingerprint=fp,
-        uploaded_jpeg_sha256=digest,
-        uploaded_thumb_token=thumb,
-        status="applied",
-        last_error=None,
-        original_backup_path=backup_path,
-    )
-    applied_state = _lookup_state(session, server_type=server_type, section_id=sid, rating_key=rk)
-    if applied_state is not None:
-        from services.overlay_metadata_recheck import stamp_real_art_content_checked_on_apply
+        applied_state = _lookup_state(
+            write_sess, server_type=server_type, section_id=sid, rating_key=rk
+        )
+        if applied_state is not None:
+            from services.overlay_metadata_recheck import stamp_real_art_content_checked_on_apply
 
-        stamp_real_art_content_checked_on_apply(session, applied_state)
+            stamp_real_art_content_checked_on_apply(write_sess, applied_state)
+        write_sess.commit()
+    finally:
+        write_sess.close()
     return "applied"
 
 
@@ -2735,8 +3341,19 @@ def _revert_target(session, target: dict[str, Any]) -> str:
         f'"{title}" mode={source_mode} {clean_source} clean_jpeg_bytes={len(jpeg) if jpeg else 0}',
         extra={"emoji_type": "refresh"},
     )
+    _real_art_release_handler_session(session)
     reverted_ok = False
-    if jpeg:
+    if entity_type == "episode":
+        if jpeg:
+            reverted_ok = revert_episode_thumb(server_type, rk, clean_jpeg=jpeg, catalog_poster_url=None)
+        elif catalog_poster_url:
+            reverted_ok = revert_episode_thumb(
+                server_type,
+                rk,
+                clean_jpeg=None,
+                catalog_poster_url=catalog_poster_url,
+            )
+    elif jpeg:
         reverted_ok = revert_poster(server_type, rk, clean_jpeg=jpeg, catalog_poster_url=None)
     elif catalog_poster_url:
         reverted_ok = revert_poster(
@@ -2747,33 +3364,39 @@ def _revert_target(session, target: dict[str, Any]) -> str:
         )
         if reverted_ok:
             clean_source = f"{clean_source} via provider emergency"
-    if reverted_ok:
-        row = _lookup_state(session, server_type=server_type, section_id=sid, rating_key=rk)
-        if row:
-            row.status = "reverted"
-            row.uploaded_thumb_token = None
-            row.desired_fingerprint = ""
-            row.last_error = None
-            row.updated_at = func.now()
-            session.add(row)
-        logger.debug(
-            f"Real art revert ok server={server_type} rating_key={rk} "
-            f"bytes={len(jpeg) if jpeg else 0}",
-            extra={"emoji_type": "refresh"},
+    write_sess = get_session()
+    try:
+        if reverted_ok:
+            row = _lookup_state(write_sess, server_type=server_type, section_id=sid, rating_key=rk)
+            if row:
+                row.status = "reverted"
+                row.uploaded_thumb_token = None
+                row.desired_fingerprint = ""
+                row.last_error = None
+                row.updated_at = func.now()
+                write_sess.add(row)
+            write_sess.commit()
+            logger.debug(
+                f"Real art revert ok server={server_type} rating_key={rk} "
+                f"bytes={len(jpeg) if jpeg else 0}",
+                extra={"emoji_type": "refresh"},
+            )
+            return "reverted"
+        logger.warning(
+            f"Real art revert upload failed server={server_type} rating_key={rk}",
+            extra={"emoji_type": "warning"},
         )
-        return "reverted"
-    logger.warning(
-        f"Real art revert upload failed server={server_type} rating_key={rk}",
-        extra={"emoji_type": "warning"},
-    )
-    _mark_overlay_state_retry_after_partial_revert(
-        session,
-        server_type=server_type,
-        section_id=sid,
-        rating_key=rk,
-        last_error="revert_upload_failed",
-    )
-    return "upload_failed"
+        _mark_overlay_state_retry_after_partial_revert(
+            write_sess,
+            server_type=server_type,
+            section_id=sid,
+            rating_key=rk,
+            last_error="revert_upload_failed",
+        )
+        write_sess.commit()
+        return "upload_failed"
+    finally:
+        write_sess.close()
 
 
 def process_real_art_job(session, job: Job) -> dict[str, Any]:
@@ -2845,18 +3468,29 @@ def process_real_art_job(session, job: Job) -> dict[str, Any]:
             status=batch_status,
             label=batch_label,
         )
-    if task_run_id is not None:
-        try:
-            _accumulate_real_art_batch_stats(session, int(task_run_id), stats)
-            _publish_real_art_live_from_task_summary(session, int(task_run_id))
-        except Exception as exc:
-            logger.warning(f"Real art job finish hook failed job_id={job.id}: {exc}")
-    session.commit()
-    if task_run_id is not None:
-        try:
-            try_complete_real_art_task_run(session, int(task_run_id), exclude_job_id=int(job.id))
-        except Exception as exc:
-            logger.warning(f"Real art task completion after commit failed job_id={job.id}: {exc}")
+    finish_sess = get_session()
+    try:
+        if task_run_id is not None:
+            try:
+                _accumulate_real_art_batch_stats(finish_sess, int(task_run_id), stats)
+                _publish_real_art_live_from_task_summary(finish_sess, int(task_run_id))
+            except Exception as exc:
+                logger.warning(f"Real art job finish hook failed job_id={job.id}: {exc}")
+        finish_sess.commit()
+        if task_run_id is not None:
+            try:
+                try_complete_real_art_task_run(
+                    finish_sess, int(task_run_id), exclude_job_id=int(job.id)
+                )
+            except Exception as exc:
+                logger.warning(f"Real art task completion after commit failed job_id={job.id}: {exc}")
+    finally:
+        finish_sess.close()
+    try:
+        if getattr(session, "is_active", False):
+            session.commit()
+    except Exception:
+        pass
     if mode == "revert":
         logger.info(
             f"Real art revert batch done job_id={job.id} targets={total} reverted={stats.get('reverted', 0)} "
@@ -2900,9 +3534,10 @@ def _process_real_art_targets_loop(
         section_title = _section_title_for_id(server_type, sid)
         title = str(target.get("title") or rk or "unknown")
         et = str(target.get("entity_type") or "")
+        target_sess = get_session()
         try:
             if mode == "revert":
-                outcome = _revert_target(session, target)
+                outcome = _revert_target(target_sess, target)
                 if outcome == "reverted":
                     stats["reverted"] += 1
                     decision, reason = "revert", outcome
@@ -2923,7 +3558,7 @@ def _process_real_art_targets_loop(
                     reason=reason,
                 )
             else:
-                outcome = _apply_target(session, target)
+                outcome = _apply_target(target_sess, target)
                 if outcome == "applied":
                     stats["applied"] += 1
                     decision, reason = "apply", "server_poster_uploaded"
@@ -2950,6 +3585,10 @@ def _process_real_art_targets_loop(
                     reason=reason,
                 )
         except Exception as exc:
+            try:
+                target_sess.rollback()
+            except Exception:
+                pass
             stats["failed"] += 1
             err = str(exc)[:200]
             logger.warning(f"real_art target failed: {exc}", extra={"emoji_type": "warning"})
@@ -2964,6 +3603,19 @@ def _process_real_art_targets_loop(
                 decision="fail",
                 reason=f"exception:{err}",
             )
+        finally:
+            try:
+                if getattr(target_sess, "is_active", False):
+                    target_sess.commit()
+            except Exception:
+                try:
+                    target_sess.rollback()
+                except Exception:
+                    pass
+            try:
+                target_sess.close()
+            except Exception:
+                pass
         if tid is not None:
             try:
                 _publish_real_art_upload_tick(

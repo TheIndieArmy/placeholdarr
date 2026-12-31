@@ -729,8 +729,13 @@ def _serialize_recipe(row: OverlayRecipe, attachments: list[dict[str, Any]]) -> 
 
 
 def real_layout_art_for_recipe(recipe: OverlayRecipe) -> dict[str, Any]:
-    media = str(recipe.media_type or "movie")
-    kinds = ["movie"] if media == "movie" else ["tv"]
+    media = str(recipe.media_type or "movie").strip().lower()
+    if media == "movie":
+        kinds = ["movie"]
+    elif media == "episode":
+        kinds = ["episode"]
+    else:
+        kinds = ["tv"]
     return {
         "full": False,
         "kinds": kinds,
@@ -880,8 +885,11 @@ def run_overlay_recipe(recipe_id: int, *, trigger: str = "manual") -> dict[str, 
 
 
 def _real_revert_entity_types(recipe: OverlayRecipe) -> tuple[str, ...]:
-    if str(recipe.media_type or "movie").strip().lower() == "movie":
+    media = str(recipe.media_type or "movie").strip().lower()
+    if media == "movie":
         return ("movie",)
+    if media == "episode":
+        return ("episode",)
     return ("series", "season")
 
 

@@ -1376,17 +1376,13 @@ def season_art_needs_refresh(season: Any, series: Any, series_folder: str, *, ar
     )
 
 
-def series_art_needs_refresh(
+def series_poster_only_art_needs_refresh(
     series: Any,
     series_folder: str | None = None,
-    seasons: list[Any] | None = None,
     *,
     art_ctx=None,
 ) -> bool:
-    """True when ``ensure_series_art`` would rewrite series or season posters.
-
-    Fingerprint/sidecar only (no Arr/TMDB while a caller session may be open).
-    """
+    """True when the show-level ``poster.jpg`` / ``folder.jpg`` sidecar needs a rewrite."""
     folder = series_folder or _resolve_series_folder(series)
     if not folder:
         return False
@@ -1404,7 +1400,7 @@ def series_art_needs_refresh(
         series=series,
         art_ctx=art_ctx,
     )
-    if _candidates_art_needs_refresh(
+    return _candidates_art_needs_refresh(
         out_path,
         candidates,
         mode=mode,
@@ -1415,7 +1411,25 @@ def series_art_needs_refresh(
         art_ctx=art_ctx,
         rolling_entity=series,
         rolling_tokens=layout_kw.get("layout_tokens"),
-    ):
+    )
+
+
+def series_art_needs_refresh(
+    series: Any,
+    series_folder: str | None = None,
+    seasons: list[Any] | None = None,
+    *,
+    art_ctx=None,
+) -> bool:
+    """True when ``ensure_series_art`` would rewrite series or season posters.
+
+    Fingerprint/sidecar only (no Arr/TMDB while a caller session may be open).
+    """
+    folder = series_folder or _resolve_series_folder(series)
+    if not folder:
+        return False
+    folder = os.path.abspath(folder)
+    if series_poster_only_art_needs_refresh(series, series_folder=folder, art_ctx=art_ctx):
         return True
 
     rows = seasons
@@ -1618,6 +1632,9 @@ def _copy_series_poster_to_season(
     layout_rows: int | None = None,
     grayscale: bool | None = None,
     profile_key: str | None = None,
+    rolling_entity: Any = None,
+    rolling_tokens: dict | None = None,
+    stamp_recheck_clock: bool = True,
 ) -> bool:
     """Copy series poster.jpg onto a season poster file and stamp matching meta."""
     if not os.path.isfile(series_poster_path):
@@ -1638,6 +1655,8 @@ def _copy_series_poster_to_season(
         overlay_text=overlay_text,
         grayscale=grayscale,
         profile_key=profile_key,
+        rolling_entity=rolling_entity,
+        rolling_tokens=layout_tokens,
     ):
         return False
     parent = os.path.dirname(os.path.abspath(season_out_path))
@@ -1658,6 +1677,8 @@ def _copy_series_poster_to_season(
         overlay_text=overlay_text,
         grayscale=grayscale,
         profile_key=profile_key,
+        layout_tokens=layout_tokens,
+        stamp_recheck_clock=stamp_recheck_clock,
     )
     _apply_art_file_permissions(season_out_path, season_out_path, meta_path)
     return True
@@ -1848,6 +1869,9 @@ def ensure_series_art(
                 layout_rows=layout_kw.get("layout_rows"),
                 grayscale=layout_kw.get("grayscale"),
                 profile_key=layout_kw.get("profile_key"),
+                rolling_entity=series,
+                rolling_tokens=layout_kw.get("layout_tokens"),
+                stamp_recheck_clock=stamp_recheck_clock,
             ):
                 result.local_art.poster = result.local_art.poster or POSTER_JPEG
                 result.wrote_any = True

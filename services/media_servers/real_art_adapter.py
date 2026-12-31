@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 
-EntityType = Literal["movie", "series", "season"]
+EntityType = Literal["movie", "series", "season", "episode"]
 ServerType = Literal["plex", "jellyfin", "emby"]
 
 
@@ -51,6 +51,7 @@ class ServerLibraryItem:
     ratings: dict[str, float] = field(default_factory=dict)
     stream_info: NormalizedStreamInfo | None = None
     season_number: int | None = None
+    episode_number: int | None = None
 
     def tmdb_id(self) -> int | None:
         raw = self.provider_ids.get("tmdb")
@@ -76,7 +77,13 @@ class RealArtServerAdapter(Protocol):
     def list_season_items(self, series_item_id: str) -> list[ServerLibraryItem]:
         ...
 
+    def list_episode_items(self, series_item_id: str) -> list[ServerLibraryItem]:
+        ...
+
     def upload_poster_jpeg(self, item_id: str, jpeg_bytes: bytes) -> bool:
+        ...
+
+    def upload_episode_thumb_jpeg(self, item_id: str, jpeg_bytes: bytes) -> bool:
         ...
 
     def unlock_poster(self, item_id: str) -> bool:

@@ -9,7 +9,8 @@ from services.media_servers.real_art_adapter import NormalizedStreamInfo, Server
 
 REAL_ART_ITEM_FIELDS = (
     "ProviderIds,ImageTags,LockedFields,MediaSources,OfficialRating,CommunityRating,"
-    "CriticRating,Genres,RunTimeTicks,ProductionYear,Status,PremiereDate,Path,IndexNumber"
+    "CriticRating,Genres,RunTimeTicks,ProductionYear,Status,PremiereDate,Path,"
+    "IndexNumber,ParentIndexNumber"
 )
 
 
@@ -215,6 +216,8 @@ def entity_type_from_item(item: dict[str, Any]) -> str:
         return "movie"
     if itype == "season":
         return "season"
+    if itype == "episode":
+        return "episode"
     if itype in {"series", "tvshow"}:
         return "series"
     return "movie"
@@ -251,11 +254,23 @@ def server_library_item_from_json(
     genres_raw = item.get("Genres") or []
     genres = [str(g) for g in genres_raw if g] if isinstance(genres_raw, list) else []
     season_number = None
+    episode_number = None
     try:
         if et == "season" and item.get("IndexNumber") is not None:
             season_number = int(item["IndexNumber"])
     except (TypeError, ValueError):
         season_number = None
+    if et == "episode":
+        try:
+            if item.get("ParentIndexNumber") is not None:
+                season_number = int(item["ParentIndexNumber"])
+        except (TypeError, ValueError):
+            season_number = None
+        try:
+            if item.get("IndexNumber") is not None:
+                episode_number = int(item["IndexNumber"])
+        except (TypeError, ValueError):
+            episode_number = None
     return ServerLibraryItem(
         server_type=server_type,  # type: ignore[arg-type]
         section_id=str(section_id).strip(),
@@ -275,7 +290,33 @@ def server_library_item_from_json(
         ratings=ratings_from_item(item),
         stream_info=stream_info,
         season_number=season_number,
+        episode_number=episode_number,
     )
+
+
+def server_library_items_from_api_rows(
+    *,
+    server_type: str,
+    items: list[dict[str, Any]],
+    entity_type: str,
+    poster_url_builder: Callable[[str, str], str],
+    section_id: str = "",
+) -> list[ServerLibraryItem]:
+    """Map Jellyfin/Emby search/list JSON rows to ServerLibraryItem without per-item GETs."""
+    rows: list[ServerLibraryItem] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        parsed = server_library_item_from_json(
+            server_type=server_type,
+            section_id=section_id,
+            item=item,
+            entity_type=entity_type,
+            poster_url_builder=poster_url_builder,
+        )
+        if parsed is not None:
+            rows.append(parsed)
+    return rows
 
 
 def _pick_remote_primary_image(

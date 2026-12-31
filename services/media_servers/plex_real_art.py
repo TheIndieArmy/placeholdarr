@@ -262,6 +262,115 @@ def upload_plex_poster_jpeg(
         return False
 
 
+def upload_plex_episode_thumb_jpeg(
+    rating_key: str,
+    jpeg_bytes: bytes,
+    *,
+    lock_poster: bool = True,
+) -> bool:
+    """Upload episode landscape thumb via Plex ``/thumbs`` + active ``/thumb`` select."""
+    if not getattr(settings, "plex_enabled", False):
+        return False
+    plex_url, token = _plex_base_and_token()
+    key = str(rating_key or "").strip()
+    if not plex_url or not token or not key or not jpeg_bytes:
+        return False
+    try:
+        url = f"{plex_url}/library/metadata/{key}/thumbs"
+        headers = {"X-Plex-Token": token, "Content-Type": "image/jpeg"}
+        resp = requests.post(url, data=jpeg_bytes, headers=headers, timeout=90)
+        resp.raise_for_status()
+        resource = _poster_resource_from_upload_xml(resp.text)
+        if not resource:
+            return False
+        full_url = plex_fetch_url(resource)
+        if not full_url:
+            return False
+        thumb_url = f"{plex_url}/library/metadata/{key}/thumb"
+        resp2 = requests.put(
+            thumb_url,
+            headers={"X-Plex-Token": token},
+            params={"url": full_url, "thumb.locked": 1 if lock_poster else 0},
+            timeout=30,
+        )
+        resp2.raise_for_status()
+        logger.info(
+            f"Plex real overlay episode thumb uploaded rating_key={key} bytes={len(jpeg_bytes)}",
+            extra={"emoji_type": "refresh"},
+        )
+        return True
+    except Exception as exc:
+        logger.warning(
+            f"Plex episode thumb upload failed rating_key={key}: {exc}",
+            extra={"emoji_type": "warning"},
+        )
+        return False
+
+
+def list_plex_episode_items(series_rating_key: str) -> list[dict[str, Any]]:
+    """Episode rating keys under a show (``allLeaves``)."""
+    plex_url, token = _plex_base_and_token()
+    key = str(series_rating_key or "").strip()
+    if not plex_url or not token or not key:
+        return []
+    page_size = 5000
+    leaves: list[dict[str, Any]] = []
+    try:
+        url = f"{plex_url}/library/metadata/{key}/allLeaves"
+        offset = 0
+        while True:
+            resp = requests.get(
+                url,
+                headers={"Accept": "application/json", "X-Plex-Token": token},
+                params={"X-Plex-Container-Start": offset, "X-Plex-Container-Size": page_size},
+                timeout=120,
+            )
+            resp.raise_for_status()
+            container = resp.json().get("MediaContainer") or {}
+            batch = container.get("Metadata") or []
+            if not isinstance(batch, list):
+                break
+            leaves.extend([x for x in batch if isinstance(x, dict)])
+            total = container.get("totalSize")
+            try:
+                total_n = int(total) if total is not None else len(leaves)
+            except (TypeError, ValueError):
+                total_n = len(leaves)
+            offset += len(batch)
+            if not batch or offset >= total_n or len(batch) < page_size:
+                break
+    except Exception as exc:
+        logger.debug(f"Plex episode list failed key={key}: {exc}", extra={"emoji_type": "debug"})
+        return []
+    out: list[dict[str, Any]] = []
+    for leaf in leaves:
+        if not isinstance(leaf, dict):
+            continue
+        if str(leaf.get("type") or "").lower() != "episode":
+            continue
+        rk = str(leaf.get("ratingKey") or "").strip()
+        if not rk:
+            continue
+        try:
+            sn = int(leaf.get("parentIndex") if leaf.get("parentIndex") is not None else -1)
+        except (TypeError, ValueError):
+            sn = -1
+        try:
+            en = int(leaf.get("index") if leaf.get("index") is not None else -1)
+        except (TypeError, ValueError):
+            en = -1
+        out.append(
+            {
+                "rating_key": rk,
+                "season_number": sn,
+                "episode_number": en,
+                "title": str(leaf.get("title") or ""),
+                "thumb": str(leaf.get("thumb") or ""),
+            }
+        )
+    return out
+
+
 def unlock_plex_poster(rating_key: str) -> bool:
     plex_url, token = _plex_base_and_token()
     key = str(rating_key or "").strip()
@@ -514,8 +623,21 @@ def fetch_plex_server_library_item(
         et = "series"
     elif et == "season":
         et = "season"
+    elif et == "episode":
+        et = "episode"
     else:
         et = "movie"
+    season_number = None
+    episode_number = None
+    if et == "episode":
+        try:
+            season_number = int(meta.get("parentIndex")) if meta.get("parentIndex") is not None else None
+        except (TypeError, ValueError):
+            season_number = None
+        try:
+            episode_number = int(meta.get("index")) if meta.get("index") is not None else None
+        except (TypeError, ValueError):
+            episode_number = None
     year = None
     try:
         year = int(meta.get("year")) if meta.get("year") else None
@@ -558,6 +680,8 @@ def fetch_plex_server_library_item(
         premiere_date=str(meta.get("originallyAvailableAt") or meta.get("addedAt") or "")[:10],
         ratings=_plex_ratings_from_meta(meta),
         stream_info=stream_info,
+        season_number=season_number,
+        episode_number=episode_number,
     )
 
 
@@ -629,6 +753,28 @@ class PlexRealArtAdapter:
 
     def upload_poster_jpeg(self, item_id: str, jpeg_bytes: bytes) -> bool:
         return upload_plex_poster_jpeg(item_id, jpeg_bytes)
+
+    def upload_episode_thumb_jpeg(self, item_id: str, jpeg_bytes: bytes) -> bool:
+        return upload_plex_episode_thumb_jpeg(item_id, jpeg_bytes)
+
+    def list_episode_items(self, series_item_id: str) -> list["ServerLibraryItem"]:
+        from services.media_servers.real_art_adapter import ServerLibraryItem
+
+        rows: list[ServerLibraryItem] = []
+        for stub in list_plex_episode_items(series_item_id):
+            rk = str(stub.get("rating_key") or "")
+            if not rk:
+                continue
+            item = fetch_plex_server_library_item(
+                section_id=0,
+                rating_key=rk,
+                entity_type="episode",
+            )
+            if item:
+                item.season_number = int(stub.get("season_number") or 0)
+                item.episode_number = int(stub.get("episode_number") or 0)
+                rows.append(item)
+        return rows
 
     def unlock_poster(self, item_id: str) -> bool:
         return unlock_plex_poster(item_id)

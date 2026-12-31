@@ -126,6 +126,8 @@ def compose_real_poster_jpeg_for_server_item(
     arr_movie: Any = None,
     arr_series: Any = None,
     arr_season: Any = None,
+    arr_episode: Any = None,
+    episode_number: int | None = None,
     episodes_with_files: list[Any] | None = None,
     profile_override: dict[str, Any] | None = None,
 ) -> tuple[bytes | None, str, str, dict[str, str], str]:
@@ -136,14 +138,22 @@ def compose_real_poster_jpeg_for_server_item(
         kind = "series"
     elif kind == "season":
         kind = "season"
+    elif kind == "episode":
+        kind = "episode"
     if profile_key:
         pk = str(profile_key).strip()
         _media, _avail, _variant = parse_profile_key(pk)
         if _avail == "real":
             pk = pick_profile_key(_media, coming_soon=False, availability="real")
     else:
-        pk = resolve_real_profile(entity_type=kind if kind != "season" else "series")
-    media_kind = "movie" if kind == "movie" else "tv"
+        profile_et = "series" if kind == "season" else kind
+        pk = resolve_real_profile(entity_type=profile_et)
+    if kind == "movie":
+        media_kind = "movie"
+    elif kind == "episode":
+        media_kind = "episode"
+    else:
+        media_kind = "tv"
     if profile_override and isinstance(profile_override, dict):
         profile = profile_override
     else:
@@ -151,12 +161,17 @@ def compose_real_poster_jpeg_for_server_item(
     labels = list(profile.get("labels") or [])
     cols, rows = grid_size_for_profile(pk)
     meta = dict(metadata_json or {})
-    tokens = resolve_label_tokens(media_kind=media_kind)
-    parent = parent_show_item if kind == "season" else None
+    tokens = resolve_label_tokens(
+        media_kind=media_kind,
+        series=arr_series if kind == "episode" else None,
+        season=arr_season if kind == "episode" else None,
+        episode=arr_episode if kind == "episode" else None,
+    )
+    parent = parent_show_item if kind in {"season", "episode"} else None
     display_title = str(title or "").strip()
     if parent is not None and getattr(parent, "title", ""):
         display_title = str(parent.title)
-    elif server_item is not None and kind != "season":
+    elif server_item is not None and kind not in {"season", "episode"}:
         display_title = str(getattr(server_item, "title", "") or display_title)
     elif not display_title and server_item is not None:
         display_title = str(getattr(server_item, "title", "") or "")
@@ -174,6 +189,26 @@ def compose_real_poster_jpeg_for_server_item(
             season_number=int(sn_raw) if sn_raw is not None else None,
             season_name=season_title or None,
         )
+    if kind == "episode":
+        sn_raw = season_number if season_number is not None else getattr(server_item, "season_number", None)
+        en_raw = episode_number if episode_number is not None else getattr(server_item, "episode_number", None)
+        ep_title = ""
+        if arr_episode is not None:
+            ep_title = str(getattr(arr_episode, "title", "") or "").strip()
+        elif server_item is not None:
+            ep_title = str(getattr(server_item, "title", "") or "").strip()
+        populate_season_episode_token_fields(
+            tokens,
+            season=arr_season,
+            episode=arr_episode,
+            series_title=display_title,
+            season_number=int(sn_raw) if sn_raw is not None else None,
+            season_name=None,
+        )
+        if ep_title and not str(tokens.get("Episode") or "").strip():
+            tokens["Episode"] = ep_title
+        if en_raw is not None and not str(tokens.get("EpisodeNumber") or "").strip():
+            tokens["EpisodeNumber"] = str(int(en_raw))
     year_val = meta.get("year")
     if parent is not None and getattr(parent, "year", None):
         year_val = parent.year
@@ -234,8 +269,8 @@ def compose_real_poster_jpeg_for_server_item(
         tokens,
         entity_type=et_attach,
         movie=arr_movie if kind == "movie" else None,
-        series=arr_series if kind in {"series", "season"} else None,
-        episode=None,
+        series=arr_series if kind in {"series", "season", "episode"} else None,
+        episode=arr_episode if kind == "episode" else None,
         episodes_with_files=episodes_with_files if kind in {"series", "season"} else None,
     )
     tokens["PLACEHOLDER"] = ""
@@ -252,7 +287,7 @@ def compose_real_poster_jpeg_for_server_item(
         jpeg = composite_poster_to_jpeg_bytes(
             src or None,
             COMPOSE_MODE,
-            landscape=False,
+            landscape=(kind == "episode"),
             layout_labels=labels,
             layout_tokens=tokens,
             layout_cols=cols,

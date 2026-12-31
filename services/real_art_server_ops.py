@@ -9,6 +9,7 @@ from services.media_servers.emby_real_art import (
     fetch_emby_poster_locked,
     fetch_emby_server_library_item,
     fetch_emby_thumb_token,
+    list_emby_episode_items,
     list_emby_season_items,
     revert_emby_poster,
     upload_emby_poster_jpeg,
@@ -18,6 +19,7 @@ from services.media_servers.jellyfin_real_art import (
     fetch_jellyfin_server_library_item,
     fetch_jellyfin_thumb_token,
     jellyfin_section_provider_index,
+    list_jellyfin_episode_items,
     list_jellyfin_season_items,
     revert_jellyfin_poster,
     upload_jellyfin_poster_jpeg,
@@ -27,10 +29,12 @@ from services.media_servers.plex_real_art import (
     fetch_plex_poster_locked,
     fetch_plex_server_library_item,
     fetch_plex_thumb_token,
+    list_plex_episode_items,
     list_plex_season_items,
     plex_section_provider_index,
     unique_plex_items_by_rating_key,
     unlock_plex_poster,
+    upload_plex_episode_thumb_jpeg,
     upload_plex_poster_jpeg,
 )
 from core.logger import logger
@@ -207,6 +211,26 @@ def upload_poster_jpeg(server_type: str, item_id: str, jpeg_bytes: bytes) -> boo
     return ok
 
 
+def upload_episode_thumb_jpeg(server_type: str, item_id: str, jpeg_bytes: bytes) -> bool:
+    st = normalize_server_type(server_type)
+    ok = False
+    if st == "jellyfin":
+        ok = upload_jellyfin_poster_jpeg(item_id, jpeg_bytes)
+    elif st == "emby":
+        ok = upload_emby_poster_jpeg(item_id, jpeg_bytes)
+    else:
+        ok = upload_plex_episode_thumb_jpeg(item_id, jpeg_bytes)
+    if ok and st == "plex":
+        refresh_result = refresh_poster_art_on_server(st, item_id)
+        if refresh_result not in {"ok", "skipped", "skipped_no_item_id"}:
+            logger.warning(
+                f"Real art episode thumb uploaded but player refresh weak server={st} item={item_id} "
+                f"result={refresh_result}",
+                extra={"emoji_type": "warning"},
+            )
+    return ok
+
+
 def revert_poster(
     server_type: str,
     item_id: str,
@@ -246,6 +270,43 @@ def revert_poster(
     return ok
 
 
+def revert_episode_thumb(
+    server_type: str,
+    item_id: str,
+    *,
+    clean_jpeg: bytes | None = None,
+    catalog_poster_url: str | None = None,
+) -> bool:
+    st = normalize_server_type(server_type)
+    catalog = str(catalog_poster_url or "").strip()
+    if catalog and not catalog.startswith("http"):
+        catalog = None
+    ok = False
+    if st == "jellyfin":
+        ok = bool(
+            revert_jellyfin_poster(
+                item_id,
+                clean_jpeg=clean_jpeg,
+                catalog_poster_url=catalog,
+            )
+        )
+    elif st == "emby":
+        ok = bool(
+            revert_emby_poster(
+                item_id,
+                clean_jpeg=clean_jpeg,
+                catalog_poster_url=catalog,
+            )
+        )
+    elif clean_jpeg:
+        ok = upload_plex_episode_thumb_jpeg(item_id, clean_jpeg, lock_poster=False)
+        if ok:
+            unlock_plex_poster(item_id)
+    if ok and st == "plex":
+        refresh_poster_art_on_server(st, item_id)
+    return ok
+
+
 def unlock_poster(server_type: str, item_id: str) -> bool:
     st = normalize_server_type(server_type)
     if st == "plex":
@@ -260,3 +321,12 @@ def list_season_stubs(server_type: str, series_item_id: str) -> list[dict[str, A
     if st == "emby":
         return list_emby_season_items(series_item_id)
     return list_plex_season_items(series_item_id)
+
+
+def list_episode_stubs(server_type: str, series_item_id: str) -> list[dict[str, Any]]:
+    st = normalize_server_type(server_type)
+    if st == "jellyfin":
+        return list_jellyfin_episode_items(series_item_id)
+    if st == "emby":
+        return list_emby_episode_items(series_item_id)
+    return list_plex_episode_items(series_item_id)

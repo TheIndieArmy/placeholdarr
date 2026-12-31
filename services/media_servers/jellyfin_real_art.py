@@ -15,6 +15,7 @@ from services.media_servers.jf_emby_real_art_common import (
     build_provider_index,
     restore_primary_from_remote_catalog,
     server_library_item_from_json,
+    server_library_items_from_api_rows,
     thumb_token_from_item,
 )
 from services.media_servers.real_art_adapter import ServerLibraryItem
@@ -302,6 +303,52 @@ def list_jellyfin_season_items(series_item_id: str) -> list[dict[str, Any]]:
     return seasons
 
 
+def list_jellyfin_episode_search_items(series_item_id: str) -> list[dict[str, Any]]:
+    if not _enabled():
+        return []
+    sid = str(series_item_id or "").strip()
+    if not sid:
+        return []
+    return jellyfin_search_items(
+        {
+            "ParentId": sid,
+            "Recursive": True,
+            "IncludeItemTypes": "Episode",
+            "Fields": REAL_ART_ITEM_FIELDS,
+            "EnableImageTypes": "Primary",
+            "Limit": 5000,
+        }
+    )
+
+
+def list_jellyfin_episode_items(series_item_id: str) -> list[dict[str, Any]]:
+    eps: list[dict[str, Any]] = []
+    for item in list_jellyfin_episode_search_items(series_item_id):
+        if not isinstance(item, dict):
+            continue
+        iid = str(item.get("Id") or "").strip()
+        if not iid:
+            continue
+        try:
+            sn = int(item.get("ParentIndexNumber") if item.get("ParentIndexNumber") is not None else -1)
+        except (TypeError, ValueError):
+            sn = -1
+        try:
+            en = int(item.get("IndexNumber") if item.get("IndexNumber") is not None else -1)
+        except (TypeError, ValueError):
+            en = -1
+        eps.append(
+            {
+                "rating_key": iid,
+                "season_number": sn,
+                "episode_number": en,
+                "thumb": thumb_token_from_item(item),
+                "title": str(item.get("Name") or ""),
+            }
+        )
+    return eps
+
+
 class JellyfinRealArtAdapter:
     def fetch_library_item(
         self,
@@ -334,6 +381,18 @@ class JellyfinRealArtAdapter:
 
     def upload_poster_jpeg(self, item_id: str, jpeg_bytes: bytes) -> bool:
         return upload_jellyfin_poster_jpeg(item_id, jpeg_bytes)
+
+    def upload_episode_thumb_jpeg(self, item_id: str, jpeg_bytes: bytes) -> bool:
+        return upload_jellyfin_poster_jpeg(item_id, jpeg_bytes)
+
+    def list_episode_items(self, series_item_id: str) -> list[ServerLibraryItem]:
+        return server_library_items_from_api_rows(
+            server_type="jellyfin",
+            items=list_jellyfin_episode_search_items(series_item_id),
+            entity_type="episode",
+            poster_url_builder=lambda iid, tag: jellyfin_primary_image_url(iid, tag),
+            section_id="",
+        )
 
     def unlock_poster(self, item_id: str) -> bool:
         return revert_jellyfin_poster(item_id)

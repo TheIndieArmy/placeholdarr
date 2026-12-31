@@ -983,6 +983,14 @@ export function OverlaysControlPanel(props: {
               <p className={`mt-1 text-[14px] leading-relaxed ${theme.muted}`}>
                 Choose which libraries use this overlay. Changes apply when you save.
               </p>
+              {libraryModal.recipe.lane === "real" &&
+              libraryModal.recipe.media_type === "episode" &&
+              libraryModal.selected.size > 0 ? (
+                <p className="mt-3 text-[13px] leading-relaxed text-amber-200/90 border border-amber-500/35 rounded-lg px-3 py-2">
+                  Real episode overlays upload one landscape thumb per episode in each selected TV library. The first
+                  run can take a long time when a library has many episodes.
+                </p>
+              ) : null}
             </div>
             <div className="max-h-[min(28rem,60vh)] overflow-y-auto px-5 py-4 space-y-4">
               {libraryModal.loading ? (

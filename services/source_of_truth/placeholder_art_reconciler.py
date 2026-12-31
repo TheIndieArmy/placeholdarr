@@ -1757,6 +1757,7 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
     api_deliver_series: list[tuple] = []
     processed_movies: set[int] = set()
     processed_series: set[int] = set()
+    series_season_only_bake: set[int] = set()
     loop_pos = [0]
     started = time.monotonic()
     stop_hb = threading.Event()
@@ -1886,7 +1887,10 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
             series_folder_abs = os.path.abspath(str(series_folder or "")) if series_folder else ""
             from services.placeholder_poster_art import (
                 _series_or_season_banner_state,
+                ensure_season_art,
+                season_art_needs_refresh,
                 series_art_needs_refresh,
+                series_poster_only_art_needs_refresh,
             )
 
             _stext, coming_soon_tv, _slabel = _series_or_season_banner_state(
@@ -1900,12 +1904,19 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
                         from services.placeholder_art_delivery import strip_composited_sidecar_for_released
 
                         strip_composited_sidecar_for_released(series_folder_abs, media_kind="tv")
-                    if series_art_needs_refresh(series, series_folder=series_folder_abs):
+                    series_needs = series_art_needs_refresh(series, series_folder=series_folder_abs)
+                    show_poster_needs = series_poster_only_art_needs_refresh(
+                        series, series_folder=series_folder_abs
+                    )
+                    overlay_due = bool(getattr(series, "overlay_recheck_due", False))
+                    if series_needs and (show_poster_needs or overlay_due):
                         series_result = ensure_series_art(
                             series,
                             series_folder=series_folder,
                             stamp_recheck_clock=stamp_recheck_clock,
                         )
+                    elif series_needs:
+                        series_season_only_bake.add(sid)
                     pk_tv = _profile_key_for_entity(media_kind="tv", coming_soon=bool(coming_soon_tv))
                     api_deliver_series.append(
                         (series, series_folder_abs, bool(coming_soon_tv), pk_tv, item.get("placeholder"))
@@ -1927,6 +1938,24 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
 
                     if sidecar_refresh_needed(bool(coming_soon_tv)):
                         sidecar_refresh_series.append(series)
+
+            if (
+                season
+                and series_folder_abs
+                and sid in series_season_only_bake
+                and season_art_needs_refresh(season, series, series_folder_abs)
+            ):
+                season_only_result = ensure_season_art(
+                    season,
+                    series,
+                    series_folder_abs,
+                    stamp_recheck_clock=stamp_recheck_clock,
+                )
+                if season_only_result.wrote_any:
+                    wrote += 1
+                    for k, v in season_only_result.art_counts.items():
+                        batch_counts[k] = int(batch_counts.get(k, 0)) + int(v)
+                    refresh_paths.add(series_folder_abs)
 
             if not episode or not season or not path:
                 continue

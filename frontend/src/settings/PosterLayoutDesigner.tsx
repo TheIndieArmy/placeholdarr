@@ -2963,20 +2963,12 @@ export default function PosterLayoutDesigner(props: Props) {
           ))}
           <span className="self-center text-slate-600 px-1">·</span>
           {AVAILABILITY_TABS.map((tab) => {
-            const realSoon = tab.availability === "real" && kind === "episode";
             const active = availability === tab.availability;
             return (
               <button
                 key={tab.availability}
                 type="button"
-                disabled={realSoon}
-                title={
-                  realSoon
-                    ? "Episode real posters are not overlaid in Phase 1"
-                    : undefined
-                }
                 onClick={() => {
-                  if (realSoon) return;
                   const nextAvailability = tab.availability;
                   setAvailability(nextAvailability);
                   if (nextAvailability === "real" && variant === "coming_soon") {
@@ -2986,14 +2978,10 @@ export default function PosterLayoutDesigner(props: Props) {
                   setCopyMenuOpen(false);
                 }}
                 className={`px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border ${
-                  realSoon
-                    ? "cursor-not-allowed border-[#424753]/25 text-slate-600 opacity-55"
-                    : active
-                      ? ""
-                      : "border-[#424753]/40 text-slate-400 hover:text-slate-200"
+                  active ? "" : "border-[#424753]/40 text-slate-400 hover:text-slate-200"
                 }`}
                 style={
-                  !realSoon && active
+                  active
                     ? { borderColor: props.accentHex, color: props.accentHex, backgroundColor: `${props.accentHex}14` }
                     : undefined
                 }
