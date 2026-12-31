@@ -12,6 +12,7 @@ from services.poster_layouts import CONFIG_KEY, PROFILE_KEYS, get_layout_doc, pa
 
 MIGRATED_KEY_V1 = "OVERLAY_RECIPES_MIGRATED_V1"
 MIGRATED_KEY = "OVERLAY_RECIPES_MIGRATED_V2"
+EPISODE_PLACEHOLDER_ATTACH_KEY = "OVERLAY_EPISODE_PLACEHOLDER_ATTACH_V1"
 
 OVERLAY_EXPORT_FORMAT = "placeholdarr.overlays"
 OVERLAY_EXPORT_FORMAT_VERSION = 1
@@ -64,6 +65,13 @@ def _set_flag(session, key: str, value: bool = True) -> None:
         row.value = "true" if value else "false"
         row.value_type = "bool"
     session.add(row)
+
+
+def recipe_has_overlay_content(recipe: OverlayRecipe) -> bool:
+    """True when a recipe layout has labels/grayscale worth applying (episode slots need this)."""
+    pk = str(recipe.legacy_profile_key or recipe_profile_key(recipe)).strip()
+    body = profile_body_for_recipe(recipe)
+    return should_migrate_profile_to_overlay(pk, body)
 
 
 def should_migrate_profile_to_overlay(profile_key: str, prof: dict[str, Any] | None) -> bool:
@@ -121,8 +129,17 @@ def ensure_overlay_recipes_migrated() -> dict[str, Any]:
     session = get_session()
     try:
         if _flag_is_true(session, MIGRATED_KEY):
+            recipe_by_key = _recipe_index_by_profile_key(session)
+            episode_attached = 0
+            if not _flag_is_true(session, EPISODE_PLACEHOLDER_ATTACH_KEY):
+                episode_attached = _sync_episode_placeholder_attachments_from_tv(session, recipe_by_key)
+                _set_flag(session, EPISODE_PLACEHOLDER_ATTACH_KEY, True)
+                session.commit()
             count = session.query(OverlayRecipe).count()
-            return {"ok": True, "migrated": False, "recipe_count": count}
+            out = {"ok": True, "migrated": False, "recipe_count": count}
+            if episode_attached:
+                out["episode_placeholder_attachments_added"] = episode_attached
+            return out
         doc = get_layout_doc()
         profiles = doc.get("profiles") if isinstance(doc.get("profiles"), dict) else {}
         created = 0
@@ -217,6 +234,123 @@ def _auto_attach_placeholder_libraries(session, recipe_by_key: dict[str, Overlay
             if media == "tv" and stype not in {"show", "tv"}:
                 continue
             _attach_library_row(session, recipe, st, sid, stype, title, replace=True)
+            if media == "tv":
+                _attach_episode_placeholder_for_tv_section(
+                    session, recipe_by_key, variant, st, sid, stype, title, replace=True
+                )
+
+
+def _attach_episode_placeholder_for_tv_section(
+    session,
+    recipe_by_key: dict[str, OverlayRecipe],
+    variant: str,
+    server_type: str,
+    section_id: str,
+    section_type: str,
+    library_title: str,
+    *,
+    replace: bool,
+) -> bool:
+    ep_key = f"episode.placeholder.{variant}"
+    ep_recipe = recipe_by_key.get(ep_key)
+    if ep_recipe is None or not recipe_has_overlay_content(ep_recipe):
+        return False
+    _attach_library_row(
+        session,
+        ep_recipe,
+        server_type,
+        section_id,
+        section_type,
+        library_title,
+        replace=replace,
+    )
+    return True
+
+
+def _sync_episode_placeholder_attachments_from_tv(
+    session,
+    recipe_by_key: dict[str, OverlayRecipe],
+) -> int:
+    """Mirror episode.placeholder attachments onto every TV placeholder library slot that has tv.placeholder."""
+    added = 0
+    tv_attachments = (
+        session.query(OverlayLibraryAttachment)
+        .filter(
+            OverlayLibraryAttachment.lane == "placeholder",
+            OverlayLibraryAttachment.media_type == "tv",
+        )
+        .all()
+    )
+    for att in tv_attachments:
+        variant = str(att.variant or "default").strip().lower()
+        if variant not in {"default", "coming_soon"}:
+            continue
+        before = (
+            session.query(OverlayLibraryAttachment)
+            .filter(
+                OverlayLibraryAttachment.lane == "placeholder",
+                OverlayLibraryAttachment.media_type == "episode",
+                OverlayLibraryAttachment.variant == variant,
+                OverlayLibraryAttachment.server_type == att.server_type,
+                OverlayLibraryAttachment.section_id == att.section_id,
+            )
+            .count()
+        )
+        if _attach_episode_placeholder_for_tv_section(
+            session,
+            recipe_by_key,
+            variant,
+            str(att.server_type or "plex").strip().lower(),
+            _section_id_str(att.section_id),
+            str(att.section_type or "show").strip().lower(),
+            str(att.library_title or ""),
+            replace=False,
+        ):
+            after = (
+                session.query(OverlayLibraryAttachment)
+                .filter(
+                    OverlayLibraryAttachment.lane == "placeholder",
+                    OverlayLibraryAttachment.media_type == "episode",
+                    OverlayLibraryAttachment.variant == variant,
+                    OverlayLibraryAttachment.server_type == att.server_type,
+                    OverlayLibraryAttachment.section_id == att.section_id,
+                )
+                .count()
+            )
+            if after > before:
+                added += 1
+    if added:
+        logger.info(
+            f"Episode placeholder overlay attachments mirrored from TV slots: added={added}",
+            extra={"emoji_type": "info"},
+        )
+    return added
+
+
+def _mirror_episode_attachments_after_tv_recipe_change(
+    session,
+    recipe: OverlayRecipe,
+    libraries: list[dict[str, Any]],
+    *,
+    replace: bool,
+) -> None:
+    if str(recipe.lane or "").strip().lower() != "placeholder":
+        return
+    if str(recipe.media_type or "").strip().lower() != "tv":
+        return
+    variant = str(recipe.variant or "default").strip().lower()
+    recipe_by_key = _recipe_index_by_profile_key(session)
+    for lib in libraries:
+        if not isinstance(lib, dict):
+            continue
+        enriched = _enrich_library_payload(lib)
+        st = str(enriched.get("server_type") or "plex").strip().lower()
+        sid = _section_id_str(enriched.get("section_id"))
+        stype = str(enriched.get("section_type") or "show").strip().lower()
+        title = str(enriched.get("title") or enriched.get("library_title") or sid)
+        _attach_episode_placeholder_for_tv_section(
+            session, recipe_by_key, variant, st, sid, stype, title, replace=replace
+        )
 
 
 def _migrate_legacy_real_library_attachments(session, recipe_by_key: dict[str, OverlayRecipe]) -> None:
@@ -425,6 +559,9 @@ def attach_libraries(recipe_id: int, libraries: list[dict[str, Any]], *, replace
                 replace=replace,
             )
             attached.append(_serialize_attachment(att))
+        _mirror_episode_attachments_after_tv_recipe_change(
+            session, recipe, libraries, replace=replace
+        )
         session.commit()
         return _serialize_recipe(recipe, attached)
     except Exception:
@@ -489,6 +626,9 @@ def sync_recipe_libraries(recipe_id: int, libraries: list[dict[str, Any]]) -> di
             session.query(OverlayLibraryAttachment)
             .filter(OverlayLibraryAttachment.recipe_id == int(recipe_id))
             .all()
+        )
+        _mirror_episode_attachments_after_tv_recipe_change(
+            session, recipe, validated, replace=True
         )
         session.commit()
         return _serialize_recipe(recipe, [_serialize_attachment(a) for a in attachments])

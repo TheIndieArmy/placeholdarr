@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 from services.overlay_recipes import (
     MIGRATED_KEY,
+    recipe_has_overlay_content,
     should_migrate_profile_to_overlay,
     _library_matches_recipe,
     profile_body_for_recipe,
@@ -61,6 +62,27 @@ def test_should_migrate_selective_policy():
     assert not should_migrate_profile_to_overlay(
         "episode.placeholder.default", {"labels": [], "grayscale": False}
     )
+
+
+def test_recipe_has_overlay_content_episode():
+    empty = OverlayRecipe(
+        name="Ep",
+        lane="placeholder",
+        media_type="episode",
+        variant="default",
+        layout_json={"labels": [], "grayscale": False},
+        legacy_profile_key="episode.placeholder.default",
+    )
+    assert recipe_has_overlay_content(empty) is False
+    with_badge = OverlayRecipe(
+        name="Ep",
+        lane="placeholder",
+        media_type="episode",
+        variant="default",
+        layout_json={"labels": [{"token": "Badge"}], "grayscale": False},
+        legacy_profile_key="episode.placeholder.default",
+    )
+    assert recipe_has_overlay_content(with_badge) is True
 
 
 @patch("services.overlay_recipes.get_layout_doc")

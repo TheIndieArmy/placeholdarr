@@ -149,6 +149,88 @@ def plex_section_provider_index(section_id: int, section_type: str) -> dict[str,
     return out
 
 
+def _plex_local_tag(tag: str) -> str:
+    return str(tag or "").split("}")[-1]
+
+
+def _plex_iter_local(root: ET.Element, local_name: str):
+    name = str(local_name or "").strip()
+    if not name:
+        return
+    for elem in root.iter():
+        if _plex_local_tag(elem.tag) == name:
+            yield elem
+
+
+def _photo_resource_from_attribs(attrib: dict[str, str]) -> str | None:
+    for attr in ("key", "url"):
+        raw = str(attrib.get(attr) or "").strip()
+        if raw:
+            return raw
+    return None
+
+
+def _list_plex_poster_resources(rating_key: str) -> list[dict[str, str]]:
+    """List custom poster resources from Plex ``/posters`` (namespace-safe)."""
+    plex_url, token = _plex_base_and_token()
+    key = str(rating_key or "").strip()
+    if not plex_url or not token or not key:
+        return []
+    try:
+        url = f"{plex_url}/library/metadata/{key}/posters"
+        resp = requests.get(url, headers={"X-Plex-Token": token}, timeout=30)
+        resp.raise_for_status()
+        root = ET.fromstring(resp.content)
+    except Exception as exc:
+        logger.debug(
+            f"Plex poster list failed rating_key={key}: {exc}",
+            extra={"emoji_type": "debug"},
+        )
+        return []
+    out: list[dict[str, str]] = []
+    for photo in _plex_iter_local(root, "Photo"):
+        resource = _photo_resource_from_attribs(photo.attrib)
+        if not resource:
+            continue
+        out.append(
+            {
+                "resource": resource,
+                "id": str(photo.attrib.get("id") or photo.attrib.get("ratingKey") or ""),
+                "selected": str(photo.attrib.get("selected") or "0"),
+                "provider": str(photo.attrib.get("provider") or ""),
+            }
+        )
+    return out
+
+
+def _pick_plex_poster_resource_after_upload(
+    rating_key: str,
+    *,
+    previous_thumb: str | None = None,
+) -> str | None:
+    """Choose a poster resource after POST when the upload response XML is empty."""
+    photos = _list_plex_poster_resources(rating_key)
+    if not photos:
+        return None
+    prev = str(previous_thumb or "").strip() or None
+
+    def _score(row: dict[str, str]) -> tuple[int, int, int]:
+        resource = str(row.get("resource") or "")
+        provider = str(row.get("provider") or "").lower()
+        selected = str(row.get("selected") or "0") == "1"
+        pid = str(row.get("id") or "")
+        try:
+            id_num = int(pid)
+        except ValueError:
+            id_num = 0
+        thumb_match = 1 if prev and prev in resource else 0
+        localish = 1 if "local" in provider or provider in {"", "none"} else 0
+        return (thumb_match, localish, id_num if not selected else -1)
+
+    best = max(photos, key=_score)
+    return str(best.get("resource") or "").strip() or None
+
+
 def fetch_plex_thumb_token(rating_key: str) -> str | None:
     plex_url, token = _plex_base_and_token()
     if not plex_url or not token or not rating_key:
@@ -158,11 +240,11 @@ def fetch_plex_thumb_token(rating_key: str) -> str | None:
         resp = requests.get(url, headers={"X-Plex-Token": token}, params={"includeElements": 0}, timeout=20)
         resp.raise_for_status()
         root = ET.fromstring(resp.content)
-        for video in root.findall(".//Video") + root.findall(".//Directory"):
+        for video in list(_plex_iter_local(root, "Video")) + list(_plex_iter_local(root, "Directory")):
             thumb = video.attrib.get("thumb")
             if thumb:
                 return str(thumb)
-        meta = root.find(".//Metadata") or root.find(".//MediaContainer/Metadata")
+        meta = next(_plex_iter_local(root, "Metadata"), None)
         if meta is not None and meta.attrib.get("thumb"):
             return str(meta.attrib.get("thumb"))
     except Exception as exc:
@@ -175,13 +257,13 @@ def _poster_resource_from_upload_xml(xml_text: str) -> str | None:
         root = ET.fromstring(str(xml_text or ""))
     except ET.ParseError:
         return None
-    photo = root.find(".//Photo")
-    if photo is None:
-        return None
-    for attr in ("key", "url"):
-        raw = str(photo.attrib.get(attr) or "").strip()
-        if raw:
-            return raw
+    photos = list(_plex_iter_local(root, "Photo"))
+    if not photos:
+        photos = list(_plex_iter_local(root, "Poster"))
+    for photo in photos:
+        resource = _photo_resource_from_attribs(photo.attrib)
+        if resource:
+            return resource
     return None
 
 
@@ -236,12 +318,22 @@ def upload_plex_poster_jpeg(
     if not plex_url or not token or not key or not jpeg_bytes:
         return False
     try:
+        prev_thumb = fetch_plex_thumb_token(key)
         url = f"{plex_url}/library/metadata/{key}/posters"
         headers = {"X-Plex-Token": token, "Content-Type": "image/jpeg"}
         resp = requests.post(url, data=jpeg_bytes, headers=headers, timeout=90)
         resp.raise_for_status()
         resource = _poster_resource_from_upload_xml(resp.text)
         if not resource:
+            resource = _pick_plex_poster_resource_after_upload(key, previous_thumb=prev_thumb)
+        if not resource:
+            new_thumb = fetch_plex_thumb_token(key)
+            if new_thumb and new_thumb != (prev_thumb or ""):
+                logger.info(
+                    f"Plex poster upload applied without Photo XML rating_key={key}",
+                    extra={"emoji_type": "refresh"},
+                )
+                return True
             logger.warning(
                 f"Plex poster upload missing Photo resource in response rating_key={key}",
                 extra={"emoji_type": "warning"},
@@ -276,12 +368,22 @@ def upload_plex_episode_thumb_jpeg(
     if not plex_url or not token or not key or not jpeg_bytes:
         return False
     try:
+        prev_thumb = fetch_plex_thumb_token(key)
         url = f"{plex_url}/library/metadata/{key}/thumbs"
         headers = {"X-Plex-Token": token, "Content-Type": "image/jpeg"}
         resp = requests.post(url, data=jpeg_bytes, headers=headers, timeout=90)
         resp.raise_for_status()
         resource = _poster_resource_from_upload_xml(resp.text)
         if not resource:
+            resource = _pick_plex_poster_resource_after_upload(key, previous_thumb=prev_thumb)
+        if not resource:
+            new_thumb = fetch_plex_thumb_token(key)
+            if new_thumb and new_thumb != (prev_thumb or ""):
+                logger.info(
+                    f"Plex episode thumb upload applied without Photo XML rating_key={key}",
+                    extra={"emoji_type": "refresh"},
+                )
+                return True
             return False
         full_url = plex_fetch_url(resource)
         if not full_url:

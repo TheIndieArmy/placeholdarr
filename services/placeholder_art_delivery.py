@@ -331,20 +331,21 @@ def _upload_placeholder_poster_file(
     if not prev_thumb:
         prev_thumb = fetch_thumb_token(target.server_type, item_id) or ""
     if not upload_poster_jpeg(target.server_type, item_id, jpeg):
-        _upsert_placeholder_api_state(
-            session,
-            server_type=target.server_type,
-            section_id=target.section_id,
-            item_id=item_id,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            profile_key=profile_key,
-            recipe_id=recipe_id,
-            source_art_url=source_url,
-            desired_fingerprint=fp,
-            jpeg_sha="",
-            thumb_token=None,
-        )
+        with session.no_autoflush:
+            _upsert_placeholder_api_state(
+                session,
+                server_type=target.server_type,
+                section_id=target.section_id,
+                item_id=item_id,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                profile_key=profile_key,
+                recipe_id=recipe_id,
+                source_art_url=source_url,
+                desired_fingerprint=fp,
+                jpeg_sha="",
+                thumb_token=None,
+            )
         row = _lookup_state(
             session,
             server_type=target.server_type,
