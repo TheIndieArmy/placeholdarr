@@ -910,7 +910,12 @@ def _recipe_has_attachments(recipe_id: int) -> bool:
         session.close()
 
 
-def run_overlay_recipe(recipe_id: int, *, trigger: str = "manual") -> dict[str, Any]:
+def run_overlay_recipe(
+    recipe_id: int,
+    *,
+    trigger: str = "manual",
+    overlay_sync_task_run_id: int | None = None,
+) -> dict[str, Any]:
     """Run one enabled recipe against its attached libraries."""
     from datetime import datetime, timezone
 
@@ -944,6 +949,7 @@ def run_overlay_recipe(recipe_id: int, *, trigger: str = "manual") -> dict[str, 
             skip_determination=False,
             art_scope="all",
             recipe_attachments=attachments,
+            task_run_id=overlay_sync_task_run_id,
         )
     else:
         from services.source_of_truth.real_art_reconciler import enqueue_real_art_refresh
@@ -1311,10 +1317,38 @@ def _run_overlay_recipe_group(
             for row in rows
         ]
         phases.progress(phase_key, done=0, total=total, units=list(overlay_units), unit_label="overlays")
+    sync_task_run_id = int(phases.task_run_id) if phases is not None else None
+    working_stage = "Scanning placeholders" if phase_key == "placeholder" else "Scanning library"
     for idx, row in enumerate(rows, start=1):
         rid = int(row["id"])
+        unit_key = f"recipe_{rid}"
+        if phases is not None:
+            overlay_units = [
+                {
+                    **u,
+                    "status": "working",
+                    "done": 0,
+                    "total": 1,
+                    "metrics": [{"label": "Stage", "value": working_stage}],
+                }
+                if str(u.get("key")) == unit_key
+                else u
+                for u in overlay_units
+            ]
+            phases.progress(
+                phase_key,
+                done=idx - 1,
+                total=total,
+                metrics=_overlay_phase_metrics(succeeded, failed),
+                units=list(overlay_units),
+                unit_label="overlays",
+            )
         try:
-            out = run_overlay_recipe(rid, trigger="manual" if force else "scheduled")
+            out = run_overlay_recipe(
+                rid,
+                trigger="manual" if force else "scheduled",
+                overlay_sync_task_run_id=sync_task_run_id,
+            )
             results.append(out)
             if out.get("ok"):
                 succeeded += 1

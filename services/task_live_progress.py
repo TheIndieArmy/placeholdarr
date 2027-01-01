@@ -1080,6 +1080,8 @@ def _art_live_parent_identity(task_run_id: int, summary: dict[str, Any] | None =
     prev_kind = str((prev or {}).get("kind") or "").strip().lower()
     if task_key == "full_sync" or prev_kind == "full_sync":
         return "full_sync", "Full sync", True
+    if task_key == "overlays_sync" or prev_kind == "overlays_sync":
+        return "overlays_sync", "Overlay sync", False
     return "art_refresh", "Art refresh", False
 
 
