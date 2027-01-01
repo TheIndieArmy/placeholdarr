@@ -829,6 +829,9 @@ def run_calendar_phase(*, on_progress=None) -> dict[str, Any]:
         "errors": 0,
         # Placeholder ids whose status/reason changed (for Coming Soon art follow-up).
         "status_changed_placeholder_ids": [],
+        # Targeted placeholder ids from this calendar pass that may need Coming Soon /
+        # day-rollover art updates (status changes + active Coming Soon + in-window episodes).
+        "art_candidate_placeholder_ids": [],
     }
 
     if not bool(getattr(settings, "ENABLE_STATUS_ORCHESTRATOR_CALENDAR", True)):
@@ -913,6 +916,7 @@ def _run_calendar_phase_inner(stats: dict[str, Any], *, on_progress=None) -> dic
     scan_started = time.monotonic()
     last_heartbeat = scan_started
     heartbeat_s = 10.0
+    art_candidate_ids: set[int] = set()
 
     # Phase B: short read plan → FS swaps with no session → short write (status + extra).
     for chunk_offset in range(0, total_ph, batch_size):
@@ -966,6 +970,16 @@ def _run_calendar_phase_inner(stats: dict[str, Any], *, on_progress=None) -> dic
                     episode=episode,
                     session=session,
                 )
+
+                if (
+                    decision.status in _COMING_SOON_STATUS_VALUES
+                    or (
+                        media_type == "episode"
+                        and target_date is not None
+                        and win_start <= target_date <= win_end
+                    )
+                ):
+                    art_candidate_ids.add(int(placeholder.id))
 
                 desired_variant = _dummy_variant_for_status(decision.status)
                 plan = _plan_placeholder_dummy_variant_swap(
@@ -1166,6 +1180,8 @@ def _run_calendar_phase_inner(stats: dict[str, Any], *, on_progress=None) -> dic
             seen.add(pid)
             unique.append(pid)
         stats["status_changed_placeholder_ids"] = unique
+        art_candidate_ids.update(unique)
+    stats["art_candidate_placeholder_ids"] = sorted(art_candidate_ids)
 
     logger.info(
         "Calendar phase: release-window scan finished in "

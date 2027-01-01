@@ -183,15 +183,24 @@ def slide_placeholder_sidecar_entry_checked(
     *,
     entity: Any | None = None,
     session=None,
+    art_ctx=None,
 ) -> None:
+    import os
+
     from services.placeholder_poster_art import _output_entry, _read_meta, _write_meta_preserve_entry
 
-    meta = _read_meta(meta_path) or {}
+    meta = _read_meta(meta_path, art_ctx=art_ctx) or {}
     entry = _output_entry(meta, meta_key, legacy_source_url=str(meta.get("source_url") or ""))
     if not isinstance(entry, dict):
         return
     entry["checked_at"] = _utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
     _write_meta_preserve_entry(meta_path, meta_key=meta_key, entry=entry, meta=meta)
+    if art_ctx is not None:
+        fresh = _read_meta(meta_path)
+        if isinstance(fresh, dict):
+            abs_mp = os.path.abspath(meta_path)
+            art_ctx.cached_meta_by_path[abs_mp] = fresh
+            art_ctx.disk_meta_backfills[abs_mp] = fresh
     if entity is not None and bool(getattr(entity, "overlay_recheck_due", False)):
         if session is not None:
             clear_entity_overlay_recheck_due(session, entity)
@@ -207,6 +216,7 @@ def rolling_placeholder_sidecar_needs_regenerate(
     tokens: dict[str, Any] | None,
     entity: Any | None = None,
     session=None,
+    art_ctx=None,
 ) -> bool | None:
     """When due, compare token hash; slide clock when unchanged. None when not in recheck window."""
     if not placeholder_sidecar_entry_needs_recheck(entry, entity=entity):
@@ -219,6 +229,7 @@ def rolling_placeholder_sidecar_needs_regenerate(
             meta_key,
             entity=entity,
             session=session,
+            art_ctx=art_ctx,
         )
         return False
     return True
@@ -276,6 +287,7 @@ def clear_entity_overlay_recheck_durable(entity: Any | None) -> None:
         if row is None:
             return
         clear_entity_overlay_recheck_due(session, row)
+        session.commit()
 
 
 def mark_overlay_recheck_for_placeholder_ids(session, placeholder_ids: list[int] | set[int]) -> int:

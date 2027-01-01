@@ -45,10 +45,23 @@ class ArtDetermineContext:
     stamp_cache_misses: int = 0
     disk_stat_calls: int = 0
     disk_meta_reads: int = 0
+    meta_cache_hits: int = 0
+    stat_cache_hits: int = 0
+    cached_meta_by_path: dict[str, dict[str, Any]] = field(default_factory=dict)
+    disk_meta_backfills: dict[str, dict[str, Any]] = field(default_factory=dict)
+    valid_art_file_cache: dict[str, bool] = field(default_factory=dict)
     started_monotonic: float = field(default_factory=time.monotonic)
     overlay_recipe_id: int | None = None
     overlay_profile_key: str | None = None
     overlay_profile_body: dict[str, Any] | None = None
+    _poster_overlay_enabled: bool | None = None
+
+    def is_poster_overlay_enabled(self) -> bool:
+        if self._poster_overlay_enabled is None:
+            from services.poster_overlay import poster_overlay_enabled
+
+            self._poster_overlay_enabled = bool(poster_overlay_enabled())
+        return self._poster_overlay_enabled
 
     def movie_display_status(self, movie_id: int) -> tuple[str | None, bool]:
         """Return (status, from_cache). from_cache False means caller should fallback."""
@@ -190,7 +203,8 @@ class ArtDetermineContext:
             f"next_air_fallback_s={self.next_air_fallback_s:.3f} "
             f"layout_ensure_calls={self.layout_ensure_calls} layout_ensure_s={self.layout_ensure_s:.3f} "
             f"stamp_hits={self.stamp_cache_hits} stamp_misses={self.stamp_cache_misses} "
-            f"disk_stat_calls={self.disk_stat_calls} disk_meta_reads={self.disk_meta_reads}",
+            f"disk_stat_calls={self.disk_stat_calls} disk_meta_reads={self.disk_meta_reads} "
+            f"meta_cache_hits={self.meta_cache_hits} stat_cache_hits={self.stat_cache_hits}",
             extra={"emoji_type": "debug"},
         )
 
@@ -209,6 +223,16 @@ def build_art_determine_context(session, placeholders: list[Any]) -> ArtDetermin
         today = date_cls.today()
 
     ctx = ArtDetermineContext(today=today)
+    for ph in placeholders:
+        extra = getattr(ph, "extra", None)
+        if not isinstance(extra, dict):
+            continue
+        art_meta = extra.get("art_meta")
+        if not isinstance(art_meta, dict):
+            continue
+        for mp, md in art_meta.items():
+            if isinstance(mp, str) and isinstance(md, dict) and mp not in ctx.cached_meta_by_path:
+                ctx.cached_meta_by_path[mp] = md
     movie_ids = sorted(
         {int(ph.movie_id) for ph in placeholders if getattr(ph, "movie_id", None) is not None}
     )

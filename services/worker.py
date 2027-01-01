@@ -973,9 +973,23 @@ def _try_complete_task_runs_after_job_commit(
         raw_real_tid = payload.get("task_run_id")
         if raw_real_tid is not None:
             try:
+                from services.overlay_sync_live import is_overlay_sync_task, mark_overlay_recipe_batch_failed
                 from services.postgres.db import get_session
                 from services.source_of_truth.real_art_reconciler import try_complete_real_art_task_run
 
+                if (
+                    bool(failed)
+                    and descriptor.job_type == REAL_ART_REFRESH_JOB_TYPE
+                    and is_overlay_sync_task(int(raw_real_tid))
+                ):
+                    raw_rid = payload.get("recipe_id")
+                    targets = payload.get("targets") if isinstance(payload.get("targets"), list) else []
+                    mark_overlay_recipe_batch_failed(
+                        int(raw_real_tid),
+                        recipe_id=int(raw_rid) if raw_rid is not None else None,
+                        batch_index=payload.get("batch_index"),
+                        item_count=len(targets),
+                    )
                 fin = get_session()
                 try:
                     try_complete_real_art_task_run(fin, int(raw_real_tid))

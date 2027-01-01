@@ -74,14 +74,24 @@ def _meta_path_for_output(output_path: str) -> str:
 
 
 def _read_meta(meta_path: str, *, art_ctx=None) -> dict | None:
+    abs_mp = os.path.abspath(meta_path)
     if art_ctx is not None:
+        cached = art_ctx.cached_meta_by_path.get(abs_mp)
+        if isinstance(cached, dict):
+            art_ctx.meta_cache_hits += 1
+            return cached
         art_ctx.disk_meta_reads += 1
-    if not os.path.isfile(meta_path):
+    if not os.path.isfile(abs_mp):
         return None
     try:
-        with open(meta_path, "r", encoding="utf-8") as f:
+        with open(abs_mp, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else None
+        if isinstance(data, dict):
+            if art_ctx is not None:
+                art_ctx.cached_meta_by_path[abs_mp] = data
+                art_ctx.disk_meta_backfills[abs_mp] = data
+            return data
+        return None
     except Exception:
         return None
 
@@ -128,17 +138,42 @@ def _layers_stamp_from_settings(
     """
     if art_ctx is not None:
         return art_ctx.layers_stamp(grayscale=grayscale, profile_key=profile_key)
-    layers = overlay_layer_fingerprint(profile_key=profile_key)
+    effective_key = str(profile_key or "").strip()
+    recipe_body: dict[str, Any] | None = None
+    try:
+        from services.placeholder_overlay_recipe import active_overlay_recipe_id
+
+        rid = active_overlay_recipe_id()
+        if rid is not None:
+            from services.overlay_recipes import get_recipe, profile_body_for_recipe, recipe_profile_key
+
+            recipe = get_recipe(int(rid))
+            if recipe is not None:
+                effective_key = recipe_profile_key(recipe)
+                body = profile_body_for_recipe(recipe)
+                recipe_body = dict(body) if isinstance(body, dict) else {"labels": [], "grayscale": False}
+    except Exception:
+        recipe_body = None
+    if recipe_body is not None and effective_key:
+        from services.poster_layouts import profile_layout_fingerprint_for_body
+
+        layout_hash = profile_layout_fingerprint_for_body(effective_key, recipe_body)
+        layers = overlay_layer_fingerprint(profile_key=effective_key)
+        stamp_grayscale = bool(recipe_body.get("grayscale")) if grayscale is None else bool(grayscale)
+    else:
+        layers = overlay_layer_fingerprint(profile_key=effective_key or profile_key)
+        layout_hash = str(layers.get("layout_hash") or "")
+        stamp_grayscale = bool(layers.get("grayscale")) if grayscale is None else bool(grayscale)
     return {
-        "grayscale": bool(layers.get("grayscale")) if grayscale is None else bool(grayscale),
+        "grayscale": stamp_grayscale,
         "badge": bool(layers.get("badge")),
         "badge_position": str(layers.get("badge_position") or "bottom_right"),
         "placeholder_banner": bool(layers.get("placeholder_banner")),
         "banner_position": str(layers.get("banner_position") or poster_banner_position()),
         "logo_stamp": logo_asset_stamp(),
-        "layout_hash": str(layers.get("layout_hash") or ""),
+        "layout_hash": layout_hash,
         "layout_locale": str(layers.get("layout_locale") or "en"),
-        "layout_profile": str(profile_key or "").strip(),
+        "layout_profile": effective_key,
     }
 
 
@@ -245,6 +280,12 @@ def _normalize_outputs_map(raw: Any) -> dict[str, dict[str, Any]]:
                 layers = _normalize_layers_stamp(value.get("layers"))
                 if layers is not None:
                     entry["layers"] = layers
+                tokens_hash = str(value.get("tokens_hash") or "").strip()
+                if tokens_hash:
+                    entry["tokens_hash"] = tokens_hash
+                checked_at = str(value.get("checked_at") or "").strip()
+                if checked_at:
+                    entry["checked_at"] = checked_at
                 out[str(key)] = entry
         elif isinstance(value, str) and value.strip():
             out[str(key)] = {"file": value.strip(), "source_url": ""}
@@ -401,7 +442,14 @@ def _layout_compose_kwargs(
         from services.placeholder_overlay_recipe import active_overlay_recipe_id
 
         recipe_id = active_overlay_recipe_id()
-    if recipe_id is not None:
+    if (
+        art_ctx is not None
+        and getattr(art_ctx, "overlay_profile_body", None) is not None
+        and (recipe_id is None or getattr(art_ctx, "overlay_recipe_id", None) == recipe_id)
+    ):
+        profile_key = str(getattr(art_ctx, "overlay_profile_key", None) or profile_key)
+        profile = dict(art_ctx.overlay_profile_body or {"labels": [], "grayscale": False})
+    elif recipe_id is not None:
         from services.overlay_recipes import get_recipe, profile_body_for_recipe, recipe_profile_key
 
         recipe = get_recipe(int(recipe_id))
@@ -411,9 +459,6 @@ def _layout_compose_kwargs(
         else:
             ensure_layouts_persisted(art_ctx=art_ctx)
             profile = get_profile(profile_key)
-    elif art_ctx is not None and getattr(art_ctx, "overlay_profile_body", None) is not None:
-        profile_key = str(getattr(art_ctx, "overlay_profile_key", None) or profile_key)
-        profile = dict(art_ctx.overlay_profile_body or {"labels": [], "grayscale": False})
     else:
         ensure_layouts_persisted(art_ctx=art_ctx)
         profile = get_profile(profile_key)
@@ -458,12 +503,15 @@ def _season_poster_candidates(
     *,
     output_path: str,
     series_folder: str,
+    art_ctx=None,
 ) -> list[tuple[str, str]]:
     """Season poster sources: primary → fanart → local → branded (#226)."""
     from services.poster_primary_source import append_primary_poster_candidates
 
     candidates: list[tuple[str, str]] = []
-    append_primary_poster_candidates(candidates, season=season, series=series)
+    append_primary_poster_candidates(
+        candidates, season=season, series=series, allow_network=(art_ctx is None)
+    )
     _append_unique_candidate(candidates, getattr(series, "remote_fanart", None), "fanart")
     folder = os.path.abspath(series_folder)
     _append_unique_candidate(
@@ -496,12 +544,20 @@ def _season_poster_source(season: Any, series: Any) -> tuple[str, str]:
     return "", "none"
 
 
-def _series_poster_candidates(series: Any, *, output_path: str, series_folder: str) -> list[tuple[str, str]]:
+def _series_poster_candidates(
+    series: Any,
+    *,
+    output_path: str,
+    series_folder: str,
+    art_ctx=None,
+) -> list[tuple[str, str]]:
     """Series poster sources: primary → fanart → local → branded (#226)."""
     from services.poster_primary_source import append_primary_poster_candidates
 
     candidates: list[tuple[str, str]] = []
-    append_primary_poster_candidates(candidates, series=series)
+    append_primary_poster_candidates(
+        candidates, series=series, allow_network=(art_ctx is None)
+    )
     _append_unique_candidate(candidates, getattr(series, "remote_fanart", None), "fanart")
     folder = os.path.abspath(series_folder)
     _append_unique_candidate(
@@ -517,25 +573,47 @@ def _series_poster_candidates(series: Any, *, output_path: str, series_folder: s
     return candidates
 
 
-def _movie_poster_candidates(movie: Any, *, output_path: str) -> list[tuple[str, str]]:
+_EQUIV_PRIMARY_KINDS = frozenset({"arr", "tmdb", "player"})
+
+
+def _movie_poster_candidates(
+    movie: Any,
+    *,
+    output_path: str,
+    art_ctx=None,
+) -> list[tuple[str, str]]:
     """Movie poster sources: primary → fanart → local → branded (#226)."""
     from services.poster_primary_source import append_primary_poster_candidates
 
     candidates: list[tuple[str, str]] = []
-    append_primary_poster_candidates(candidates, movie=movie)
+    append_primary_poster_candidates(
+        candidates, movie=movie, allow_network=(art_ctx is None)
+    )
     _append_unique_candidate(candidates, getattr(movie, "remote_fanart", None), "fanart")
-    if _is_valid_art_file(output_path):
+    if _is_valid_art_file(output_path, art_ctx=art_ctx):
         _append_unique_candidate(candidates, local_file_source_url(output_path), "local_existing")
     candidates.append((branded_fallback_source_url(landscape=False), "branded_fallback"))
     return candidates
 
 
-def _episode_thumb_candidates(episode: Any, series: Any, *, season: Any | None = None) -> list[tuple[str, str]]:
+def _episode_thumb_candidates(
+    episode: Any,
+    series: Any,
+    *,
+    season: Any | None = None,
+    art_ctx=None,
+) -> list[tuple[str, str]]:
     """Episode thumb sources: primary (arr/player/tmdb) → fanart → branded (#226)."""
     from services.poster_primary_source import append_primary_poster_candidates
 
     candidates: list[tuple[str, str]] = []
-    append_primary_poster_candidates(candidates, episode=episode, season=season, series=series)
+    append_primary_poster_candidates(
+        candidates,
+        episode=episode,
+        season=season,
+        series=series,
+        allow_network=(art_ctx is None),
+    )
     fanart_url = _normalize_art_url(getattr(series, "remote_fanart", None))
     if fanart_url:
         candidates.append((fanart_url, "fanart"))
@@ -561,6 +639,13 @@ def _source_candidates_stored_priority(
         if stored_kind and stored_kind == kind:
             if not stored_url or stored_url == url:
                 return idx
+        elif (
+            stored_kind in _EQUIV_PRIMARY_KINDS
+            and kind in _EQUIV_PRIMARY_KINDS
+            and stored_url
+            and stored_url == url
+        ):
+            return idx
         elif not stored_kind and stored_url and stored_url == url:
             return idx
     return None
@@ -720,7 +805,8 @@ def _needs_regenerate(
     if not meta:
         return True
     want_mode = COMPOSE_MODE if str(mode or "").strip().lower() in {COMPOSE_MODE, ""} else str(mode or "")
-    if want_mode == COMPOSE_MODE or poster_overlay_enabled():
+    overlay_on = art_ctx.is_poster_overlay_enabled() if art_ctx is not None else poster_overlay_enabled()
+    if want_mode == COMPOSE_MODE or overlay_on:
         want_mode = COMPOSE_MODE
     stored_mode = str(meta.get("mode") or "")
     # Legacy exclusive-mode sidecars always rewrite once under compose layers.
@@ -733,8 +819,14 @@ def _needs_regenerate(
     entry = _output_entry(meta, meta_key, legacy_source_url=str(meta.get("source_url") or ""))
     if not entry:
         return True
-    if source_kind and str(entry.get("source_kind") or "") != source_kind:
-        return True
+    stored_kind = str(entry.get("source_kind") or "").strip()
+    if source_kind and stored_kind != source_kind:
+        if not (
+            stored_kind in _EQUIV_PRIMARY_KINDS
+            and source_kind in _EQUIV_PRIMARY_KINDS
+            and _normalize_art_url(entry.get("source_url")) == source_url
+        ):
+            return True
     if _normalize_art_url(entry.get("source_url")) != source_url:
         return True
     expected_file = str(entry.get("file") or "").strip()
@@ -766,6 +858,7 @@ def _needs_regenerate(
             tokens=rolling_tokens,
             entity=rolling_entity,
             session=rolling_session,
+            art_ctx=art_ctx,
         )
         if rolling is True:
             return True
@@ -1315,7 +1408,7 @@ def movie_art_needs_refresh(movie: Any, media_path: str, *, art_ctx=None) -> boo
     mode = poster_overlay_mode()
     folder = os.path.dirname(os.path.abspath(media_path))
     out_path = os.path.join(folder, POSTER_JPEG)
-    candidates = _movie_poster_candidates(movie, output_path=out_path)
+    candidates = _movie_poster_candidates(movie, output_path=out_path, art_ctx=art_ctx)
     overlay_text, coming_soon, cs_label = _movie_or_episode_banner_state(
         mode, movie=movie, art_ctx=art_ctx
     )
@@ -1352,7 +1445,7 @@ def season_art_needs_refresh(season: Any, series: Any, series_folder: str, *, ar
     season_number = int(getattr(season, "season_number", 0) or 0)
     out_path = os.path.join(folder, season_poster_filename(season_number))
     candidates = _season_poster_candidates(
-        season, series, output_path=out_path, series_folder=folder
+        season, series, output_path=out_path, series_folder=folder, art_ctx=art_ctx
     )
     overlay_text, coming_soon, cs_label = _series_or_season_banner_state(
         mode, series=series, season=season, art_ctx=art_ctx
@@ -1392,7 +1485,9 @@ def series_poster_only_art_needs_refresh(
     mode = poster_overlay_mode()
     folder = os.path.abspath(folder)
     out_path = os.path.join(folder, POSTER_JPEG)
-    candidates = _series_poster_candidates(series, output_path=out_path, series_folder=folder)
+    candidates = _series_poster_candidates(
+        series, output_path=out_path, series_folder=folder, art_ctx=art_ctx
+    )
     overlay_text, coming_soon, cs_label = _series_or_season_banner_state(
         mode, series=series, art_ctx=art_ctx
     )
@@ -1472,7 +1567,7 @@ def episode_still_art_needs_refresh(
     folder = os.path.dirname(os.path.abspath(media_path))
     thumb_name = episode_thumb_filename(media_path)
     thumb_path = os.path.join(folder, thumb_name)
-    candidates = _episode_thumb_candidates(episode, series, season=season)
+    candidates = _episode_thumb_candidates(episode, series, season=season, art_ctx=art_ctx)
     overlay_text, coming_soon, cs_label = _movie_or_episode_banner_state(
         mode, episode=episode, art_ctx=art_ctx
     )
@@ -2057,7 +2152,30 @@ ensure_episode_placeholder_art = ensure_episode_still_art
 
 def _is_valid_art_file(path: str, *, art_ctx=None) -> bool:
     if art_ctx is not None:
+        abs_path = os.path.abspath(path)
+        cached_ok = art_ctx.valid_art_file_cache.get(abs_path)
+        if cached_ok is not None:
+            art_ctx.stat_cache_hits += 1
+            return cached_ok
+        abs_mp = os.path.abspath(_meta_path_for_output(abs_path))
+        cached_meta = art_ctx.cached_meta_by_path.get(abs_mp)
+        if isinstance(cached_meta, dict):
+            outputs = cached_meta.get("outputs")
+            base = os.path.basename(abs_path)
+            if isinstance(outputs, dict):
+                for val in outputs.values():
+                    fname = val.get("file") if isinstance(val, dict) else (val if isinstance(val, str) else "")
+                    if str(fname or "").strip() == base:
+                        art_ctx.valid_art_file_cache[abs_path] = True
+                        art_ctx.stat_cache_hits += 1
+                        return True
         art_ctx.disk_stat_calls += 1
+        try:
+            ok = os.path.isfile(abs_path) and os.path.getsize(abs_path) > 0
+        except OSError:
+            ok = False
+        art_ctx.valid_art_file_cache[abs_path] = ok
+        return ok
     try:
         return os.path.isfile(path) and os.path.getsize(path) > 0
     except OSError:

@@ -18,7 +18,6 @@ from services.overlay_recipes import (
     list_recipes,
     remove_overlay_recipe,
     revert_overlay_recipe,
-    run_overlay_recipe,
     sync_recipe_layout_to_legacy_doc,
     sync_recipe_libraries,
     update_recipe,
@@ -218,7 +217,9 @@ async def post_run_overlay_recipe(recipe_id: int):
 
         bind_worker_pool_role()
         try:
-            run_overlay_recipe(recipe_id, trigger="manual")
+            from services.overlays.scheduled import run_overlays_sync
+
+            run_overlays_sync(trigger="manual", recipe_ids=[int(recipe_id)])
         except Exception as exc:
             logger.error(
                 f"Manual overlay recipe run failed id={recipe_id}: {exc}",
@@ -226,7 +227,11 @@ async def post_run_overlay_recipe(recipe_id: int):
             )
 
     threading.Thread(target=_runner, name=f"overlay-recipe-{recipe_id}", daemon=True).start()
-    return {"ok": True, "recipe_id": recipe_id, "message": f"Running overlay recipe {name!r}"}
+    return {
+        "ok": True,
+        "recipe_id": recipe_id,
+        "message": f"Running overlay sync for recipe {name!r}",
+    }
 
 
 @router.post("/api/overlay-recipes/{recipe_id}/revert")

@@ -650,6 +650,7 @@ def _publish_real_art_batch_live(
     status: str,
     label: str | None = None,
     phase: str | None = None,
+    recipe_id: int | None = None,
 ) -> None:
     try:
         from services.task_live_progress import publish_real_art_live
@@ -672,10 +673,13 @@ def _publish_real_art_batch_live(
             "total": max(0, int(total)),
             "status": str(status or "working").strip().lower(),
         }
+        if recipe_id is not None:
+            batch["recipe_id"] = int(recipe_id)
         if label:
             batch["label"] = str(label).strip()
         publish_real_art_live(
             int(task_run_id),
+            recipe_id=recipe_id,
             **_real_art_live_publish_kwargs(ra, phase=phase_out),
             active_batch=batch,
         )
@@ -687,6 +691,7 @@ def _publish_real_art_live_from_task_summary(
     session,
     task_run_id: int,
     *,
+    recipe_id: int | None = None,
     phase: str | None = None,
     active_batch: dict[str, Any] | None = None,
     replace_active_units: bool = False,
@@ -706,12 +711,21 @@ def _publish_real_art_live_from_task_summary(
     except Exception as exc:
         logger.warning(f"Real art live summary read failed task_run_id={task_run_id}: {exc}")
         return
+    try:
+        from services.overlay_sync_live import is_overlay_sync_task, publish_overlay_sync_live
+
+        if is_overlay_sync_task(int(task_run_id)):
+            publish_overlay_sync_live(int(task_run_id))
+            return
+    except Exception as exc:
+        logger.debug(f"overlay sync real art live publish skipped: {exc}", extra={"emoji_type": "debug"})
     ra = snap.get("real_art") if isinstance(snap.get("real_art"), dict) else {}
     reverting = str(ra.get("mode") or "").strip().lower() == "revert"
     phase_out = str(phase or "").strip().lower() or ("reverting" if reverting else "uploading")
     try:
         publish_real_art_live(
             int(task_run_id),
+            recipe_id=recipe_id,
             **_real_art_live_publish_kwargs(ra, phase=phase_out),
             active_batch=active_batch,
             replace_active_units=replace_active_units,
@@ -892,6 +906,7 @@ def _publish_real_art_scan_live(
     collect_stats: dict[str, int] | None,
     *,
     jobs_created: int = 0,
+    recipe_id: int | None = None,
 ) -> None:
     if task_run_id is None:
         return
@@ -909,9 +924,15 @@ def _publish_real_art_scan_live(
             queued = int(collect_stats.get("queued") or 0)
             scan_unchanged = int(collect_stats.get("unchanged") or 0)
             scan_skipped = int(collect_stats.get("skipped_other") or 0)
+            if recipe_id is None and collect_stats.get("_overlay_recipe_id") is not None:
+                try:
+                    recipe_id = int(collect_stats["_overlay_recipe_id"])
+                except (TypeError, ValueError):
+                    recipe_id = None
         jc = max(0, int(jobs_created))
         publish_real_art_live(
             int(task_run_id),
+            recipe_id=recipe_id,
             phase="scanning",
             scanned=scanned,
             queued=queued,
@@ -934,6 +955,7 @@ def _publish_real_art_upload_tick(
     item_done: int,
     item_total: int,
     batch_label: str,
+    recipe_id: int | None = None,
 ) -> None:
     from services.postgres.models import ScheduledTaskRun
     from services.task_live_progress import publish_real_art_live
@@ -948,8 +970,18 @@ def _publish_real_art_upload_tick(
     reverting = str(ra.get("mode") or "").strip().lower() == "revert"
     batches_done = int(ra.get("batches_done") or 0)
     batches_total = int(ra.get("batches_total") or ra.get("jobs_created") or 0)
+    active_batch: dict[str, Any] = {
+        "index": int(batch_index),
+        "done": int(item_done),
+        "total": max(1, int(item_total)),
+        "status": "working",
+        "label": batch_label or f"Batch {batch_index + 1}",
+    }
+    if recipe_id is not None:
+        active_batch["recipe_id"] = int(recipe_id)
     publish_real_art_live(
         int(task_run_id),
+        recipe_id=recipe_id,
         phase="reverting" if reverting else "uploading",
         scanned=int(ra.get("scanned") or 0),
         queued=int(ra.get("queued") or 0),
@@ -962,13 +994,7 @@ def _publish_real_art_upload_tick(
         skipped=skipped,
         failed=failed,
         reverted=reverted,
-        active_batch={
-            "index": int(batch_index),
-            "done": int(item_done),
-            "total": max(1, int(item_total)),
-            "status": "working",
-            "label": batch_label or f"Batch {batch_index + 1}",
-        },
+        active_batch=active_batch,
     )
 
 
@@ -2452,6 +2478,63 @@ def _maybe_prune_orphan_real_art_after_section(
     prune_stale_real_metadata_cache(session, collect_stats=collect_stats)
 
 
+def estimate_real_recipe_scan_total(
+    *,
+    layout_art: dict[str, Any] | None,
+    attachments: list[Any],
+    preloaded_indexes: dict[tuple[str, str], dict[str, dict[str, Any]]],
+) -> int:
+    """Fast upfront title count for a real overlay recipe, caching section indexes for Phase 1."""
+    if not real_overlays_enabled() or not attachments:
+        return 0
+    all_libs = _merge_real_library_attachments(
+        [
+            row
+            for row in enabled_real_libraries()
+            if not _is_configured_placeholder_library(str(row.get("server_type") or "plex"), row.get("section_id"))
+        ]
+    )
+    kinds = set((layout_art or {}).get("kinds") or ["movie", "tv"])
+    total = 0
+    seen_keys: set[tuple[str, str]] = set()
+    for att in attachments:
+        st_filter = normalize_server_type(getattr(att, "server_type", None) or "plex")
+        want_sid = _section_id_key(getattr(att, "section_id", None))
+        cache_key = (st_filter, want_sid)
+        if cache_key in seen_keys:
+            continue
+        seen_keys.add(cache_key)
+        lib = next(
+            (
+                row
+                for row in all_libs
+                if normalize_server_type(row.get("server_type")) == st_filter
+                and _section_id_key(row.get("section_id")) == want_sid
+            ),
+            None,
+        )
+        if lib is None:
+            continue
+        stype = str(lib.get("section_type") or "movie")
+        if stype == "movie" and "movie" not in kinds:
+            continue
+        if stype == "show" and "tv" not in kinds and "episode" not in kinds:
+            continue
+        sid = lib["section_id"]
+        if cache_key not in preloaded_indexes:
+            try:
+                preloaded_indexes[cache_key] = section_provider_index(st_filter, sid, stype)
+            except Exception:
+                continue
+        index = preloaded_indexes[cache_key]
+        scope = str(lib.get("overlay_scope") or real_overlay_scope()).strip().lower()
+        if scope == REAL_POSTER_SCOPE_FULL_LIBRARY:
+            total += len(unique_items_for_section(st_filter, index))
+        else:
+            total += len(index)
+    return total
+
+
 def collect_real_art_targets(
     session,
     *,
@@ -2468,6 +2551,7 @@ def collect_real_art_targets(
     jobs_created: list[int] | None = None,
     queued_total: list[int] | None = None,
     collect_stats: dict[str, int] | None = None,
+    preloaded_indexes: dict[tuple[str, str], dict[str, dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     if not real_overlays_enabled():
         return []
@@ -2499,6 +2583,14 @@ def collect_real_art_targets(
     stream_batches = bool(stream_batches or on_batch is not None)
     stream_batch_tracker = _StreamBatchTracker() if stream_batches else None
     section_complete = not movie_ids and not series_ids
+    overlay_recipe_id: int | None = None
+    if isinstance(layout_art, dict) and layout_art.get("recipe_id") is not None:
+        try:
+            overlay_recipe_id = int(layout_art["recipe_id"])
+        except (TypeError, ValueError):
+            overlay_recipe_id = None
+    if overlay_recipe_id is not None and collect_stats is not None:
+        collect_stats["_overlay_recipe_id"] = int(overlay_recipe_id)
 
     for lib_index, lib in enumerate(libraries, start=1):
         _maybe_pulse_real_art_collect_session(session, lib_index)
@@ -2508,7 +2600,11 @@ def collect_real_art_targets(
         section_title = str(lib.get("title") or f"section_{sid}")
         scope = str(lib.get("overlay_scope") or real_overlay_scope()).strip().lower()
         section_scanned: set[str] = set()
-        index = section_provider_index(server_type, sid, stype)
+        cache_key = (normalize_server_type(server_type), _section_id_key(sid))
+        if preloaded_indexes is not None and cache_key in preloaded_indexes:
+            index = preloaded_indexes[cache_key]
+        else:
+            index = section_provider_index(server_type, sid, stype)
         if scope == REAL_POSTER_SCOPE_FULL_LIBRARY:
             logger.debug(
                 f"Real art scan: server={server_type} section={sid} ({section_title}) type={stype} "
@@ -2786,7 +2882,9 @@ def collect_real_art_targets(
                 collect_stats=collect_stats,
             )
         jc = int(jobs_created[0]) if jobs_created else 0
-        _publish_real_art_scan_live(task_run_id, collect_stats, jobs_created=jc)
+        _publish_real_art_scan_live(
+            task_run_id, collect_stats, jobs_created=jc, recipe_id=overlay_recipe_id
+        )
         logger.info(
             f"Real art scan done: section={sid} ({section_title}) queued={len(queued_rks)} "
             f"of provider_index={len(index)} scope=arr_catalog",
@@ -2824,6 +2922,66 @@ def parse_profile_variant(profile_key: str) -> str:
     return "default"
 
 
+def enqueue_real_art_refresh_targets(
+    session,
+    targets: list[dict[str, Any]],
+    *,
+    task_run_id: int | None = None,
+    recipe_id: int | None = None,
+    source: str = "manual",
+    update_summary: bool = True,
+) -> dict[str, Any]:
+    if not targets:
+        return {"ok": True, "enqueued": False, "reason": "nothing_to_do", "target_count": 0, "jobs_created": 0}
+    jobs_created = 0
+    batch_total = (len(targets) + _REAL_ART_BATCH_SIZE - 1) // _REAL_ART_BATCH_SIZE
+    for batch_index, i in enumerate(range(0, len(targets), _REAL_ART_BATCH_SIZE)):
+        chunk = targets[i : i + _REAL_ART_BATCH_SIZE]
+        batch_payload: dict[str, Any] = {
+            "targets": chunk,
+            "mode": "apply",
+            "source": str(source),
+            "batch_index": int(batch_index),
+            "batch_total": int(batch_total),
+        }
+        if task_run_id is not None:
+            batch_payload["task_run_id"] = int(task_run_id)
+        if recipe_id is not None:
+            batch_payload["recipe_id"] = int(recipe_id)
+        job = Job(
+            job_type=REAL_ART_REFRESH_JOB_TYPE,
+            payload=batch_payload,
+            status="PENDING",
+            run_after=datetime.now(timezone.utc),
+            group_id=f"real_art:{uuid.uuid4().hex[:12]}",
+        )
+        session.add(job)
+        jobs_created += 1
+    if update_summary and task_run_id is not None and jobs_created > 0:
+        try:
+            from services.task_run_history import mutate_task_run_summary
+
+            def _mutator(summary: dict[str, Any]) -> dict[str, Any]:
+                summary["real_art"] = {
+                    **(summary.get("real_art") if isinstance(summary.get("real_art"), dict) else {}),
+                    "mode": "apply",
+                    "queued": len(targets),
+                    "batches_total": jobs_created,
+                    "jobs_created": jobs_created,
+                }
+                return summary
+
+            mutate_task_run_summary(int(task_run_id), _mutator)
+        except Exception as exc:
+            logger.warning(f"Real art apply summary init failed: {exc}")
+    return {
+        "ok": True,
+        "enqueued": True,
+        "target_count": len(targets),
+        "jobs_created": jobs_created,
+    }
+
+
 def enqueue_real_art_refresh(
     *,
     layout_art: dict[str, Any] | None = None,
@@ -2832,6 +2990,7 @@ def enqueue_real_art_refresh(
     series_ids: list[int] | None = None,
     movie_ids: list[int] | None = None,
     task_run_id: int | None = None,
+    recipe_id: int | None = None,
     source: str = "manual",
     async_collect: bool = False,
 ) -> dict[str, Any]:
@@ -2848,6 +3007,8 @@ def enqueue_real_art_refresh(
                 "source": str(source),
                 "task_run_id": int(task_run_id),
             }
+            if recipe_id is not None:
+                payload["recipe_id"] = int(recipe_id)
             job = Job(
                 job_type=REAL_ART_COLLECT_JOB_TYPE,
                 payload=payload,
@@ -2874,52 +3035,15 @@ def enqueue_real_art_refresh(
         )
         if not targets:
             return {"ok": True, "enqueued": False, "reason": "nothing_to_do", "target_count": 0}
-        jobs_created = 0
-        batch_total = (len(targets) + _REAL_ART_BATCH_SIZE - 1) // _REAL_ART_BATCH_SIZE
-        for batch_index, i in enumerate(range(0, len(targets), _REAL_ART_BATCH_SIZE)):
-            chunk = targets[i : i + _REAL_ART_BATCH_SIZE]
-            batch_payload: dict[str, Any] = {
-                "targets": chunk,
-                "mode": "apply",
-                "source": str(source),
-                "batch_index": int(batch_index),
-                "batch_total": int(batch_total),
-            }
-            if task_run_id is not None:
-                batch_payload["task_run_id"] = int(task_run_id)
-            job = Job(
-                job_type=REAL_ART_REFRESH_JOB_TYPE,
-                payload=batch_payload,
-                status="PENDING",
-                run_after=datetime.now(timezone.utc),
-                group_id=f"real_art:{uuid.uuid4().hex[:12]}",
-            )
-            session.add(job)
-            jobs_created += 1
-        if task_run_id is not None and jobs_created > 0:
-            try:
-                from services.task_run_history import mutate_task_run_summary
-
-                def _mutator(summary: dict[str, Any]) -> dict[str, Any]:
-                    summary["real_art"] = {
-                        **(summary.get("real_art") if isinstance(summary.get("real_art"), dict) else {}),
-                        "mode": "apply",
-                        "queued": len(targets),
-                        "batches_total": jobs_created,
-                        "jobs_created": jobs_created,
-                    }
-                    return summary
-
-                mutate_task_run_summary(int(task_run_id), _mutator)
-            except Exception as exc:
-                logger.warning(f"Real art apply summary init failed: {exc}")
+        out = enqueue_real_art_refresh_targets(
+            session,
+            targets,
+            task_run_id=task_run_id,
+            recipe_id=recipe_id,
+            source=source,
+        )
         session.commit()
-        return {
-            "ok": True,
-            "enqueued": True,
-            "target_count": len(targets),
-            "jobs_created": jobs_created,
-        }
+        return out
     except Exception as exc:
         session.rollback()
         logger.error(f"enqueue_real_art_refresh failed: {exc}", exc_info=True)
@@ -3412,6 +3536,8 @@ def process_real_art_job(session, job: Job) -> dict[str, Any]:
         )
     stats = {"applied": 0, "skipped": 0, "failed": 0, "reverted": 0, "unlock_only": 0}
     task_run_id = payload.get("task_run_id")
+    recipe_id_raw = payload.get("recipe_id")
+    recipe_id = int(recipe_id_raw) if recipe_id_raw is not None else None
     tid = int(task_run_id) if task_run_id is not None else None
     total = len(targets)
     try:
@@ -3436,6 +3562,7 @@ def process_real_art_job(session, job: Job) -> dict[str, Any]:
             status="working",
             label=batch_label,
             phase="reverting" if mode == "revert" else "uploading",
+            recipe_id=recipe_id,
         )
     try:
         with task_run_cancel_scope(tid):
@@ -3449,6 +3576,7 @@ def process_real_art_job(session, job: Job) -> dict[str, Any]:
                 total=total,
                 batch_index=batch_index,
                 batch_label=batch_label,
+                recipe_id=recipe_id,
             )
     except TaskRunCancelled:
         session.commit()
@@ -3467,13 +3595,23 @@ def process_real_art_job(session, job: Job) -> dict[str, Any]:
             total=total,
             status=batch_status,
             label=batch_label,
+            recipe_id=recipe_id,
         )
     finish_sess = get_session()
     try:
         if task_run_id is not None:
             try:
-                _accumulate_real_art_batch_stats(finish_sess, int(task_run_id), stats)
-                _publish_real_art_live_from_task_summary(finish_sess, int(task_run_id))
+                _accumulate_real_art_batch_stats(
+                    finish_sess,
+                    int(task_run_id),
+                    stats,
+                    recipe_id=recipe_id,
+                    items_processed=total,
+                    completed_batch_index=batch_index,
+                )
+                _publish_real_art_live_from_task_summary(
+                    finish_sess, int(task_run_id), recipe_id=recipe_id
+                )
             except Exception as exc:
                 logger.warning(f"Real art job finish hook failed job_id={job.id}: {exc}")
         finish_sess.commit()
@@ -3517,6 +3655,7 @@ def _process_real_art_targets_loop(
     total: int,
     batch_index: int = 0,
     batch_label: str = "",
+    recipe_id: int | None = None,
 ) -> None:
     from services.task_run_cancel import ensure_task_run_not_cancelled
 
@@ -3626,6 +3765,7 @@ def _process_real_art_targets_loop(
                     item_done=idx + 1,
                     item_total=total,
                     batch_label=batch_label or f"Batch {batch_index + 1}",
+                    recipe_id=recipe_id,
                 )
             except Exception as exc:
                 logger.debug(f"Real art upload live tick skipped: {exc}", extra={"emoji_type": "debug"})
@@ -3664,7 +3804,15 @@ def _pending_real_art_jobs_for_task(
     return pending
 
 
-def _accumulate_real_art_batch_stats(session, task_run_id: int, stats: dict[str, Any]) -> None:
+def _accumulate_real_art_batch_stats(
+    session,
+    task_run_id: int,
+    stats: dict[str, Any],
+    *,
+    recipe_id: int | None = None,
+    items_processed: int | None = None,
+    completed_batch_index: int | None = None,
+) -> None:
     from services.task_run_history import mutate_task_run_summary
 
     def _mutator(summary: dict[str, Any]) -> dict[str, Any]:
@@ -3673,6 +3821,25 @@ def _accumulate_real_art_batch_stats(session, task_run_id: int, stats: dict[str,
             block[key] = int(block.get(key) or 0) + int(stats.get(key) or 0)
         block["batches_done"] = int(block.get("batches_done") or 0) + 1
         summary["real_art"] = block
+        try:
+            from services.overlay_sync_live import bump_overlay_recipe_art_progress, is_overlay_sync_task
+
+            if is_overlay_sync_task(int(task_run_id)) and recipe_id is not None:
+                delta = items_processed
+                if delta is None:
+                    delta = int(stats.get("applied") or 0) + int(stats.get("skipped") or 0) + int(
+                        stats.get("failed") or 0
+                    )
+                summary = bump_overlay_recipe_art_progress(
+                    summary,
+                    recipe_id=int(recipe_id),
+                    items_processed=int(delta or 0),
+                    batches_done_inc=1,
+                    failed_inc=int(stats.get("failed") or 0),
+                    completed_batch_index=completed_batch_index,
+                )
+        except Exception:
+            pass
         return summary
 
     mutate_task_run_summary(int(task_run_id), _mutator)
@@ -3687,6 +3854,14 @@ def try_complete_real_art_task_run(
     from services.task_run_history import finish_task_run, mutate_task_run_summary
 
     tid = int(task_run_id)
+    try:
+        from services.overlay_sync_live import is_overlay_sync_task
+        from services.task_run_phases import try_complete_overlay_sync_task_run
+
+        if is_overlay_sync_task(tid):
+            return try_complete_overlay_sync_task_run(tid, exclude_job_id=exclude_job_id)
+    except Exception:
+        pass
     from services.postgres.models import ScheduledTaskRun
 
     run_row = session.query(ScheduledTaskRun).filter(ScheduledTaskRun.id == tid).first()
@@ -3786,6 +3961,8 @@ def process_real_art_collect_job(session, job: Job) -> dict[str, Any]:
 
     payload = job.payload if isinstance(job.payload, dict) else {}
     task_run_id = payload.get("task_run_id")
+    recipe_id_raw = payload.get("recipe_id")
+    recipe_id = int(recipe_id_raw) if recipe_id_raw is not None else None
     layout_art = payload.get("layout_art")
     section_id = payload.get("section_id")
     server_type = payload.get("server_type")
@@ -3842,20 +4019,25 @@ def process_real_art_collect_job(session, job: Job) -> dict[str, Any]:
         mutate_task_run_summary(tid, _mutator)
         scanned = int(collect_stats.get("scanned") or 0)
         queued = int(collect_stats.get("queued") or 0)
+        phase_out = "uploading" if jobs_created[0] > 0 else "done"
         publish_real_art_live(
             tid,
-            phase="uploading",
+            recipe_id=recipe_id,
+            phase=phase_out,
             scanned=scanned,
             queued=queued,
             scan_total=int(collect_stats.get("scan_total") or 0) or scanned,
             scan_unchanged=int(collect_stats.get("unchanged") or 0),
             scan_skipped=int(collect_stats.get("skipped_other") or 0),
-            batches_done=0,
+            batches_done=jobs_created[0] if jobs_created[0] <= 0 else 0,
             batches_total=jobs_created[0],
         )
     if tid is not None and jobs_created[0] <= 0:
         try:
-            try_complete_real_art_task_run(session, tid, exclude_job_id=int(job.id))
+            from services.overlay_sync_live import is_overlay_sync_task
+
+            if not is_overlay_sync_task(tid):
+                try_complete_real_art_task_run(session, tid, exclude_job_id=int(job.id))
         except Exception as exc:
             logger.warning(f"Real art collect task completion failed job_id={job.id}: {exc}")
     return {

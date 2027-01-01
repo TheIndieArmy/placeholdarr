@@ -15,6 +15,8 @@ import {
 } from "../api/dashboard";
 import { TaskLiveProgress } from "../activity/TaskLiveProgress";
 import { taskLiveFromApi } from "../activity/taskLiveProgress";
+import { useSidebarTerminalFade } from "../activity/useSidebarTerminalFade";
+import { SIDEBAR_TASK_DONE_FADE_MS } from "../activity/sidebarTaskPillTiming";
 import type { TaskRunLiveProgress } from "../types/api";
 
 type LibraryReconcileSidebarStatus = {
@@ -49,6 +51,8 @@ type LibraryReconcileContextValue = {
   trackReconcileJob: (opts: TrackReconcileJobOpts) => void;
   /** Local Creating…/Removing…/Done for Never/Pinned fast path (no job id). */
   flashSidebarStatus: (opts: FlashSidebarStatusOpts) => void;
+  /** Clear sidebar pill after done/error fade (shared timing with scheduled tasks). */
+  dismissSidebarStatus: () => void;
 };
 
 const LibraryReconcileContext = createContext<LibraryReconcileContextValue | null>(null);
@@ -163,13 +167,9 @@ export function LibraryReconcileProvider(props: { children: ReactNode }) {
     setResumeChecked(true);
   }, [beginPollingJob]);
 
-  useEffect(() => {
-    if (status.kind !== "success" || !status.message) return;
-    const clearTimer = window.setTimeout(() => {
-      setStatus(IDLE_STATUS);
-    }, 3000);
-    return () => window.clearTimeout(clearTimer);
-  }, [status.kind, status.message]);
+  const dismissSidebarStatus = useCallback(() => {
+    setStatus(IDLE_STATUS);
+  }, []);
 
   useEffect(() => {
     if (pollingJobId == null) return;
@@ -362,8 +362,8 @@ export function LibraryReconcileProvider(props: { children: ReactNode }) {
   }, [clearPollingJob, trackReconcileJob]);
 
   const value = useMemo(
-    () => ({ status, runReconcile, trackReconcileJob, flashSidebarStatus }),
-    [status, runReconcile, trackReconcileJob, flashSidebarStatus],
+    () => ({ status, runReconcile, trackReconcileJob, flashSidebarStatus, dismissSidebarStatus }),
+    [status, runReconcile, trackReconcileJob, flashSidebarStatus, dismissSidebarStatus],
   );
 
   return (
@@ -510,7 +510,10 @@ export function LibraryReconcileSidebarFooter(props: {
 }) {
   const ctx = useContext(LibraryReconcileContext);
   const status = ctx?.status ?? IDLE_STATUS;
+  const dismissSidebarStatus = ctx?.dismissSidebarStatus ?? (() => {});
   const { message, kind, busy, step, title, live } = status;
+  const terminalVisible = !busy && (kind === "success" || kind === "error");
+  const fading = useSidebarTerminalFade(terminalVisible, dismissSidebarStatus);
   const [expanded, setExpanded] = useState(false);
   const panelId = useId();
 
@@ -573,9 +576,16 @@ export function LibraryReconcileSidebarFooter(props: {
   const canExpand = Boolean(liveModel?.phases?.length) && (busy || kind === "success");
 
   const compact = Boolean(props.compact);
+  const fadeMs = SIDEBAR_TASK_DONE_FADE_MS;
 
   return (
-    <div className={`relative w-full shrink-0 pb-2 ${compact ? "px-2" : "px-4"}`} aria-live="polite">
+    <div
+      className={`relative w-full shrink-0 pb-2 transition-opacity ease-out ${compact ? "px-2" : "px-4"} ${
+        fading ? "opacity-0" : "opacity-100"
+      }`}
+      style={{ transitionDuration: `${fadeMs}ms` }}
+      aria-live="polite"
+    >
       {!expanded || !canExpand || !liveModel ? (
         <MinimizedReconcilePill
           isStudioGlass={glass}

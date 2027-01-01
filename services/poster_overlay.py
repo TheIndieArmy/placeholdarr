@@ -6,6 +6,7 @@ import io
 import math
 import os
 import re
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
@@ -2498,6 +2499,7 @@ def branded_fallback_art_path(*, landscape: bool = False) -> Path:
     return _FALLBACK_THUMB_PATH if landscape else _FALLBACK_POSTER_PATH
 
 
+@lru_cache(maxsize=4)
 def branded_fallback_asset_stamp(*, landscape: bool = False) -> str:
     """Content digest of the bundled fallback JPEG (and brand font when present)."""
     parts: list[str] = []

@@ -298,6 +298,15 @@ def _normalize_phase_unit(raw: dict[str, Any] | None) -> dict[str, Any] | None:
     }
     if isinstance(raw, dict) and "metrics" in raw:
         out["metrics"] = _normalize_metrics(raw.get("metrics"))
+    nested = raw.get("phases") if isinstance(raw, dict) else None
+    if isinstance(nested, list) and nested:
+        child_phases: list[dict[str, Any]] = []
+        for item in nested:
+            phase = _normalize_phase(item if isinstance(item, dict) else None)
+            if phase:
+                child_phases.append(phase)
+        if child_phases:
+            out["phases"] = child_phases
     return out
 
 
@@ -342,6 +351,8 @@ def _merge_phase_units(
                 unit["done"] = unit["total"]
         if prev and "metrics" not in raw and prev.get("metrics"):
             unit["metrics"] = list(prev.get("metrics") or [])
+        if prev and "phases" not in raw and isinstance(prev.get("phases"), list) and prev.get("phases"):
+            unit["phases"] = list(prev.get("phases") or [])
         by_key[key] = unit
         if key not in order:
             order.append(key)
@@ -758,6 +769,47 @@ CALENDAR_ONLY_PHASES: list[tuple[str, str]] = [
     ("coming_soon_art", "Coming Soon art"),
 ]
 
+_CALENDAR_SYNC_PIPELINE_PHASE_KEYS = frozenset({"calendar_dates", "calendar"})
+_CALENDAR_SYNC_CORE_PHASE_KEYS = frozenset(
+    {"calendar_dates", "calendar", "coming_soon_art"},
+)
+
+
+def calendar_sync_pipeline_live_still_open(live: dict[str, Any] | None) -> bool:
+    """True while Arr calendar date/status bars are still open (blocks art merge only)."""
+    if not isinstance(live, dict):
+        return False
+    phases = live.get("phases")
+    if not isinstance(phases, list):
+        return False
+    for raw in phases:
+        if not isinstance(raw, dict):
+            continue
+        key = str(raw.get("key") or "").strip().lower()
+        if key not in _CALENDAR_SYNC_PIPELINE_PHASE_KEYS:
+            continue
+        if str(raw.get("status") or "").strip().lower() in ("working", "pending"):
+            return True
+    return False
+
+
+def calendar_sync_core_live_still_open(live: dict[str, Any] | None) -> bool:
+    """True while core calendar phases are still pending/working (before poster follow-up owns live)."""
+    if not isinstance(live, dict):
+        return False
+    phases = live.get("phases")
+    if not isinstance(phases, list):
+        return False
+    for raw in phases:
+        if not isinstance(raw, dict):
+            continue
+        key = str(raw.get("key") or "").strip().lower()
+        if key not in _CALENDAR_SYNC_CORE_PHASE_KEYS:
+            continue
+        if str(raw.get("status") or "").strip().lower() in ("working", "pending"):
+            return True
+    return False
+
 WATCHLIST_SYNC_PHASES: list[tuple[str, str]] = [
     ("rss", "RSS check"),
     ("fetch", "Watchlist fetch"),
@@ -766,9 +818,8 @@ WATCHLIST_SYNC_PHASES: list[tuple[str, str]] = [
 ]
 
 OVERLAYS_SYNC_PHASES: list[tuple[str, str]] = [
-    ("plan", "Plan overlay runs"),
-    ("placeholder", "Placeholder libraries"),
-    ("real", "Real libraries"),
+    ("scanning", "Scanning"),
+    ("updating", "Updating"),
 ]
 
 def _task_run_key_for_live(task_run_id: int) -> str:
@@ -1082,6 +1133,8 @@ def _art_live_parent_identity(task_run_id: int, summary: dict[str, Any] | None =
         return "full_sync", "Full sync", True
     if task_key == "overlays_sync" or prev_kind == "overlays_sync":
         return "overlays_sync", "Overlay sync", False
+    if task_key in {"calendar_sync", "calendar_only"} or prev_kind == "calendar_sync":
+        return "calendar_sync", "Calendar sync", True
     return "art_refresh", "Art refresh", False
 
 
@@ -1296,8 +1349,10 @@ def seed_art_refresh_live_phases(
         stage_label = "Determining"
     if merge_sync:
         prev = _load_summary(int(task_run_id)).get(LIVE_KEY)
-        if full_sync_core_live_still_open(prev if isinstance(prev, dict) else None):
-            # Keep Arr→calendar bars owning live until the core pipeline ends.
+        prev_live = prev if isinstance(prev, dict) else None
+        if kind == "full_sync" and full_sync_core_live_still_open(prev_live):
+            return None
+        if kind == "calendar_sync" and calendar_sync_pipeline_live_still_open(prev_live):
             return None
         return append_or_update_live_phases(
             int(task_run_id),
@@ -1336,8 +1391,27 @@ def publish_art_determination_live(
     scanned: int,
     total: int,
     needed: int = 0,
+    overlay_recipe_id: int | None = None,
 ) -> dict[str, Any] | None:
     """Publish pre-enqueue art determination progress (same live model, stage=determining)."""
+    from services.overlay_sync_live import is_overlay_sync_task, publish_overlay_recipe_determine_live
+
+    if is_overlay_sync_task(int(task_run_id)):
+        summary = _load_summary(int(task_run_id))
+        rid = overlay_recipe_id
+        if rid is None:
+            try:
+                rid = int(summary.get("overlay_sync_active_recipe_id"))
+            except Exception:
+                rid = None
+        if rid is not None:
+            return publish_overlay_recipe_determine_live(
+                int(task_run_id),
+                recipe_id=int(rid),
+                scanned=int(scanned),
+                total=int(total),
+                needed=int(needed),
+            )
     trigger = _task_run_trigger(int(task_run_id)) or "-"
     total_n = max(0, int(total or 0))
     scanned_n = max(0, min(int(scanned or 0), total_n if total_n else int(scanned or 0)))
@@ -1358,7 +1432,10 @@ def publish_art_determination_live(
     kind, label, merge_sync = _art_live_parent_identity(int(task_run_id))
     if merge_sync:
         prev = _load_summary(int(task_run_id)).get(LIVE_KEY)
-        if full_sync_core_live_still_open(prev if isinstance(prev, dict) else None):
+        prev_live = prev if isinstance(prev, dict) else None
+        if full_sync_core_live_still_open(prev_live):
+            return None
+        if kind == "calendar_sync" and calendar_sync_pipeline_live_still_open(prev_live):
             return None
         return append_or_update_live_phases(
             int(task_run_id),
@@ -1399,6 +1476,16 @@ def apply_art_refresh_live_into_summary(
     now: datetime | None = None,
 ) -> dict[str, Any] | None:
     """Derive art live fields into ``summary[live]`` (caller holds the row lock)."""
+    if task_run_id is not None:
+        from services.overlay_sync_live import apply_overlay_sync_art_live_into_summary, is_overlay_sync_task
+
+        if is_overlay_sync_task(int(task_run_id)):
+            batch = dict(active_batch) if isinstance(active_batch, dict) else None
+            return apply_overlay_sync_art_live_into_summary(
+                summary,
+                task_run_id=int(task_run_id),
+                active_batch=batch,
+            )
     art = summary.get("art_backfill") if isinstance(summary.get("art_backfill"), dict) else {}
     counts = art.get("counts") if isinstance(art.get("counts"), dict) else {}
     batches_done = int(art.get("batches_done") or 0)
@@ -1415,6 +1502,8 @@ def apply_art_refresh_live_into_summary(
     if task_run_id is not None:
         _kind, _label, merge_sync_early = _art_live_parent_identity(int(task_run_id), summary)
         if merge_sync_early and full_sync_core_live_still_open(prev_live):
+            return None
+        if merge_sync_early and _kind == "calendar_sync" and calendar_sync_pipeline_live_still_open(prev_live):
             return None
     items_done, items_total = _art_items_progress(art, active_batch=active_batch, prev_live=prev_live)
     art_working = str(art.get("status") or "").lower() == "working"
@@ -1505,27 +1594,62 @@ def apply_art_refresh_live_into_summary(
             ],
         }
     else:
-        run_section = {
-            "name": "Run",
-            "status": updating_status,
-            "metrics": [
-                {"label": "Trigger", "value": trigger_label},
-                {"label": "Source", "value": source_label},
-                {"label": "Placeholders", "value": f"{items_done} / {items_total}"},
-                {"label": "Batches", "value": f"{batches_done} / {batches_total}"},
-            ],
-        }
-        outcomes_section = {
-            "name": "Outcomes",
-            "status": updating_status,
-            "metrics": [
-                {"label": "Movie posters", "value": int(counts.get("movie") or 0)},
-                {"label": "Series posters", "value": int(counts.get("series") or 0)},
-                {"label": "Season posters", "value": int(counts.get("season") or 0)},
-                {"label": "Episode stills", "value": int(counts.get("episode") or 0)},
-                {"label": "Created total", "value": created_total},
-            ],
-        }
+        parent_kind_early, _parent_label_early, _merge_early = (
+            _art_live_parent_identity(int(task_run_id), summary) if task_run_id is not None else ("", "", False)
+        )
+        if parent_kind_early == "calendar_sync":
+            in_scope = int(art.get("candidates_in_scope") or 0)
+            rebaked = created_total
+            processed = int(items_done or 0)
+            no_file_change = max(0, processed - rebaked)
+            run_section = {
+                "name": "Run",
+                "status": updating_status,
+                "metrics": [
+                    {"label": "In scope (Coming Soon)", "value": in_scope if in_scope > 0 else "—"},
+                    {"label": "Queued for bake", "value": int(items_total or 0)},
+                    {"label": "Processed", "value": f"{processed} / {max(int(items_total or 0), 1)}"},
+                    {"label": "Batches", "value": f"{batches_done} / {batches_total}"},
+                ],
+            }
+            outcomes_section = {
+                "name": "Outcomes",
+                "status": updating_status,
+                "metrics": [
+                    {"label": "Posters rebaked", "value": rebaked},
+                    {"label": "No file change", "value": no_file_change},
+                    {
+                        "label": "Note",
+                        "value": (
+                            "Processed counts include skips when the on-disk poster was already correct."
+                            if no_file_change > 0 and rebaked == 0
+                            else "—"
+                        ),
+                    },
+                ],
+            }
+        else:
+            run_section = {
+                "name": "Run",
+                "status": updating_status,
+                "metrics": [
+                    {"label": "Trigger", "value": trigger_label},
+                    {"label": "Source", "value": source_label},
+                    {"label": "Placeholders", "value": f"{items_done} / {items_total}"},
+                    {"label": "Batches", "value": f"{batches_done} / {batches_total}"},
+                ],
+            }
+            outcomes_section = {
+                "name": "Outcomes",
+                "status": updating_status,
+                "metrics": [
+                    {"label": "Movie posters", "value": int(counts.get("movie") or 0)},
+                    {"label": "Series posters", "value": int(counts.get("series") or 0)},
+                    {"label": "Season posters", "value": int(counts.get("season") or 0)},
+                    {"label": "Episode stills", "value": int(counts.get("episode") or 0)},
+                    {"label": "Created total", "value": created_total},
+                ],
+            }
 
     preserved_sections = _preserve_determination_section(
         prev_live,
@@ -1589,6 +1713,9 @@ def apply_art_refresh_live_into_summary(
 
     if merge_sync:
         prev_phases = list(prev_live.get("phases") or []) if isinstance(prev_live.get("phases"), list) else []
+        if parent_kind == "calendar_sync" and determination_skipped:
+            phase_updates = [p for p in phase_updates if str(p.get("key") or "") != "determining"]
+            prev_phases = [p for p in prev_phases if str(p.get("key") or "") != "determining"]
         merged_phases = _merge_phases(prev_phases, phase_updates, replace=False)
         live = _build_live_payload(
             summary,
@@ -1709,6 +1836,7 @@ def mark_art_refresh_batch_failed(
 def publish_real_art_live(
     task_run_id: int,
     *,
+    recipe_id: int | None = None,
     phase: str = "scanning",
     scanned: int = 0,
     queued: int = 0,
@@ -1725,6 +1853,26 @@ def publish_real_art_live(
     replace_active_units: bool = False,
 ) -> dict[str, Any] | None:
     """Live progress for real-library overlay refresh (scan then upload batches)."""
+    from services.overlay_sync_live import apply_overlay_real_art_live_into_summary, is_overlay_sync_task
+
+    if is_overlay_sync_task(int(task_run_id)):
+        return apply_overlay_real_art_live_into_summary(
+            int(task_run_id),
+            recipe_id=recipe_id,
+            phase=str(phase or "scanning"),
+            scanned=int(scanned),
+            queued=int(queued),
+            scan_total=int(scan_total),
+            scan_unchanged=int(scan_unchanged),
+            scan_skipped=int(scan_skipped),
+            batches_done=int(batches_done),
+            batches_total=int(batches_total),
+            applied=int(applied),
+            skipped=int(skipped),
+            failed=int(failed),
+            reverted=int(reverted),
+            active_batch=active_batch,
+        )
     phase_key = str(phase or "scanning").strip().lower()
     reverting = phase_key == "reverting"
     scan_status = "skipped" if reverting else "done" if phase_key in {"uploading", "done"} else "working"
