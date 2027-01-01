@@ -158,6 +158,23 @@ function refineDoneTotal(
     const updates = metricNumber(metrics, "Calendar updates");
     if (updates != null) return { done: updates, total: updates };
   }
+  if (key === "updating") {
+    for (const metric of metrics) {
+      if (String(metric.label || "").trim().toLowerCase() === "processed") {
+        const parsed = parseSlashCounts(metric.value);
+        if (parsed && parsed.total > 0) return parsed;
+      }
+    }
+    const placeholders = (() => {
+      for (const metric of metrics) {
+        if (String(metric.label || "").trim().toLowerCase() === "placeholders") {
+          return parseSlashCounts(metric.value);
+        }
+      }
+      return null;
+    })();
+    if (placeholders && placeholders.total > 0) return placeholders;
+  }
   if (key === "arr_sync" || key === "arr_catalog_sync") {
     let items = 0;
     let found = false;
@@ -247,6 +264,7 @@ export function phasesFromLive(live: TaskRunLiveProgress): LivePhaseBar[] {
           .toLowerCase()
           .replace(/\s+/g, "_");
         if (!key) return null;
+        if (liveKind === "calendar_sync" && key === "determining") return null;
         const status = normalizePhaseStatus(phase.status);
         let done = Number(phase.done ?? 0);
         let total = Number(phase.total ?? 0);
@@ -421,7 +439,17 @@ export function taskLiveFromApi(live: TaskRunLiveProgress | null | undefined): T
       })
     : [];
 
-  let phases = hydratePhaseMetrics(phasesFromLive(live), detailSections).map((phase) => {
+  let phases = hydratePhaseMetrics(phasesFromLive(live), detailSections)
+    .map((phase) => {
+      const metrics = (phase.metrics ?? []).filter((metric) => {
+        const label = String(metric.label || "").trim().toLowerCase();
+        if (label === "note" && String(metric.value || "").trim() === "—") return false;
+        return true;
+      });
+      if (metrics.length === (phase.metrics ?? []).length) return phase;
+      return { ...phase, metrics };
+    })
+    .map((phase) => {
     const refined = refineDoneTotal(
       phase.key,
       phase.status,

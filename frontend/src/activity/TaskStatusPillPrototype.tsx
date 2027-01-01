@@ -1,11 +1,13 @@
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { ConfirmModal } from "../ConfirmModal";
 import type { ThemeMode } from "../brandTypes";
 import { TaskLiveProgress, type TaskLiveProgressModel } from "./TaskLiveProgress";
-import { realArtLiveFallbackFromSummary, taskLiveFromApi } from "./taskLiveProgress";
+import { SIDEBAR_TASK_DONE_FADE_MS } from "./sidebarTaskPillTiming";
+import {
+  type ScheduledTaskSidebarPillState,
+} from "./useScheduledTaskSidebarPill";
 import { TASK_KEYS_WITH_STOP_SUPPORT, TASK_STOP_CONFIRM_MESSAGE } from "./taskStopConfirm";
-import type { TaskRunRow } from "../types/api";
 
 /**
  * Sidebar task progress: collapsed pill (label + stage + counts + bar) expands upward.
@@ -16,6 +18,7 @@ function MinimizedTaskPill(props: {
   model: TaskLiveProgressModel;
   isStudioGlass: boolean;
   onClick: () => void;
+  phase: ScheduledTaskSidebarPillState["phase"];
   /** Icon-only rail for a collapsed sidebar. */
   compact?: boolean;
 }) {
@@ -23,12 +26,15 @@ function MinimizedTaskPill(props: {
   const track = glass ? "bg-[#2a3340]" : "bg-slate-200";
   const fill = glass ? "bg-sky-400" : "bg-sky-600";
   const fillDone = glass ? "bg-emerald-400" : "bg-emerald-600";
+  const fillFailed = glass ? "bg-amber-400" : "bg-amber-600";
   const pct = Math.max(0, Math.min(100, props.model.overallPct));
   const muted = glass ? "text-slate-400" : "text-slate-600";
   const fg = glass ? "text-slate-100" : "text-slate-900";
   const queued = String(props.model.stage || "").toLowerCase() === "queued";
-  const barFill = queued ? track : pct >= 100 ? fillDone : fill;
-  const stageText = queued ? "Queued" : props.model.stageLabel;
+  const done = props.phase === "done" || pct >= 100;
+  const failed = props.phase === "failed";
+  const barFill = failed ? fillFailed : queued ? track : done ? fillDone : fill;
+  const stageText = failed ? props.model.stageLabel || "Failed" : queued ? "Queued" : props.model.stageLabel;
   const countsText = queued
     ? props.model.unitsTotal > 0
       ? `0% · 0/${props.model.unitsTotal}`
@@ -36,10 +42,44 @@ function MinimizedTaskPill(props: {
     : `${props.model.overallPct}% · ${props.model.unitsDone}/${props.model.unitsTotal}`;
   const title = queued
     ? `${props.model.label}: queued`
-    : `${props.model.label}: ${props.model.overallPct}%`;
+    : failed
+      ? `${props.model.label}: ${stageText}`
+      : done
+        ? `${props.model.label}: done`
+        : `${props.model.label}: ${props.model.overallPct}%`;
+  const iconName = failed ? "error" : done ? "check_circle" : queued ? "schedule" : "progress_activity";
+  const iconClass = failed
+    ? glass
+      ? "text-amber-400"
+      : "text-amber-600"
+    : done
+      ? glass
+        ? "text-emerald-400"
+        : "text-emerald-600"
+      : queued
+        ? glass
+          ? "text-slate-400"
+          : "text-slate-500"
+        : `animate-spin ${glass ? "text-sky-400" : "text-sky-600"}`;
 
   if (props.compact) {
-    const ring = `conic-gradient(${queued ? (glass ? "#64748b" : "#94a3b8") : pct >= 100 ? (glass ? "#34d399" : "#059669") : glass ? "#38bdf8" : "#0284c7"} ${queued ? 0 : pct * 3.6}deg, ${glass ? "#2a3340" : "#e2e8f0"} 0deg)`;
+    const ringColor = failed
+      ? glass
+        ? "#fbbf24"
+        : "#d97706"
+      : queued
+        ? glass
+          ? "#64748b"
+          : "#94a3b8"
+        : done
+          ? glass
+            ? "#34d399"
+            : "#059669"
+          : glass
+            ? "#38bdf8"
+            : "#0284c7";
+    const ringSweep = (failed || done ? 100 : queued ? 0 : pct) * 3.6;
+    const ring = `conic-gradient(${ringColor} ${ringSweep}deg, ${glass ? "#2a3340" : "#e2e8f0"} 0deg)`;
     return (
       <button
         type="button"
@@ -62,17 +102,8 @@ function MinimizedTaskPill(props: {
               glass ? "bg-[#1e2430]" : "bg-white"
             }`}
           >
-            <span
-              className={`material-symbols-outlined ${
-                queued
-                  ? glass
-                    ? "text-slate-400"
-                    : "text-slate-500"
-                  : `animate-spin ${glass ? "text-sky-400" : "text-sky-600"}`
-              }`}
-              style={{ fontSize: 16 }}
-            >
-              {queued ? "schedule" : "progress_activity"}
+            <span className={`material-symbols-outlined ${iconClass}`} style={{ fontSize: 16 }}>
+              {iconName}
             </span>
           </span>
         </span>
@@ -93,17 +124,8 @@ function MinimizedTaskPill(props: {
       }`}
     >
       <div className="flex items-start gap-2">
-        <span
-          className={`material-symbols-outlined mt-0.5 shrink-0 ${
-            queued
-              ? glass
-                ? "text-slate-400"
-                : "text-slate-500"
-              : `animate-spin ${glass ? "text-sky-400" : "text-sky-600"}`
-          }`}
-          style={{ fontSize: 16 }}
-        >
-          {queued ? "schedule" : "progress_activity"}
+        <span className={`material-symbols-outlined mt-0.5 shrink-0 ${iconClass}`} style={{ fontSize: 16 }}>
+          {iconName}
         </span>
         <span className="min-w-0 flex-1">
           <span className={`block font-headline text-[12px] uppercase tracking-wider ${fg}`}>
@@ -131,8 +153,8 @@ export function TaskStatusPillPrototype(props: {
   isStudioGlass: boolean;
   themeMode: ThemeMode;
   accentHex: string;
-  /** Working task runs; live model from the first WORKING run with ``live``. */
-  taskRuns?: TaskRunRow[];
+  /** From ``useScheduledTaskSidebarPill`` (working + done fade). */
+  pill: ScheduledTaskSidebarPillState;
   onStopRun: (runId: number) => Promise<void> | void;
   /** Collapsed sidebar rail: icon ring only until expanded detail is opened. */
   compact?: boolean;
@@ -145,30 +167,14 @@ export function TaskStatusPillPrototype(props: {
   const [stopError, setStopError] = useState<string | null>(null);
   const panelId = useId();
 
-  const workingRun = useMemo(() => {
-    return (props.taskRuns || []).find((run) => {
-      if (String(run.status || "").toUpperCase() !== "WORKING") return false;
-      if (run.live) return true;
-      return (
-        String(run.task_key || "").trim().toLowerCase() === "real_art_refresh" &&
-        Boolean(run.real_art)
-      );
-    });
-  }, [props.taskRuns]);
+  const { run: displayRun, liveModel, phase, fading } = props.pill;
 
   const canStop = Boolean(
-    workingRun &&
-      String(workingRun.trigger || "").trim().toLowerCase() !== "startup" &&
-      TASK_KEYS_WITH_STOP_SUPPORT.has(String(workingRun.task_key || "").trim().toLowerCase()),
+    phase === "working" &&
+      displayRun &&
+      String(displayRun.trigger || "").trim().toLowerCase() !== "startup" &&
+      TASK_KEYS_WITH_STOP_SUPPORT.has(String(displayRun.task_key || "").trim().toLowerCase()),
   );
-
-  const liveModel = useMemo(() => {
-    if (!workingRun) return null;
-    return (
-      taskLiveFromApi(workingRun.live) ??
-      realArtLiveFallbackFromSummary(String(workingRun.task_key || ""), workingRun.real_art)
-    );
-  }, [workingRun]);
 
   useEffect(() => {
     if (!liveModel) {
@@ -187,9 +193,17 @@ export function TaskStatusPillPrototype(props: {
     return () => window.removeEventListener("keydown", onKey);
   }, [expanded]);
 
-  if (!liveModel || !workingRun) return null;
+  if (!props.pill.isVisible || !liveModel || !displayRun) return null;
 
   const queued = String(liveModel.stage || "").toLowerCase() === "queued";
+  const headerLabel =
+    phase === "done"
+      ? "Complete"
+      : phase === "failed"
+        ? "Stopped"
+        : queued
+          ? "Queued"
+          : "In progress";
   const panelShell = glass
     ? "border-[#424753]/50 bg-[#141a24] text-slate-100"
     : "border-[#c5d0de] bg-[#eef3f8] text-slate-900";
@@ -200,27 +214,34 @@ export function TaskStatusPillPrototype(props: {
   };
 
   const compact = Boolean(props.compact);
+  const fadeMs = SIDEBAR_TASK_DONE_FADE_MS;
 
   return (
-    <div className={`relative w-full shrink-0 pb-2 ${compact ? "px-2" : "px-4"}`}>
+    <div
+      className={`relative w-full shrink-0 pb-2 transition-opacity ease-out ${compact ? "px-2" : "px-4"} ${
+        fading ? "opacity-0" : "opacity-100"
+      }`}
+      style={{ transitionDuration: `${fadeMs}ms` }}
+    >
       {!expanded ? (
         <MinimizedTaskPill
           model={liveModel}
           isStudioGlass={glass}
           compact={compact}
+          phase={phase}
           onClick={() => setExpanded(true)}
         />
       ) : (
         <div
           id={panelId}
-          className={`min-w-0 overflow-hidden rounded-xl border p-3 transition-all duration-300 ease-out ${
-            compact ? "absolute bottom-2 left-2 z-40 w-64 shadow-2xl" : ""
+          className={`flex min-w-0 flex-col overflow-hidden rounded-xl border p-3 transition-all duration-300 ease-out ${
+            compact
+              ? "absolute bottom-2 left-2 z-40 max-h-[min(68vh,30rem)] w-64 shadow-2xl"
+              : "max-h-[min(52vh,26rem)]"
           } ${panelShell}`}
         >
-          <div className="mb-2.5 flex items-start justify-between gap-2">
-            <p className="text-[10px] font-headline uppercase tracking-widest opacity-50">
-              {queued ? "Queued" : "In progress"}
-            </p>
+          <div className="mb-2.5 flex shrink-0 items-start justify-between gap-2">
+            <p className="text-[10px] font-headline uppercase tracking-widest opacity-50">{headerLabel}</p>
             <button
               type="button"
               onClick={() => setExpanded(false)}
@@ -232,8 +253,10 @@ export function TaskStatusPillPrototype(props: {
               </span>
             </button>
           </div>
-          <TaskLiveProgress model={liveModel} density="compact" isStudioGlass={glass} showFullDetails />
-          <div className="mt-3 flex flex-col gap-2">
+          <div className="task-live-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain">
+            <TaskLiveProgress model={liveModel} density="compact" isStudioGlass={glass} showFullDetails />
+          </div>
+          <div className="mt-3 flex shrink-0 flex-col gap-2">
             {canStop ? (
               <button
                 type="button"
@@ -285,7 +308,7 @@ export function TaskStatusPillPrototype(props: {
             if (stopPending) return;
             setStopPending(true);
             setStopError(null);
-            void Promise.resolve(props.onStopRun(workingRun.id))
+            void Promise.resolve(props.onStopRun(displayRun.id))
               .then(() => {
                 setStopConfirmOpen(false);
                 setStopError(null);

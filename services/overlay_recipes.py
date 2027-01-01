@@ -910,7 +910,12 @@ def _recipe_has_attachments(recipe_id: int) -> bool:
         session.close()
 
 
-def run_overlay_recipe(recipe_id: int, *, trigger: str = "manual") -> dict[str, Any]:
+def run_overlay_recipe(
+    recipe_id: int,
+    *,
+    trigger: str = "manual",
+    overlay_sync_task_run_id: int | None = None,
+) -> dict[str, Any]:
     """Run one enabled recipe against its attached libraries."""
     from datetime import datetime, timezone
 
@@ -944,6 +949,7 @@ def run_overlay_recipe(recipe_id: int, *, trigger: str = "manual") -> dict[str, 
             skip_determination=False,
             art_scope="all",
             recipe_attachments=attachments,
+            task_run_id=overlay_sync_task_run_id,
         )
     else:
         from services.source_of_truth.real_art_reconciler import enqueue_real_art_refresh
@@ -952,11 +958,16 @@ def run_overlay_recipe(recipe_id: int, *, trigger: str = "manual") -> dict[str, 
 
         layout_art = real_layout_art_for_recipe(recipe)
         source = f"overlay_recipe:{recipe_id}"
-        task_run_id = begin_task_run(
-            task_key="real_art_refresh", trigger=_overlay_recipe_task_trigger("or_run", recipe_id)
-        )
+        parent_sync_id = int(overlay_sync_task_run_id) if overlay_sync_task_run_id is not None else None
+        standalone_tid: int | None = None
+        if parent_sync_id is not None:
+            task_run_id = parent_sync_id
+        else:
+            task_run_id = begin_task_run(task_key="real_art_refresh", trigger="manual")
+            standalone_tid = int(task_run_id)
         publish_real_art_live(
             int(task_run_id),
+            recipe_id=int(recipe_id) if parent_sync_id is not None else None,
             phase="scanning",
             scanned=0,
             queued=0,
@@ -964,6 +975,7 @@ def run_overlay_recipe(recipe_id: int, *, trigger: str = "manual") -> dict[str, 
         )
         real_runs: list[dict[str, Any]] = []
         any_work = False
+        targets = 0
         for att in attachments:
             sid: int | str = (
                 int(att.section_id) if str(att.section_id).isdigit() else str(att.section_id).strip()
@@ -974,10 +986,12 @@ def run_overlay_recipe(recipe_id: int, *, trigger: str = "manual") -> dict[str, 
                 server_type=str(att.server_type or "plex"),
                 source=source,
                 task_run_id=int(task_run_id),
+                recipe_id=int(recipe_id),
                 async_collect=True,
             )
             if isinstance(out, dict) and out.get("enqueued"):
                 any_work = True
+                targets += int(out.get("target_count") or 0)
             real_runs.append(
                 {
                     "server_type": att.server_type,
@@ -985,7 +999,16 @@ def run_overlay_recipe(recipe_id: int, *, trigger: str = "manual") -> dict[str, 
                     **(out if isinstance(out, dict) else {}),
                 }
             )
-        if not any_work:
+        if parent_sync_id is not None and any_work:
+            publish_real_art_live(
+                parent_sync_id,
+                recipe_id=int(recipe_id),
+                phase="uploading",
+                scanned=0,
+                queued=targets,
+                batches_total=0,
+            )
+        elif parent_sync_id is None and not any_work:
             publish_real_art_live(
                 int(task_run_id),
                 phase="done",
@@ -1001,7 +1024,10 @@ def run_overlay_recipe(recipe_id: int, *, trigger: str = "manual") -> dict[str, 
                 summary={"real_art": {"real_runs": real_runs, "mode": "apply"}, "overlay_recipe_id": int(recipe_id)},
             )
         summary["real"] = real_runs
-        summary["task_run_id"] = int(task_run_id)
+        if standalone_tid is not None:
+            summary["task_run_id"] = standalone_tid
+        elif parent_sync_id is not None:
+            summary["overlay_sync_task_run_id"] = parent_sync_id
 
     session = get_session()
     try:
@@ -1203,158 +1229,374 @@ def _overlay_phase_metrics(succeeded: int, failed: int) -> list[dict[str, Any]]:
     ]
 
 
-def _overlay_run_unit(row: dict[str, Any], out: dict[str, Any]) -> dict[str, Any]:
-    """One nested bar under placeholder/real phases (expand for per-library counts)."""
-    rid = int(row["id"])
-    name = str(row.get("name") or f"Overlay {rid}").strip() or f"Overlay {rid}"
-    key = f"recipe_{rid}"
-    ok = bool(out.get("ok"))
-    status = "done" if ok else "failed"
-    summary = out.get("summary") if isinstance(out.get("summary"), dict) else {}
-    metrics: list[dict[str, Any]] = [
-        {"label": "Libraries attached", "value": int(summary.get("attachments") or 0)},
-    ]
-    placeholder = summary.get("placeholder") if isinstance(summary.get("placeholder"), dict) else None
-    if placeholder is not None:
-        metrics.extend(
-            [
-                {"label": "Placeholders in scope", "value": int(placeholder.get("placeholder_count") or 0)},
-                {
-                    "label": "Skipped (already determined)",
-                    "value": int(placeholder.get("skipped_determination") or 0),
-                },
-                {
-                    "label": "Art refresh jobs",
-                    "value": int(placeholder.get("jobs_created") or 0) + int(placeholder.get("jobs_updated") or 0),
-                },
-                {"label": "Batches", "value": int(placeholder.get("batch_count") or 0)},
-                {"label": "Work queued", "value": "Yes" if placeholder.get("enqueued") else "No"},
-            ]
-        )
-    real_rows = summary.get("real") if isinstance(summary.get("real"), list) else []
-    if real_rows:
-        targets = 0
-        queued_jobs = 0
-        for item in real_rows:
-            if not isinstance(item, dict):
-                continue
-            targets += int(item.get("target_count") or 0)
-            queued_jobs += int(item.get("jobs_created") or 0)
-        metrics.append({"label": "Upload targets scanned", "value": targets})
-        metrics.append({"label": "Upload jobs queued", "value": queued_jobs})
-        for item in real_rows:
-            if not isinstance(item, dict):
-                continue
-            server = str(item.get("server_type") or "plex").strip().title()
-            sid = item.get("section_id")
-            title = str(item.get("library_title") or item.get("section_title") or sid or "Library")
-            reason = str(item.get("reason") or "").strip()
-            if item.get("enqueued"):
-                detail = f"{int(item.get('target_count') or 0)} target(s) queued"
-            elif reason:
-                detail = reason.replace("_", " ")
-            else:
-                detail = "No upload needed"
-            metrics.append({"label": f"{server} · {title}", "value": detail})
-    if not ok:
-        err = str(out.get("error") or out.get("reason") or "failed").strip()
-        if err:
-            metrics.append({"label": "Error", "value": err})
+def _json_safe_overlay_run_results(payload: dict[str, Any]) -> dict[str, Any]:
+    """Strip in-memory scan payloads before persisting on scheduled_task_run.summary."""
+    safe: dict[str, Any] = {
+        "total": int(payload.get("total") or 0),
+        "ran": int(payload.get("ran") or 0),
+        "failed": int(payload.get("failed") or 0),
+        "skipped": int(payload.get("skipped") or 0),
+    }
+    plan = payload.get("plan")
+    if isinstance(plan, dict):
+        safe["plan"] = dict(plan)
+    rows: list[dict[str, Any]] = []
+    for item in list(payload.get("results") or []):
+        if not isinstance(item, dict):
+            continue
+        row: dict[str, Any] = {
+            "ok": bool(item.get("ok")),
+            "recipe_id": int(item.get("recipe_id") or 0),
+        }
+        if item.get("error"):
+            row["error"] = str(item.get("error"))
+        if item.get("update_error"):
+            row["update_error"] = str(item.get("update_error"))
+        scan = item.get("scan_summary")
+        if isinstance(scan, dict):
+            row["scan_summary"] = dict(scan)
+        update = item.get("update")
+        if isinstance(update, dict):
+            row["update"] = {
+                k: update[k]
+                for k in (
+                    "ok",
+                    "enqueued",
+                    "batch_count",
+                    "jobs_created",
+                    "placeholder_count",
+                    "target_count",
+                    "reason",
+                )
+                if k in update
+            }
+        rows.append(row)
+    safe["results"] = rows
+    return safe
+
+
+def _scan_summary_from_hold(hold: dict[str, Any]) -> dict[str, Any]:
+    lane = str(hold.get("lane") or "").strip().lower()
+    rid = int(hold.get("recipe_id") or 0)
+    if lane == "placeholder":
+        needed = len(hold.get("needed_ids") or [])
+        return {
+            "recipe_id": rid,
+            "lane": lane,
+            "scan_total": int(hold.get("scan_total") or 0),
+            "needed_count": needed,
+        }
+    targets = len(hold.get("targets") or [])
     return {
-        "key": key,
-        "label": name,
-        "done": 1 if ok else 0,
-        "total": 1,
-        "status": status,
-        "metrics": metrics,
+        "recipe_id": rid,
+        "lane": lane,
+        "scan_total": int(hold.get("scan_total") or 0),
+        "needed_count": targets,
     }
 
 
-def _run_overlay_recipe_group(
-    rows: list[dict[str, Any]],
+def _placeholder_batch_count(placeholder_count: int) -> int:
+    from services.source_of_truth.placeholder_art_reconciler import art_refresh_job_batch_size
+
+    n = max(0, int(placeholder_count))
+    if n <= 0:
+        return 0
+    size = max(1, int(art_refresh_job_batch_size()))
+    return (n + size - 1) // size
+
+
+def _real_batch_count(target_count: int) -> int:
+    from services.source_of_truth.real_art_reconciler import _REAL_ART_BATCH_SIZE
+
+    n = max(0, int(target_count))
+    if n <= 0:
+        return 0
+    return (n + _REAL_ART_BATCH_SIZE - 1) // _REAL_ART_BATCH_SIZE
+
+
+def _collect_placeholder_ids_for_recipe(
+    session,
     *,
-    force: bool,
-    phase_key: str,
-    phase_name: str,
-    phases: Any | None,
-) -> tuple[int, int, list[dict[str, Any]]]:
-    """Run a lane group; return (succeeded, failed, per-recipe results)."""
-    results: list[dict[str, Any]] = []
-    overlay_units: list[dict[str, Any]] = []
-    if not rows:
-        if phases is not None:
-            phases.begin(phase_key, phase_name)
-            phases.end(
-                phase_key,
-                status="skipped",
-                done=0,
-                total=0,
-                metrics=_overlay_phase_metrics(0, 0),
-                units=[],
-                unit_label="overlays",
-            )
-        return 0, 0, results
+    recipe: OverlayRecipe,
+    attachments: list[OverlayLibraryAttachment],
+) -> tuple[dict[str, Any], list[int]]:
+    from services.source_of_truth.placeholder_art_reconciler import (
+        collect_placeholder_ids_for_art_scope,
+        collect_placeholder_ids_for_layout_art,
+    )
+    from services.placeholder_overlay_recipe import filter_placeholder_ids_for_recipe_attachments
 
-    succeeded = 0
-    failed = 0
-    total = len(rows)
-    if phases is not None:
-        phases.begin(phase_key, phase_name)
-        overlay_units = [
-            {
-                "key": f"recipe_{int(row['id'])}",
-                "label": str(row.get("name") or f"Overlay {row['id']}"),
-                "done": 0,
-                "total": 1,
-                "status": "pending",
-            }
-            for row in rows
-        ]
-        phases.progress(phase_key, done=0, total=total, units=list(overlay_units), unit_label="overlays")
-    for idx, row in enumerate(rows, start=1):
-        rid = int(row["id"])
-        try:
-            out = run_overlay_recipe(rid, trigger="manual" if force else "scheduled")
-            results.append(out)
-            if out.get("ok"):
-                succeeded += 1
-            else:
-                failed += 1
-        except Exception as exc:
-            failed += 1
-            out = {"ok": False, "recipe_id": rid, "error": str(exc)}
-            results.append(out)
-        unit = _overlay_run_unit(row, out)
-        overlay_units = [unit if str(u.get("key")) == unit["key"] else u for u in overlay_units]
-        if phases is not None:
-            phases.progress(
-                phase_key,
-                done=idx,
-                total=total,
-                metrics=_overlay_phase_metrics(succeeded, failed),
-                units=list(overlay_units),
-                unit_label="overlays",
-            )
-    if phases is not None:
-        phases.end(
-            phase_key,
-            done=total,
-            total=total,
-            failed=failed > 0 and succeeded == 0,
-            metrics=_overlay_phase_metrics(succeeded, failed),
-            units=list(overlay_units),
-            unit_label="overlays",
+    layout_art = placeholder_layout_art_for_recipe(recipe)
+    if layout_art and not bool(layout_art.get("full")):
+        ids = collect_placeholder_ids_for_layout_art(
+            session,
+            kinds=layout_art.get("kinds") or [],
+            variants=layout_art.get("variants") or [],
         )
-    return succeeded, failed, results
+    else:
+        ids = collect_placeholder_ids_for_art_scope(session, "all")
+    if attachments and ids:
+        ids = filter_placeholder_ids_for_recipe_attachments(session, ids, list(attachments))
+    return layout_art, ids
 
 
-def run_all_enabled_overlay_recipes(*, force: bool = False, phases: Any | None = None) -> dict[str, Any]:
-    """Run every enabled recipe that has library attachments."""
+def _scan_placeholder_overlay_recipe(
+    sync_task_run_id: int | None,
+    row: dict[str, Any],
+    *,
+    recipe: OverlayRecipe,
+    attachments: list[OverlayLibraryAttachment],
+    preloaded_ids: list[int] | None = None,
+) -> dict[str, Any]:
+    from services.overlay_sync_live import (
+        finish_overlay_recipe_scan,
+        publish_overlay_recipe_determine_live,
+        publish_overlay_sync_live,
+    )
+    from services.source_of_truth.placeholder_art_reconciler import determine_art_refresh_ids
+    from services.task_run_history import mutate_task_run_summary
+
+    rid = int(row["id"])
+    layout_art = placeholder_layout_art_for_recipe(recipe)
+    session = get_session()
+    try:
+        if preloaded_ids is not None:
+            ids = list(preloaded_ids)
+        else:
+            layout_art, ids = _collect_placeholder_ids_for_recipe(
+                session, recipe=recipe, attachments=attachments
+            )
+        total = len(ids)
+
+        def on_progress(scanned: int, scan_total: int, needed: int) -> None:
+            if sync_task_run_id is None:
+                return
+            publish_overlay_recipe_determine_live(
+                int(sync_task_run_id),
+                recipe_id=rid,
+                scanned=int(scanned),
+                total=int(scan_total),
+                needed=int(needed),
+            )
+
+        if sync_task_run_id is not None:
+            on_progress(0, total, 0)
+        needed_ids = determine_art_refresh_ids(
+            session,
+            ids,
+            art_scope="all",
+            recipe_id=rid,
+            on_progress=on_progress,
+        )
+        skipped = max(0, total - len(needed_ids))
+        scanned_done = total
+
+        def _finish(summary: dict[str, Any]) -> dict[str, Any]:
+            return finish_overlay_recipe_scan(
+                summary,
+                recipe_id=rid,
+                scan_done=scanned_done,
+                scan_total=total,
+                scan_needed=len(needed_ids),
+                scan_skipped=skipped,
+                failed=False,
+            )
+
+        if sync_task_run_id is not None:
+            mutate_task_run_summary(int(sync_task_run_id), _finish)
+            publish_overlay_sync_live(int(sync_task_run_id))
+        return {
+            "recipe_id": rid,
+            "lane": "placeholder",
+            "needed_ids": needed_ids,
+            "layout_art": layout_art,
+            "scan_total": total,
+        }
+    finally:
+        session.close()
+
+
+def _scan_real_overlay_recipe(
+    sync_task_run_id: int | None,
+    row: dict[str, Any],
+    *,
+    recipe: OverlayRecipe,
+    attachments: list[OverlayLibraryAttachment],
+    preloaded_indexes: dict[tuple[str, str], dict[str, dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    from services.overlay_sync_live import finish_overlay_recipe_scan, publish_overlay_sync_live
+    from services.source_of_truth.real_art_reconciler import collect_real_art_targets
+    from services.task_run_history import mutate_task_run_summary
+
+    rid = int(row["id"])
+    layout_art = real_layout_art_for_recipe(recipe)
+    source = f"overlay_recipe:{rid}"
+    session = get_session()
+    try:
+        targets: list[dict[str, Any]] = []
+        collect_stats: dict[str, int] = {
+            "scanned": 0,
+            "queued": 0,
+            "unchanged": 0,
+            "skipped_other": 0,
+            "scan_total": 0,
+        }
+        jobs_created = [0]
+        for att in attachments:
+            sid: int | str = (
+                int(att.section_id) if str(att.section_id).isdigit() else str(att.section_id).strip()
+            )
+            chunk = collect_real_art_targets(
+                session,
+                layout_art=layout_art,
+                section_id=sid,
+                server_type=str(att.server_type or "plex"),
+                fingerprint_only=True,
+                stream_batches=False,
+                task_run_id=int(sync_task_run_id) if sync_task_run_id is not None else None,
+                source=source,
+                jobs_created=jobs_created,
+                collect_stats=collect_stats,
+                preloaded_indexes=preloaded_indexes,
+            )
+            targets.extend(chunk)
+        scanned = int(collect_stats.get("scanned") or 0)
+        scan_total = int(collect_stats.get("scan_total") or 0) or scanned
+        needed = len(targets)
+        skipped = max(0, int(collect_stats.get("unchanged") or 0) + int(collect_stats.get("skipped_other") or 0))
+
+        def _finish(summary: dict[str, Any]) -> dict[str, Any]:
+            return finish_overlay_recipe_scan(
+                summary,
+                recipe_id=rid,
+                scan_done=scanned,
+                scan_total=scan_total,
+                scan_needed=needed,
+                scan_skipped=skipped,
+                failed=False,
+            )
+
+        if sync_task_run_id is not None:
+            mutate_task_run_summary(int(sync_task_run_id), _finish)
+            publish_overlay_sync_live(int(sync_task_run_id))
+        return {
+            "recipe_id": rid,
+            "lane": "real",
+            "targets": targets,
+            "layout_art": layout_art,
+            "scan_total": scan_total,
+        }
+    finally:
+        session.close()
+
+
+def _enqueue_placeholder_overlay_updates(
+    sync_task_run_id: int,
+    *,
+    recipe_id: int,
+    needed_ids: list[int],
+    layout_art: dict[str, Any] | None,
+    source: str,
+    art_backfill_started: list[bool],
+) -> dict[str, Any]:
+    if not needed_ids:
+        return {"ok": True, "enqueued": False, "batch_count": 0, "placeholder_count": 0}
+    from services.source_of_truth.placeholder_art_reconciler import (
+        ART_BACKFILL_REFRESH_ON_COMPLETION_KEY,
+        ART_BACKFILL_RUN_ID_KEY,
+        ART_BACKFILL_TASK_RUN_ID_KEY,
+        art_scope_uses_section_completion_refresh,
+        enqueue_placeholder_art_refresh,
+    )
+    from services.task_run_phases import FULL_SYNC_TASK_RUN_ID_KEY
+    from services.task_run_phases import begin_art_backfill_phase, note_art_backfill_jobs_enqueued
+    import uuid
+
+    session = get_session()
+    try:
+        run_id = uuid.uuid4().hex
+        batch_index_base = 0
+        reuse_existing = False
+        try:
+            from services.task_run_phases import _load_summary
+
+            summary = _load_summary(int(sync_task_run_id))
+            art = summary.get("art_backfill") if isinstance(summary.get("art_backfill"), dict) else {}
+            existing_id = str(art.get("run_id") or "").strip()
+            if existing_id and str(art.get("status") or "").strip().lower() == "working":
+                run_id = existing_id
+                batch_index_base = max(0, int(art.get("batch_count") or 0))
+                reuse_existing = True
+        except Exception:
+            pass
+        extras: dict[str, Any] = {
+            ART_BACKFILL_RUN_ID_KEY: run_id,
+            ART_BACKFILL_REFRESH_ON_COMPLETION_KEY: art_scope_uses_section_completion_refresh("all"),
+            "art_backfill_source": source,
+            "art_scope": "all",
+            "coming_soon_only": False,
+            "batch_index_base": int(batch_index_base),
+            FULL_SYNC_TASK_RUN_ID_KEY: int(sync_task_run_id),
+            ART_BACKFILL_TASK_RUN_ID_KEY: int(sync_task_run_id),
+        }
+        if layout_art:
+            extras["layout_art"] = dict(layout_art)
+        out = enqueue_placeholder_art_refresh(
+            list(needed_ids),
+            session=session,
+            merge_into_pending=False,
+            payload_extras=extras,
+            skip_determination=True,
+        )
+        batch_count = int(out.get("jobs_created") or 0)
+        if batch_count > 0:
+            if reuse_existing or art_backfill_started[0]:
+                note_art_backfill_jobs_enqueued(
+                    int(sync_task_run_id),
+                    art_run_id=run_id,
+                    placeholder_count=len(needed_ids),
+                    batch_count=batch_count,
+                    source=source,
+                )
+            else:
+                begin_art_backfill_phase(
+                    int(sync_task_run_id),
+                    art_run_id=run_id,
+                    placeholder_count=len(needed_ids),
+                    batch_count=batch_count,
+                    source=source,
+                    determination_skipped=True,
+                )
+                art_backfill_started[0] = True
+        session.commit()
+        out["batch_count"] = batch_count
+        out["enqueued"] = bool(out.get("ok")) and batch_count > 0
+        return out
+    finally:
+        session.close()
+
+
+def run_all_enabled_overlay_recipes(
+    *,
+    force: bool = False,
+    phases: Any | None = None,
+    task_run_id: int | None = None,
+    recipe_ids: list[int] | None = None,
+) -> dict[str, Any]:
+    """Two-phase overlay sync: scan all recipes, then enqueue all updates."""
     recipes = list_recipes()
+    scope: set[int] | None = None
+    if recipe_ids:
+        scope = {int(x) for x in recipe_ids if int(x) >= 1}
     disabled = 0
     no_libraries = 0
+    out_of_scope = 0
     eligible: list[dict[str, Any]] = []
     for row in recipes:
+        rid = int(row.get("id") or 0)
+        if scope is not None and rid not in scope:
+            out_of_scope += 1
+            continue
         if not row.get("enabled"):
             disabled += 1
             continue
@@ -1362,49 +1604,272 @@ def run_all_enabled_overlay_recipes(*, force: bool = False, phases: Any | None =
             no_libraries += 1
             continue
         eligible.append(row)
-    skipped = disabled + no_libraries
+    eligible.sort(key=lambda r: int(r.get("id") or 0))
+    skipped = disabled + no_libraries + out_of_scope
 
-    if phases is not None:
-        phases.begin("plan", "Plan overlay runs")
-        phases.end(
-            "plan",
-            done=1,
-            total=1,
-            metrics=[
-                {"label": "Overlays to run", "value": len(eligible)},
-                {"label": "Disabled", "value": disabled},
-                {"label": "No libraries attached", "value": no_libraries},
-            ],
+    plan_metrics = {
+        "overlays_to_run": len(eligible),
+        "disabled": disabled,
+        "no_libraries_attached": no_libraries,
+    }
+
+    sync_task_run_id: int | None = None
+    if task_run_id is not None:
+        sync_task_run_id = int(task_run_id)
+    elif phases is not None:
+        sync_task_run_id = int(phases.task_run_id)
+
+    scan_holds: list[dict[str, Any]] = []
+    succeeded = 0
+    failed = 0
+    results: list[dict[str, Any]] = []
+
+    preloaded_ph_ids: dict[int, list[int]] = {}
+    preloaded_real_indexes: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+    initial_scan_totals: dict[int, int] = {}
+    if eligible:
+        from services.source_of_truth.real_art_reconciler import estimate_real_recipe_scan_total
+
+        pre_sess = get_session()
+        try:
+            for row in eligible:
+                rid = int(row["id"])
+                recipe = pre_sess.query(OverlayRecipe).filter(OverlayRecipe.id == int(rid)).first()
+                attachments = (
+                    pre_sess.query(OverlayLibraryAttachment)
+                    .filter(OverlayLibraryAttachment.recipe_id == int(rid))
+                    .all()
+                )
+                if recipe is None or not attachments:
+                    continue
+                lane = str(recipe.lane or "").strip().lower()
+                try:
+                    if lane == "placeholder":
+                        _, ids = _collect_placeholder_ids_for_recipe(
+                            pre_sess, recipe=recipe, attachments=attachments
+                        )
+                        preloaded_ph_ids[rid] = ids
+                        initial_scan_totals[rid] = len(ids)
+                    else:
+                        layout_art = real_layout_art_for_recipe(recipe)
+                        initial_scan_totals[rid] = estimate_real_recipe_scan_total(
+                            layout_art=layout_art,
+                            attachments=attachments,
+                            preloaded_indexes=preloaded_real_indexes,
+                        )
+                except Exception as exc:
+                    logger.debug(
+                        f"Overlay sync pre-count skipped recipe_id={rid}: {exc}",
+                        extra={"emoji_type": "debug"},
+                    )
+        finally:
+            pre_sess.close()
+
+    if sync_task_run_id is not None and eligible:
+        from services.overlay_sync_live import begin_overlay_updating_phase, publish_overlay_sync_live, seed_overlay_sync_recipes
+
+        seed_overlay_sync_recipes(
+            int(sync_task_run_id),
+            eligible,
+            scan_totals=initial_scan_totals,
         )
 
-    placeholder_rows = [r for r in eligible if str(r.get("lane") or "").strip().lower() == "placeholder"]
-    real_rows = [r for r in eligible if str(r.get("lane") or "").strip().lower() == "real"]
+    if phases is not None and eligible:
+        phases.begin("scanning", "Scanning")
 
-    ph_ok, ph_fail, ph_results = _run_overlay_recipe_group(
-        placeholder_rows,
-        force=force,
-        phase_key="placeholder",
-        phase_name="Placeholder libraries",
-        phases=phases,
-    )
-    real_ok, real_fail, real_results = _run_overlay_recipe_group(
-        real_rows,
-        force=force,
-        phase_key="real",
-        phase_name="Real libraries",
-        phases=phases,
+    for row in eligible:
+        rid = int(row["id"])
+        session = get_session()
+        try:
+            recipe = session.query(OverlayRecipe).filter(OverlayRecipe.id == int(rid)).first()
+            attachments = (
+                session.query(OverlayLibraryAttachment)
+                .filter(OverlayLibraryAttachment.recipe_id == int(rid))
+                .all()
+            )
+        finally:
+            session.close()
+        if recipe is None or not attachments:
+            failed += 1
+            results.append({"ok": False, "recipe_id": rid, "error": "recipe_unavailable"})
+            continue
+        lane = str(recipe.lane or "").strip().lower()
+        try:
+            if lane == "placeholder":
+                hold = _scan_placeholder_overlay_recipe(
+                    sync_task_run_id,
+                    row,
+                    recipe=recipe,
+                    attachments=attachments,
+                    preloaded_ids=preloaded_ph_ids.get(rid),
+                )
+            else:
+                hold = _scan_real_overlay_recipe(
+                    sync_task_run_id,
+                    row,
+                    recipe=recipe,
+                    attachments=attachments,
+                    preloaded_indexes=preloaded_real_indexes,
+                )
+            scan_holds.append(hold)
+            succeeded += 1
+            results.append(
+                {"ok": True, "recipe_id": rid, "scan_summary": _scan_summary_from_hold(hold)}
+            )
+        except Exception as exc:
+            logger.error(
+                f"Overlay sync scan failed recipe_id={rid} name={row.get('name')!r}: {exc}",
+                exc_info=True,
+                extra={"emoji_type": "error"},
+            )
+            failed += 1
+            results.append({"ok": False, "recipe_id": rid, "error": str(exc)})
+            if sync_task_run_id is not None:
+                from services.overlay_sync_live import finish_overlay_recipe_scan
+                from services.task_run_history import mutate_task_run_summary
+
+                def _fail(summary: dict[str, Any]) -> dict[str, Any]:
+                    return finish_overlay_recipe_scan(
+                        summary,
+                        recipe_id=rid,
+                        scan_done=0,
+                        scan_total=0,
+                        scan_needed=0,
+                        failed=True,
+                    )
+
+                try:
+                    mutate_task_run_summary(int(sync_task_run_id), _fail)
+                except Exception:
+                    pass
+
+    if phases is not None:
+        phases.end(
+            "scanning",
+            status="failed" if failed and succeeded == 0 else "done",
+            done=max(succeeded, 0),
+            total=max(len(eligible), 1),
+            metrics=_overlay_phase_metrics(succeeded, failed),
+        )
+
+    updating_totals: dict[int, dict[str, int]] = {}
+    for hold in scan_holds:
+        rid = int(hold["recipe_id"])
+        if str(hold.get("lane") or "") == "placeholder":
+            n = len(hold.get("needed_ids") or [])
+            updating_totals[rid] = {
+                "update_total": n,
+                "batches_total": _placeholder_batch_count(n),
+            }
+        else:
+            n = len(hold.get("targets") or [])
+            updating_totals[rid] = {
+                "update_total": n,
+                "batches_total": _real_batch_count(n),
+            }
+
+    if sync_task_run_id is not None:
+        from services.overlay_sync_live import begin_overlay_updating_phase, publish_overlay_sync_live
+
+        begin_overlay_updating_phase(int(sync_task_run_id), per_recipe=updating_totals)
+
+    if phases is not None:
+        phases.begin("updating", "Updating")
+
+    art_backfill_started = [False]
+    any_update_work = False
+    for hold in scan_holds:
+        rid = int(hold["recipe_id"])
+        source = f"overlay_recipe:{rid}"
+        out: dict[str, Any] = {"enqueued": False}
+        try:
+            if str(hold.get("lane") or "") == "placeholder":
+                if sync_task_run_id is None:
+                    continue
+                out = _enqueue_placeholder_overlay_updates(
+                    int(sync_task_run_id),
+                    recipe_id=rid,
+                    needed_ids=list(hold.get("needed_ids") or []),
+                    layout_art=hold.get("layout_art") if isinstance(hold.get("layout_art"), dict) else None,
+                    source=source,
+                    art_backfill_started=art_backfill_started,
+                )
+                any_update_work = any_update_work or bool(out.get("enqueued"))
+            elif sync_task_run_id is not None:
+                targets = list(hold.get("targets") or [])
+                if targets:
+                    from services.source_of_truth.real_art_reconciler import enqueue_real_art_refresh_targets
+
+                    session = get_session()
+                    try:
+                        out = enqueue_real_art_refresh_targets(
+                            session,
+                            targets,
+                            task_run_id=int(sync_task_run_id),
+                            recipe_id=rid,
+                            source=source,
+                            update_summary=False,
+                        )
+                        session.commit()
+                        any_update_work = True
+                    finally:
+                        session.close()
+                else:
+                    out = {"enqueued": False}
+            for item in results:
+                if int(item.get("recipe_id") or 0) == rid and item.get("ok"):
+                    item["update"] = out
+        except Exception as exc:
+            failed += 1
+            for item in results:
+                if int(item.get("recipe_id") or 0) == rid:
+                    item["ok"] = False
+                    item["update_error"] = str(exc)
+
+    if sync_task_run_id is not None:
+        publish_overlay_sync_live(int(sync_task_run_id))
+
+    if phases is not None:
+        upd_done = 0
+        upd_total = 0
+        if sync_task_run_id is not None:
+            from services.task_run_phases import _load_summary
+            from services.overlay_sync_live import OVERLAY_SYNC_RECIPES_KEY
+
+            snap = _load_summary(int(sync_task_run_id))
+            raw_recipes = snap.get(OVERLAY_SYNC_RECIPES_KEY)
+            recipe_rows = raw_recipes.values() if isinstance(raw_recipes, dict) else []
+            for row in recipe_rows:
+                if not isinstance(row, dict):
+                    continue
+                ut = int(row.get("update_total") or 0)
+                if ut <= 0:
+                    continue
+                upd_total += ut
+                upd_done += int(row.get("update_done") or 0)
+        end_status = "working" if any_update_work else "skipped"
+        if upd_total <= 0 and not any_update_work:
+            end_status = "skipped"
+        phases.end(
+            "updating",
+            status=end_status,
+            done=upd_done,
+            total=max(upd_total, 1) if upd_total else 0,
+            metrics=_overlay_phase_metrics(succeeded, failed),
+        )
+
+    ran = succeeded
+    return _json_safe_overlay_run_results(
+        {
+            "total": ran + failed,
+            "ran": ran,
+            "failed": failed,
+            "skipped": skipped,
+            "plan": plan_metrics,
+            "results": results,
+        }
     )
 
-    ran = ph_ok + real_ok
-    failed = ph_fail + real_fail
-    results = ph_results + real_results
-    return {
-        "total": ran + failed,
-        "ran": ran,
-        "failed": failed,
-        "skipped": skipped,
-        "results": results,
-    }
 
 
 def build_overlay_export_bundle(recipe_ids: list[int]) -> dict[str, Any]:

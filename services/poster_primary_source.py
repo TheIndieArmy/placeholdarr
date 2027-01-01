@@ -121,24 +121,28 @@ def tmdb_catalog_url_entries(
     series: Any | None = None,
     season: Any | None = None,
     episode: Any | None = None,
+    allow_network: bool = True,
 ) -> list[tuple[str, str]]:
     """TMDB language poster URL(s) on catalog rows (placeholder / Arr DB path)."""
     from services.poster_language import ensure_localized_poster_current, effective_poster_url
 
     out: list[tuple[str, str]] = []
     if episode is not None:
-        url = tmdb_episode_still_url(episode, season, series)
-        if url:
-            out.append((url, "tmdb"))
+        if allow_network:
+            url = tmdb_episode_still_url(episode, season, series)
+            if url:
+                out.append((url, "tmdb"))
         return out
     if movie is not None:
-        ensure_localized_poster_current(movie)
+        if allow_network:
+            ensure_localized_poster_current(movie)
         url = str(effective_poster_url(movie) or "").strip()
         if url:
             out.append((url, "tmdb"))
     elif season is not None and series is not None:
-        ensure_localized_poster_current(series)
-        ensure_localized_poster_current(season, series=series)
+        if allow_network:
+            ensure_localized_poster_current(series)
+            ensure_localized_poster_current(season, series=series)
         season_url = str(effective_poster_url(season) or "").strip()
         if season_url:
             out.append((season_url, "tmdb"))
@@ -146,7 +150,8 @@ def tmdb_catalog_url_entries(
         if series_url:
             out.append((series_url, "series_fallback"))
     elif series is not None:
-        ensure_localized_poster_current(series)
+        if allow_network:
+            ensure_localized_poster_current(series)
         url = str(effective_poster_url(series) or "").strip()
         if url:
             out.append((url, "tmdb"))
@@ -161,6 +166,7 @@ def iter_catalog_primary_poster_urls(
     episode: Any | None = None,
     placeholder: Any | None = None,
     primary: str | None = None,
+    allow_network: bool = True,
 ) -> list[tuple[str, str]]:
     """Ordered poster URLs before fanart/local/branded (#226) on placeholders."""
     seen: set[str] = set()
@@ -173,18 +179,23 @@ def iter_catalog_primary_poster_urls(
             )
         elif kind == "tmdb":
             entries = tmdb_catalog_url_entries(
-                movie=movie, series=series, season=season, episode=episode
-            )
-        elif kind == "player":
-            url = resolve_catalog_entity_player_poster_url(
                 movie=movie,
                 series=series,
                 season=season,
                 episode=episode,
-                placeholder=placeholder,
+                allow_network=allow_network,
             )
-            if url:
-                entries = [(url, "player")]
+        elif kind == "player":
+            if allow_network:
+                url = resolve_catalog_entity_player_poster_url(
+                    movie=movie,
+                    series=series,
+                    season=season,
+                    episode=episode,
+                    placeholder=placeholder,
+                )
+                if url:
+                    entries = [(url, "player")]
         for url, label in entries:
             if url in seen:
                 continue
@@ -406,6 +417,7 @@ def append_primary_poster_candidates(
     season: Any | None = None,
     episode: Any | None = None,
     placeholder: Any | None = None,
+    allow_network: bool = True,
 ) -> None:
     """Prepend candidates for the configured primary poster source (same order as real overlays)."""
     from services.placeholder_poster_art import _append_unique_candidate
@@ -416,5 +428,6 @@ def append_primary_poster_candidates(
         season=season,
         episode=episode,
         placeholder=placeholder,
+        allow_network=allow_network,
     ):
         _append_unique_candidate(candidates, url, kind)

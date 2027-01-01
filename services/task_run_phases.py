@@ -160,6 +160,9 @@ class TaskRunPhaseTracker:
         units: list[dict[str, Any]] | None = None,
     ) -> None:
         kind = str(self._live_kind or "").strip().lower()
+        # Overlays sync live is owned by services.overlay_sync_live (single writer).
+        if kind == "overlays_sync":
+            return
         # calendar_sync is the task key; calendar_only remains accepted for older rows.
         if kind not in {
             "full_sync",
@@ -167,7 +170,6 @@ class TaskRunPhaseTracker:
             "calendar_sync",
             "calendar_only",
             "watchlist_sync",
-            "overlays_sync",
         }:
             return
         try:
@@ -603,9 +605,36 @@ def _placeholder_refresh_task_run_id_payload_match(task_run_id: int):
 
 
 def _linked_task_run_job_match(task_run_id: int):
-    from sqlalchemy import or_
+    from sqlalchemy import String, cast, or_
 
-    return or_(_task_run_id_payload_match(task_run_id), _placeholder_refresh_task_run_id_payload_match(task_run_id))
+    from services.postgres.models import Job
+
+    tid = str(int(task_run_id))
+    raw_col = Job.payload["task_run_id"]
+    raw_match = or_(raw_col.as_string() == tid, cast(raw_col, String) == tid)
+    return or_(
+        _task_run_id_payload_match(task_run_id),
+        _placeholder_refresh_task_run_id_payload_match(task_run_id),
+        raw_match,
+    )
+
+
+def _pending_jobs_for_overlay_sync_task(task_run_id: int, *, exclude_job_id: int | None = None) -> bool:
+    """True while overlay-linked worker jobs are still queued or claimed."""
+    from services.postgres.models import Job
+
+    session = get_session()
+    try:
+        q = session.query(Job.id).filter(
+            Job.job_type.in_(("placeholder_art_refresh", "real_art_refresh", "real_art_collect")),
+            Job.status.in_(["PENDING", "CLAIMED"]),
+            _linked_task_run_job_match(task_run_id),
+        )
+        if exclude_job_id is not None:
+            q = q.filter(Job.id != int(exclude_job_id))
+        return q.first() is not None
+    finally:
+        session.close()
 
 
 def _pending_jobs_for_full_sync_task(task_run_id: int, *, exclude_job_id: int | None = None) -> bool:
@@ -666,12 +695,204 @@ def try_complete_linked_task_run(
             error_message=error_message,
             exclude_job_id=exclude_job_id,
         )
-    return try_complete_full_sync_task_run(
-        int(task_run_id),
-        failed=failed,
+    if key == "overlays_sync":
+        return try_complete_overlay_sync_task_run(
+            int(task_run_id),
+            failed=failed,
+            error_message=error_message,
+            exclude_job_id=exclude_job_id,
+        )
+    if key in {"calendar_sync", "calendar_only"}:
+        return try_complete_calendar_sync_task_run(
+            int(task_run_id),
+            failed=failed,
+            error_message=error_message,
+            exclude_job_id=exclude_job_id,
+        )
+    if key in {"full_sync", "lite_sync"}:
+        return try_complete_full_sync_task_run(
+            int(task_run_id),
+            failed=failed,
+            error_message=error_message,
+            exclude_job_id=exclude_job_id,
+        )
+    return False
+
+
+def _overlay_sync_live_phases_open(live: dict[str, Any] | None) -> bool:
+    if not isinstance(live, dict):
+        return False
+    for raw in live.get("phases") or []:
+        if not isinstance(raw, dict):
+            continue
+        key = str(raw.get("key") or "").strip().lower()
+        if key in ("scanning", "updating", "plan", "placeholder", "real"):
+            if str(raw.get("status") or "").strip().lower() in ("working", "pending"):
+                return True
+        for unit in raw.get("units") or []:
+            if not isinstance(unit, dict):
+                continue
+            if str(unit.get("status") or "").strip().lower() in ("working", "pending"):
+                return True
+    return False
+
+
+def try_complete_overlay_sync_task_run(
+    task_run_id: int,
+    *,
+    failed: bool = False,
+    error_message: str | None = None,
+    exclude_job_id: int | None = None,
+) -> bool:
+    """Finish overlay sync once orchestration and linked placeholder art jobs complete."""
+    from services.task_run_history import finish_task_run
+
+    if _pending_jobs_for_overlay_sync_task(int(task_run_id), exclude_job_id=exclude_job_id):
+        logger.debug(
+            f"overlays_sync task_run_id={task_run_id} still waiting on overlay worker jobs",
+            extra={"emoji_type": "debug"},
+        )
+        return False
+    summary = _load_summary(int(task_run_id))
+    art = summary.get("art_backfill") if isinstance(summary.get("art_backfill"), dict) else {}
+    if str(art.get("status") or "").strip().lower() == "working":
+        logger.debug(
+            f"overlays_sync task_run_id={task_run_id} still waiting on art_backfill",
+            extra={"emoji_type": "debug"},
+        )
+        return False
+    live = summary.get("live") if isinstance(summary.get("live"), dict) else None
+    if _overlay_sync_live_phases_open(live):
+        logger.debug(
+            f"overlays_sync task_run_id={task_run_id} live phases still open",
+            extra={"emoji_type": "debug"},
+        )
+        return False
+    from services.overlay_sync_live import overlay_sync_work_still_open
+
+    if overlay_sync_work_still_open(summary):
+        logger.debug(
+            f"overlays_sync task_run_id={task_run_id} per-library art still open",
+            extra={"emoji_type": "debug"},
+        )
+        return False
+    phases = phases_from_summary(summary) or list(summary.get("phases") or [])
+    started_at = _utc_now()
+    if isinstance(summary.get("started_at"), str):
+        try:
+            started_at = datetime.fromisoformat(str(summary["started_at"]).replace("Z", "+00:00"))
+        except Exception:
+            pass
+    completed_at = _utc_now()
+    progress = build_progress_from_phases(
+        task_run_id=int(task_run_id),
+        mode="overlays_sync",
+        started_at=started_at,
+        phases=phases,
+        overall_status="FAILED" if failed else "DONE",
+        completed_at=completed_at,
         error_message=error_message,
-        exclude_job_id=exclude_job_id,
     )
+    finish_task_run(
+        int(task_run_id),
+        status="failed" if failed else "done",
+        summary={
+            **summary,
+            "phases": phases,
+            "progress": progress,
+            "completed_at": _iso(completed_at),
+        },
+        error_message=error_message,
+    )
+    logger.info(
+        f"Overlay sync {'failed' if failed else 'done'} · task_run_id={task_run_id}",
+        extra={"emoji_type": "error" if failed else "success"},
+    )
+    return True
+
+
+def try_complete_calendar_sync_task_run(
+    task_run_id: int,
+    *,
+    failed: bool = False,
+    error_message: str | None = None,
+    exclude_job_id: int | None = None,
+) -> bool:
+    """Finish calendar sync once calendar phases and Coming Soon poster jobs complete."""
+    from services.task_live_progress import calendar_sync_core_live_still_open
+    from services.task_run_history import finish_task_run
+
+    if _pending_jobs_for_full_sync_task(int(task_run_id), exclude_job_id=exclude_job_id):
+        logger.debug(
+            f"calendar_sync task_run_id={task_run_id} still waiting on poster jobs",
+            extra={"emoji_type": "debug"},
+        )
+        return False
+    summary = _load_summary(int(task_run_id))
+    art = summary.get("art_backfill") if isinstance(summary.get("art_backfill"), dict) else {}
+    if str(art.get("status") or "").strip().lower() == "working":
+        logger.debug(
+            f"calendar_sync task_run_id={task_run_id} still waiting on art_backfill",
+            extra={"emoji_type": "debug"},
+        )
+        return False
+    live = summary.get("live") if isinstance(summary.get("live"), dict) else None
+    if calendar_sync_core_live_still_open(live):
+        logger.debug(
+            f"calendar_sync task_run_id={task_run_id} core live phases still open",
+            extra={"emoji_type": "debug"},
+        )
+        return False
+    phases = phases_from_summary(summary) or list(summary.get("phases") or [])
+    for phase in phases:
+        if not isinstance(phase, dict):
+            continue
+        key = str(phase.get("key") or "").strip().lower()
+        if key in {"calendar_dates", "calendar", "coming_soon_art"}:
+            if str(phase.get("status") or "").strip().lower() in ("working", "pending"):
+                logger.debug(
+                    f"calendar_sync task_run_id={task_run_id} still waiting on phase={key}",
+                    extra={"emoji_type": "debug"},
+                )
+                return False
+    started_at = _utc_now()
+    if isinstance(summary.get("started_at"), str):
+        try:
+            started_at = datetime.fromisoformat(str(summary["started_at"]).replace("Z", "+00:00"))
+        except Exception:
+            pass
+    completed_at = _utc_now()
+    progress = build_progress_from_phases(
+        task_run_id=int(task_run_id),
+        mode="calendar_sync",
+        started_at=started_at,
+        phases=phases,
+        overall_status="FAILED" if failed else "DONE",
+        completed_at=completed_at,
+        error_message=error_message,
+    )
+    finish_task_run(
+        int(task_run_id),
+        status="failed" if failed else "done",
+        summary={
+            **summary,
+            "phases": phases,
+            "progress": progress,
+            "completed_at": _iso(completed_at),
+        },
+        error_message=error_message,
+    )
+    logger.info(
+        f"Calendar sync {'failed' if failed else 'done'} · task_run_id={task_run_id}",
+        extra={"emoji_type": "error" if failed else "success"},
+    )
+    try:
+        from services.source_of_truth.scheduler import reschedule_task_after_completion
+
+        reschedule_task_after_completion("calendar_sync")
+    except Exception as exc:
+        logger.debug(f"Calendar sync re-arm skipped: {exc}", extra={"emoji_type": "debug"})
+    return True
 
 
 def try_complete_art_refresh_task_run(
@@ -898,6 +1119,7 @@ def begin_art_backfill_phase(
     batch_count: int,
     source: str,
     determination_skipped: bool = False,
+    candidates_in_scope: int | None = None,
 ) -> None:
     now = _utc_now()
     summary = _load_summary(task_run_id)
@@ -926,7 +1148,7 @@ def begin_art_backfill_phase(
         ]
     phases = [p for p in phases if p.get("key") != "art_refresh"] + [phase]
     reopen_task_run(task_run_id)
-    summary = {**summary, "art_backfill": {
+    art_backfill: dict[str, Any] = {
         "run_id": art_run_id,
         "batch_count": batch_count,
         "batches_done": 0 if not empty_queue else 0,
@@ -936,7 +1158,10 @@ def begin_art_backfill_phase(
         "source": source,
         "determination_skipped": bool(determination_skipped),
         "counts": empty_art_counts(),
-    }}
+    }
+    if candidates_in_scope is not None:
+        art_backfill["candidates_in_scope"] = max(0, int(candidates_in_scope))
+    summary = {**summary, "art_backfill": art_backfill}
     _save_phases(task_run_id, phases, extra=summary)
     refresh_full_sync_task_progress(
         task_run_id,
@@ -1207,6 +1432,22 @@ def accumulate_art_backfill_counts(
         if delta > 0:
             art["items_done"] = int(art.get("items_done") or 0) + delta
         summary["art_backfill"] = art
+        if _task_run_key(int(task_run_id)) == "overlays_sync" and isinstance(completed_batch, dict):
+            rid_raw = completed_batch.get("recipe_id")
+            if rid_raw is not None:
+                try:
+                    from services.overlay_sync_live import bump_overlay_recipe_art_progress
+
+                    summary = bump_overlay_recipe_art_progress(
+                        summary,
+                        recipe_id=int(rid_raw),
+                        items_processed=delta,
+                        batches_done_inc=1,
+                        failed_inc=int(batch_counts.get("errors") or 0),
+                        completed_batch_index=completed_batch.get("index"),
+                    )
+                except Exception as exc:
+                    logger.debug(f"overlay per-recipe art bump skipped: {exc}", extra={"emoji_type": "debug"})
         phases = phases_from_summary(summary)
         for phase in phases:
             if phase.get("key") != "art_refresh":
@@ -1361,7 +1602,9 @@ def reconcile_stuck_art_backfill_tasks() -> int:
         rows = (
             session.query(ScheduledTaskRun)
             .filter(
-                ScheduledTaskRun.task_key.in_(("full_sync", "art_refresh")),
+                ScheduledTaskRun.task_key.in_(
+                    ("full_sync", "lite_sync", "calendar_sync", "calendar_only", "art_refresh")
+                ),
                 ScheduledTaskRun.status == "working",
             )
             .all()

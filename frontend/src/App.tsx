@@ -131,6 +131,7 @@ import { PlaceholdersPanel } from "./activity/PlaceholdersPanel";
 import { TasksPanel } from "./activity/TasksPanel";
 import { WatchlistPanel } from "./activity/WatchlistPanel";
 import { TaskStatusPillPrototype } from "./activity/TaskStatusPillPrototype";
+import { useScheduledTaskSidebarPill } from "./activity/useScheduledTaskSidebarPill";
 import { useActiveSearches } from "./activity/useActiveSearches";
 import {
   PLEX_OAUTH_META_KEYS,
@@ -1273,6 +1274,8 @@ export function App() {
     onError: markTabDataError,
     onRefreshing: setDashboardRefreshing,
   });
+
+  const scheduledTaskSidebarPill = useScheduledTaskSidebarPill(taskHistory);
 
   useEffect(() => {
     refreshTasksRef.current = async () => {
@@ -3445,7 +3448,7 @@ export function App() {
                 themeMode={themeMode}
                 accentHex={brandAccent.hex}
                 compact={!sidebarExpanded}
-                taskRuns={taskHistory}
+                pill={scheduledTaskSidebarPill}
                 onStopRun={async (runId) => {
                   setTaskRunError(null);
                   try {
@@ -3460,14 +3463,7 @@ export function App() {
               <LibraryReconcileSidebarFooter
                 isStudioGlass={isStudioGlass}
                 compact={!sidebarExpanded}
-                yieldToTaskLive={taskHistory.some((run) => {
-                  if (String(run.status || "").toUpperCase() !== "WORKING") return false;
-                  if (run.live) return true;
-                  return (
-                    String(run.task_key || "").trim().toLowerCase() === "real_art_refresh" &&
-                    Boolean(run.real_art)
-                  );
-                })}
+                yieldToTaskLive={scheduledTaskSidebarPill.isVisible}
               />
               {sidebarExpanded ? (
                 <>

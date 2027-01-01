@@ -247,6 +247,7 @@ def resolve_non_arr_source_art(
 ) -> tuple[str | None, str | None]:
     """Return (compose_source_url, original_backup_path)."""
     from services.poster_primary_source import (
+        POSTER_PRIMARY_PLAYER,
         arr_catalog_poster_url,
         poster_primary_source,
         primary_poster_fallback_kinds,

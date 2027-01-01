@@ -500,12 +500,19 @@ def strip_composited_sidecar_for_released(
     *,
     media_kind: str,
 ) -> bool:
-    """Remove composited Coming Soon sidecar files when a title becomes Released (Phase 6b)."""
+    """Remove composited Coming Soon sidecar files when a title becomes Released (Phase 6b).
+
+    Only strips when the on-disk ``.poster-overlay.json`` actually indicates a Coming Soon
+    sidecar (``coming_soon_banner`` true, a ``.coming_soon`` layout profile, or non-empty
+    ``overlay_text``). Already-Released composited sidecars are left untouched so routine
+    Overlay Sync bakes do not delete and rewrite unchanged files.
+    """
     from services.placeholder_poster_art import (
         POSTER_JPEG,
         SERIES_FOLDER_JPEG,
         _meta_path_for_output,
         _poster_on_disk_is_composited,
+        _read_meta,
     )
 
     abs_folder = os.path.abspath(str(folder or "").strip())
@@ -516,6 +523,26 @@ def strip_composited_sidecar_for_released(
     if not os.path.isfile(poster_path) or not _poster_on_disk_is_composited(poster_path):
         return False
     meta_path = _meta_path_for_output(poster_path)
+    meta = _read_meta(meta_path)
+    if isinstance(meta, dict):
+        is_coming_soon_sidecar = bool(meta.get("coming_soon_banner"))
+        if not is_coming_soon_sidecar:
+            outputs = meta.get("outputs")
+            if isinstance(outputs, dict):
+                for entry in outputs.values():
+                    if not isinstance(entry, dict):
+                        continue
+                    if str(entry.get("overlay_text") or "").strip():
+                        is_coming_soon_sidecar = True
+                        break
+                    layers = entry.get("layers")
+                    if isinstance(layers, dict):
+                        lp = str(layers.get("layout_profile") or "").strip().lower()
+                        if lp.endswith(".coming_soon"):
+                            is_coming_soon_sidecar = True
+                            break
+        if not is_coming_soon_sidecar:
+            return False
     try:
         os.remove(poster_path)
     except OSError as exc:

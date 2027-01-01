@@ -428,9 +428,9 @@ export function TasksPanel(props: {
                     ) : null}
                     {task.task_key === "overlays_sync" ? (
                       <p className="text-[12px] font-normal mt-0.5 max-w-md" style={{ color: semantic.fgSubtle }}>
-                        Runs enabled overlays that have libraries attached. Plan lists how many run vs excluded
-                        (disabled or no libraries). Placeholder and real phases list each overlay; expand one for
-                        library counts and scan or queue details. Use Run now on the Overlays page for a single overlay.
+                        Runs enabled overlays that have libraries attached. Scanning checks every attached library;
+                        Updating applies placeholder and real poster work. Each overlay is one bar under the active
+                        phase. Use Run now on the Overlays page for a single overlay.
                       </p>
                     ) : null}
                   </td>
