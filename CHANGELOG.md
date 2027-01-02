@@ -9,12 +9,6 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
-### Fixed
-
-- **Overlay sync after image updates**: Layout fingerprints hash format badge pack file contents instead of timestamps. A new Docker image no longer rebakes every overlay. The first overlay sync after this update still rebakes once.
-- **Unused format badge packs**: Layouts that do not draw arted Resolution, HDR, Audio, or Edition labels leave those pack files out of the fingerprint.
-- **Overlay bake stamp reuse**: Placeholder bake reuses one layout stamp per recipe, matching the scan path.
-
 ## Pre-release
 
 ## Released
@@ -61,6 +55,9 @@ Overlays is now a first-class workspace: recipe-based layouts for placeholder an
 - **Overlay sync large libraries**: Overlay sync placeholder pre-count no longer stalls for a long time on large libraries.
 - **Overlay sync Scanning**: Overlay sync shows Scanning as working during placeholder pre-count instead of leaving the phase pending.
 - **Overlay sync sidebar start**: Overlay sync sidebar stays at 0% until scan totals are known, instead of flashing 99% at 0/0.
+- **Overlay sync after image updates**: Layout fingerprints hash format badge pack file contents instead of timestamps. A new Docker image no longer rebakes every overlay. The first overlay sync after this update still rebakes once.
+- **Unused format badge packs**: Layouts that do not draw arted Resolution, HDR, Audio, or Edition labels leave those pack files out of the fingerprint.
+- **Overlay bake stamp reuse**: Placeholder bake reuses one layout stamp per recipe, matching the scan path.
 
 ## [0.14.4] - 2026-12-20
 
