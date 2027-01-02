@@ -1320,11 +1320,19 @@ def _collect_placeholder_ids_for_recipe(
     recipe: OverlayRecipe,
     attachments: list[OverlayLibraryAttachment],
 ) -> tuple[dict[str, Any], list[int]]:
+    from services.placeholder_overlay_recipe import filter_placeholder_ids_for_recipe_attachments
+
+    layout_art, ids = _placeholder_layout_ids_for_recipe(session, recipe)
+    if attachments and ids:
+        ids = filter_placeholder_ids_for_recipe_attachments(session, ids, list(attachments))
+    return layout_art, ids
+
+
+def _placeholder_layout_ids_for_recipe(session, recipe: OverlayRecipe) -> tuple[dict[str, Any], list[int]]:
     from services.source_of_truth.placeholder_art_reconciler import (
         collect_placeholder_ids_for_art_scope,
         collect_placeholder_ids_for_layout_art,
     )
-    from services.placeholder_overlay_recipe import filter_placeholder_ids_for_recipe_attachments
 
     layout_art = placeholder_layout_art_for_recipe(recipe)
     if layout_art and not bool(layout_art.get("full")):
@@ -1335,8 +1343,6 @@ def _collect_placeholder_ids_for_recipe(
         )
     else:
         ids = collect_placeholder_ids_for_art_scope(session, "all")
-    if attachments and ids:
-        ids = filter_placeholder_ids_for_recipe_attachments(session, ids, list(attachments))
     return layout_art, ids
 
 
@@ -1627,12 +1633,26 @@ def run_all_enabled_overlay_recipes(
     preloaded_ph_ids: dict[int, list[int]] = {}
     preloaded_real_indexes: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
     initial_scan_totals: dict[int, int] = {}
+
+    if sync_task_run_id is not None and eligible:
+        from services.overlay_sync_live import seed_overlay_sync_recipes
+
+        seed_overlay_sync_recipes(int(sync_task_run_id), eligible)
+
+    if phases is not None and eligible:
+        phases.begin("scanning", "Scanning")
+
     if eligible:
         from services.source_of_truth.real_art_reconciler import estimate_real_recipe_scan_total
+        from services.task_run_cancel import ensure_task_run_not_cancelled
 
         pre_sess = get_session()
         try:
+            placeholder_layout_ids: dict[int, set[int]] = {}
+            union_placeholder_ids: set[int] = set()
             for row in eligible:
+                if sync_task_run_id is not None:
+                    ensure_task_run_not_cancelled(int(sync_task_run_id))
                 rid = int(row["id"])
                 recipe = pre_sess.query(OverlayRecipe).filter(OverlayRecipe.id == int(rid)).first()
                 attachments = (
@@ -1645,11 +1665,9 @@ def run_all_enabled_overlay_recipes(
                 lane = str(recipe.lane or "").strip().lower()
                 try:
                     if lane == "placeholder":
-                        _, ids = _collect_placeholder_ids_for_recipe(
-                            pre_sess, recipe=recipe, attachments=attachments
-                        )
-                        preloaded_ph_ids[rid] = ids
-                        initial_scan_totals[rid] = len(ids)
+                        _, ids = _placeholder_layout_ids_for_recipe(pre_sess, recipe)
+                        placeholder_layout_ids[rid] = set(ids)
+                        union_placeholder_ids.update(ids)
                     else:
                         layout_art = real_layout_art_for_recipe(recipe)
                         initial_scan_totals[rid] = estimate_real_recipe_scan_total(
@@ -1662,22 +1680,27 @@ def run_all_enabled_overlay_recipes(
                         f"Overlay sync pre-count skipped recipe_id={rid}: {exc}",
                         extra={"emoji_type": "debug"},
                     )
+            if union_placeholder_ids:
+                from services.placeholder_overlay_recipe import assign_placeholder_ids_to_recipes
+
+                assigned = assign_placeholder_ids_to_recipes(pre_sess, sorted(union_placeholder_ids))
+                for rid, layout_ids in placeholder_layout_ids.items():
+                    ids = [pid for pid in assigned.get(int(rid), []) if pid in layout_ids]
+                    preloaded_ph_ids[rid] = ids
+                    initial_scan_totals[rid] = len(ids)
         finally:
             pre_sess.close()
 
-    if sync_task_run_id is not None and eligible:
-        from services.overlay_sync_live import begin_overlay_updating_phase, publish_overlay_sync_live, seed_overlay_sync_recipes
+        if sync_task_run_id is not None:
+            from services.overlay_sync_live import apply_overlay_recipe_scan_totals
 
-        seed_overlay_sync_recipes(
-            int(sync_task_run_id),
-            eligible,
-            scan_totals=initial_scan_totals,
-        )
+            apply_overlay_recipe_scan_totals(int(sync_task_run_id), initial_scan_totals)
 
-    if phases is not None and eligible:
-        phases.begin("scanning", "Scanning")
+    from services.task_run_cancel import ensure_task_run_not_cancelled
 
     for row in eligible:
+        if sync_task_run_id is not None:
+            ensure_task_run_not_cancelled(int(sync_task_run_id))
         rid = int(row["id"])
         session = get_session()
         try:
@@ -1717,6 +1740,10 @@ def run_all_enabled_overlay_recipes(
                 {"ok": True, "recipe_id": rid, "scan_summary": _scan_summary_from_hold(hold)}
             )
         except Exception as exc:
+            from services.task_run_cancel import TaskRunCancelled
+
+            if isinstance(exc, TaskRunCancelled):
+                raise
             logger.error(
                 f"Overlay sync scan failed recipe_id={rid} name={row.get('name')!r}: {exc}",
                 exc_info=True,
@@ -1779,6 +1806,10 @@ def run_all_enabled_overlay_recipes(
     art_backfill_started = [False]
     any_update_work = False
     for hold in scan_holds:
+        if sync_task_run_id is not None:
+            from services.task_run_cancel import ensure_task_run_not_cancelled
+
+            ensure_task_run_not_cancelled(int(sync_task_run_id))
         rid = int(hold["recipe_id"])
         source = f"overlay_recipe:{rid}"
         out: dict[str, Any] = {"enqueued": False}

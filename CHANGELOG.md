@@ -29,6 +29,7 @@ Overlays is now a first-class workspace: recipe-based layouts for placeholder an
 - **Placeholder delivery router**: After compose, placeholders upload via the correct path (sidecar vs media-server API) per server type (#259).
 - **Overlay metadata maintenance**: Rolling recheck of overlay-related metadata, Arr invalidation hooks, and orphan overlay cleanup (#259).
 - **Overlay sync live progress**: Placeholder determination during overlay sync reports scanning progress on the task run (#261).
+- **Stop overlay sync**: Working overlay sync runs show Stop in Tasks and the sidebar pill.
 - **Calendar-scoped Coming Soon art**: Calendar sync enqueues art refresh only for placeholder IDs in the calendar window (plus status-changed), reducing unrelated TV series art work (#261).
 
 ### Changed
@@ -44,6 +45,8 @@ Overlays is now a first-class workspace: recipe-based layouts for placeholder an
 - **Calendar art backfill stuck runs**: Art backfill phases open only when jobs enqueue; calendar candidates respect attached recipes; stuck `art_backfill` reconciles on calendar/lite sync (#261).
 - **Real episode overlay attach**: Episode overlay recipes attach and bake correctly; Plex API art state stays consistent after placeholder delivery (#260).
 - **Overlays list copy layout**: Success toast after copy no longer throws a missing handler error (#262).
+- **Overlay sync large libraries**: Overlay sync placeholder pre-count no longer stalls for a long time on large libraries.
+- **Overlay sync Scanning**: Overlay sync shows Scanning as working during placeholder pre-count instead of leaving the phase pending.
 
 ## Pre-release
 

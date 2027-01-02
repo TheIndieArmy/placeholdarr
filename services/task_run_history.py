@@ -148,6 +148,12 @@ def finish_task_run(
         # Stop / abandon already closed the run; do not let a finishing pipeline
         # promote it back to done/working.
         interrupted = bool(existing.get("interrupted")) or current == "stopped"
+        if current == "stopped" and want in {"done", "working", "failed"}:
+            if summary is not None:
+                row.summary = {**existing, **summary, "interrupted": True}
+                session.add(row)
+                session.commit()
+            return
         if current in {"stopped", "failed"} and interrupted and want in {"done", "working"}:
             if summary is not None:
                 row.summary = {**existing, **summary, "interrupted": True}

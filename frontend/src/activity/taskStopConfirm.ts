@@ -8,4 +8,5 @@ export const TASK_KEYS_WITH_STOP_SUPPORT = new Set([
   "real_art_refresh",
   "full_sync",
   "lite_sync",
+  "overlays_sync",
 ]);
