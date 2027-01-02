@@ -16,6 +16,8 @@ export function BrandCheckbox(props: {
   accentHex?: string;
   /** When set, checked fill/check colors follow brand pairing by theme. */
   themeMode?: ThemeMode;
+  /** Dark-mode unchecked fill/border use brand accent-3 (teal); default is neutral panel fill. */
+  uncheckedSurface?: "default" | "accent3";
   align?: "start" | "center";
   ariaLabel?: string;
   className?: string;
@@ -27,10 +29,17 @@ export function BrandCheckbox(props: {
   const isLight = props.themeMode === "light";
   // Dark: yellow box + dark-blue check. Light: dark-blue box + yellow check.
   const checkedFill = isLight ? "var(--brand-fg-on-accent)" : accent;
-  const uncheckedBg = isLight ? "#ffffff" : "#0f1419";
+  const tealUnchecked = !isLight && props.uncheckedSurface === "accent3";
+  const uncheckedBg = isLight
+    ? "#ffffff"
+    : tealUnchecked
+      ? "color-mix(in srgb, var(--brand-accent-3) 24%, #0b111b)"
+      : "#0f1419";
   const uncheckedBorder = isLight
     ? "color-mix(in srgb, #94a3b8 70%, transparent)"
-    : "color-mix(in srgb, #424753 60%, transparent)";
+    : tealUnchecked
+      ? "color-mix(in srgb, var(--brand-accent-3) 55%, transparent)"
+      : "color-mix(in srgb, #424753 60%, transparent)";
   const checkClass = !themed
     ? "material-symbols-outlined text-white"
     : isLight

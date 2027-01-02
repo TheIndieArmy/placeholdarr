@@ -10,6 +10,7 @@ import {
 } from "react";
 import { fetchJson, getCsrfToken } from "../api/client";
 import { FG_ON_ACCENT_TEXT_CLASS, accentFilledStyle } from "../brandAccentUi";
+import CopyRecipeLayoutModal from "./CopyRecipeLayoutModal";
 import {
   DATE_FORMAT_OPTIONS,
   LAYOUT_STAMPED_DATE_TOKENS,
@@ -496,6 +497,12 @@ const VARIANT_TABS: Array<{ variant: Variant; label: string }> = [
   { variant: "coming_soon", label: "Coming Soon" },
 ];
 
+const TEAL_CALLOUT_PANEL_CLASS =
+  "rounded-lg border border-[color:color-mix(in_srgb,var(--brand-accent-3)_42%,transparent)] bg-[color:color-mix(in_srgb,var(--brand-surface-panel)_88%,var(--brand-accent-3)_12%)]";
+
+const TEAL_CALLOUT_CHIP_CLASS =
+  "inline-flex flex-wrap items-center rounded-lg border border-[color:color-mix(in_srgb,var(--brand-accent-3)_42%,transparent)] bg-[color:color-mix(in_srgb,var(--brand-surface-panel)_88%,var(--brand-accent-3)_12%)] px-3 py-1.5 text-[12px] font-headline uppercase tracking-wider";
+
 function mediaKindLabel(kind: MediaKind): string {
   if (kind === "tv") return "TV";
   if (kind === "episode") return "Episode";
@@ -504,6 +511,15 @@ function mediaKindLabel(kind: MediaKind): string {
 
 function variantLabel(variant: Variant): string {
   return variant === "coming_soon" ? "Coming Soon" : "Released";
+}
+
+function availabilityLabel(availability: Availability): string {
+  return availability === "real" ? "Real" : "Placeholder";
+}
+
+function activeProfileSummary(kind: MediaKind, availability: Availability, variant: Variant): string {
+  const timing = availability === "real" && variant === "coming_soon" ? "Released" : variantLabel(variant);
+  return `${mediaKindLabel(kind)} · ${availabilityLabel(availability)} · ${timing}`;
 }
 
 /** When each timing profile is used (shown under tabs + hover titles). */
@@ -1776,6 +1792,8 @@ type Props = {
   compact?: boolean;
   /** Recipe Studio: lock to one profile; save updates the recipe only (no global apply modal). */
   recipeStudio?: {
+    recipeId?: number;
+    recipeName?: string;
     profileKey: string;
     layoutJson: RecipeStudioLayout;
     onSave: (layout: RecipeStudioLayout) => Promise<void>;
@@ -1895,6 +1913,7 @@ export default function PosterLayoutDesigner(props: Props) {
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   /** Single destination, or all other profiles for this availability. */
   const [copyConfirmTarget, setCopyConfirmTarget] = useState<CopyDest | "all" | null>(null);
+  const [recipeCopyModalOpen, setRecipeCopyModalOpen] = useState(false);
   const [importConfirmPayload, setImportConfirmPayload] = useState<LayoutSharePayload | null>(null);
   const [tokenFormatPicker, setTokenFormatPicker] = useState<TokenFormatPickerState | null>(null);
   const [textTokensOpen, setTextTokensOpen] = useState(false);
@@ -1913,7 +1932,6 @@ export default function PosterLayoutDesigner(props: Props) {
 
   const activeKey = profileKey(kind, availability, variant);
   const studioLocked = Boolean(props.recipeStudio);
-  const studioProfileKey = props.recipeStudio?.profileKey ?? "";
   const hidePortability = props.hidePortability ?? true;
   const recipeSeededRef = useRef(false);
 
@@ -2440,7 +2458,9 @@ export default function PosterLayoutDesigner(props: Props) {
   const headerActions = useMemo(
     () => (
       <>
-        {dirty ? <span className="text-[12px] text-amber-200/90">Unsaved changes</span> : null}
+        {dirty ? (
+          <span className="text-[12px] font-semibold text-[color:var(--brand-accent-3)]">Unsaved changes</span>
+        ) : null}
         {saveMsg ? <span className="text-[12px] text-slate-400">{saveMsg}</span> : null}
         {saveError ? <span className="text-[12px] text-red-400">{saveError}</span> : null}
         <button
@@ -2856,32 +2876,35 @@ export default function PosterLayoutDesigner(props: Props) {
     source: PosterLayoutProfile,
     destKey: string,
     destKind: MediaKind,
-  ): { profile: PosterLayoutProfile; dropped: number } {
+  ): { profile: PosterLayoutProfile; dropped: number; droppedNames: string[] } {
     const allowed = new Set(catalog?.allowed_tokens?.[destKey] || []);
     const destLandscape = destKind === "episode";
     const sourceLabels = source.labels || [];
-    const clonedLabels = sourceLabels
-      .filter((label) => {
-        const token = label.token === "Banner" ? FILL_RECTANGLE_TOKEN : label.token;
-        if (allowed.size === 0) return true;
-        return allowed.has(token);
-      })
-      .map((label) =>
-        normalizeLabelColors(
-          {
-            ...JSON.parse(JSON.stringify(label)),
-            id: newLabelId(),
-          } as PosterLayoutLabel,
-          destLandscape,
-          destKind,
-        ),
-      );
+    const tokenMeta = catalog?.tokens || [];
+    const droppedNames: string[] = [];
+    const keptSource = sourceLabels.filter((label) => {
+      const token = label.token === "Banner" ? FILL_RECTANGLE_TOKEN : label.token;
+      if (allowed.size === 0 || allowed.has(token)) return true;
+      droppedNames.push(labelElementName(label, tokenMeta));
+      return false;
+    });
+    const clonedLabels = keptSource.map((label) =>
+      normalizeLabelColors(
+        {
+          ...JSON.parse(JSON.stringify(label)),
+          id: newLabelId(),
+        } as PosterLayoutLabel,
+        destLandscape,
+        destKind,
+      ),
+    );
     return {
       profile: {
         labels: clonedLabels,
         grayscale: Boolean(source.grayscale),
       },
-      dropped: sourceLabels.length - clonedLabels.length,
+      dropped: droppedNames.length,
+      droppedNames,
     };
   }
 
@@ -3011,10 +3034,6 @@ export default function PosterLayoutDesigner(props: Props) {
           : "Design placeholder and real Plex overlays. Placeholders use Released and Coming Soon; Real libraries use Released only."}
       </p>
 
-      {studioLocked ? (
-        <p className="text-[12px] font-mono text-slate-500">{studioProfileKey}</p>
-      ) : null}
-
       {!studioLocked && availability === "real" ? (
         <div className="flex flex-wrap items-end gap-3">
           <label className="block space-y-1 text-[12px] text-slate-400 min-w-[200px]">
@@ -3041,98 +3060,110 @@ export default function PosterLayoutDesigner(props: Props) {
         </div>
       ) : null}
 
-      <div className={`flex flex-wrap items-center gap-x-3 gap-y-2 ${studioLocked ? "opacity-50 pointer-events-none" : ""}`}>
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          {MEDIA_TABS.map((tab) => (
-            <button
-              key={tab.kind}
-              type="button"
-              disabled={studioLocked}
-              onClick={() => {
-                setKind(tab.kind);
-                setSelectedId(null);
-                setCopyMenuOpen(false);
-              }}
-              className={`px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border ${
-                kind === tab.kind ? "" : "border-[#424753]/40 text-slate-400 hover:text-slate-200"
-              }`}
-              style={
-                kind === tab.kind
-                  ? { borderColor: props.accentHex, color: props.accentHex, backgroundColor: `${props.accentHex}14` }
-                  : undefined
-              }
-            >
-              {tab.label}
-            </button>
-          ))}
-          <span className="self-center text-slate-600 px-1">·</span>
-          {AVAILABILITY_TABS.map((tab) => {
-            const active = availability === tab.availability;
-            return (
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        {studioLocked ? (
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
+            {props.recipeStudio?.recipeName ? (
+              <span className="text-[15px] font-semibold font-headline text-slate-100 truncate max-w-full">
+                {props.recipeStudio.recipeName}
+              </span>
+            ) : null}
+            <span className={`${TEAL_CALLOUT_CHIP_CLASS} text-[color:var(--brand-accent-3)]`}>
+              {activeProfileSummary(kind, availability, variant)}
+            </span>
+          </div>
+        ) : (
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {MEDIA_TABS.map((tab) => (
               <button
-                key={tab.availability}
+                key={tab.kind}
                 type="button"
                 onClick={() => {
-                  const nextAvailability = tab.availability;
-                  setAvailability(nextAvailability);
-                  if (nextAvailability === "real" && variant === "coming_soon") {
-                    setVariant("default");
+                  setKind(tab.kind);
+                  setSelectedId(null);
+                  setCopyMenuOpen(false);
+                }}
+                className={`px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border ${
+                  kind === tab.kind ? "" : "border-[#424753]/40 text-slate-400 hover:text-slate-200"
+                }`}
+                style={
+                  kind === tab.kind
+                    ? { borderColor: props.accentHex, color: props.accentHex, backgroundColor: `${props.accentHex}14` }
+                    : undefined
+                }
+              >
+                {tab.label}
+              </button>
+            ))}
+            <span className="self-center text-slate-600 px-1">·</span>
+            {AVAILABILITY_TABS.map((tab) => {
+              const active = availability === tab.availability;
+              return (
+                <button
+                  key={tab.availability}
+                  type="button"
+                  onClick={() => {
+                    const nextAvailability = tab.availability;
+                    setAvailability(nextAvailability);
+                    if (nextAvailability === "real" && variant === "coming_soon") {
+                      setVariant("default");
+                    }
+                    setSelectedId(null);
+                    setCopyMenuOpen(false);
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border ${
+                    active ? "" : "border-[#424753]/40 text-slate-400 hover:text-slate-200"
+                  }`}
+                  style={
+                    active
+                      ? { borderColor: props.accentHex, color: props.accentHex, backgroundColor: `${props.accentHex}14` }
+                      : undefined
                   }
-                  setSelectedId(null);
-                  setCopyMenuOpen(false);
-                }}
-                className={`px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border ${
-                  active ? "" : "border-[#424753]/40 text-slate-400 hover:text-slate-200"
-                }`}
-                style={
-                  active
-                    ? { borderColor: props.accentHex, color: props.accentHex, backgroundColor: `${props.accentHex}14` }
-                    : undefined
-                }
-              >
-                {tab.label}
-              </button>
-            );
-          })}
-          <span className="self-center text-slate-600 px-1">·</span>
-          {VARIANT_TABS.map((tab) => {
-            const comingSoonDisabled = availability === "real" && tab.variant === "coming_soon";
-            return (
-              <button
-                key={tab.variant}
-                type="button"
-                disabled={comingSoonDisabled}
-                title={
-                  comingSoonDisabled
-                    ? "Real library overlays use Released only"
-                    : tab.variant === "coming_soon"
-                      ? whenUsed.comingSoon
-                      : whenUsed.released
-                }
-                onClick={() => {
-                  if (comingSoonDisabled) return;
-                  setVariant(tab.variant);
-                  setSelectedId(null);
-                  setCopyMenuOpen(false);
-                }}
-                className={`px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border ${
-                  comingSoonDisabled
-                    ? "cursor-not-allowed border-[#424753]/25 text-slate-600 opacity-55"
-                    : variant === tab.variant
-                      ? ""
-                      : "border-[#424753]/40 text-slate-400 hover:text-slate-200"
-                }`}
-                style={
-                  !comingSoonDisabled && variant === tab.variant
-                    ? { borderColor: props.accentHex, color: props.accentHex, backgroundColor: `${props.accentHex}14` }
-                    : undefined
-                }
-              >
-                {tab.label}
-              </button>
-            );
-          })}
-        </div>
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+            <span className="self-center text-slate-600 px-1">·</span>
+            {VARIANT_TABS.map((tab) => {
+              const comingSoonDisabled = availability === "real" && tab.variant === "coming_soon";
+              return (
+                <button
+                  key={tab.variant}
+                  type="button"
+                  disabled={comingSoonDisabled}
+                  title={
+                    comingSoonDisabled
+                      ? "Real library overlays use Released only"
+                      : tab.variant === "coming_soon"
+                        ? whenUsed.comingSoon
+                        : whenUsed.released
+                  }
+                  onClick={() => {
+                    if (comingSoonDisabled) return;
+                    setVariant(tab.variant);
+                    setSelectedId(null);
+                    setCopyMenuOpen(false);
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border ${
+                    comingSoonDisabled
+                      ? "cursor-not-allowed border-[#424753]/25 text-slate-600 opacity-55"
+                      : variant === tab.variant
+                        ? ""
+                        : "border-[#424753]/40 text-slate-400 hover:text-slate-200"
+                  }`}
+                  style={
+                    !comingSoonDisabled && variant === tab.variant
+                      ? { borderColor: props.accentHex, color: props.accentHex, backgroundColor: `${props.accentHex}14` }
+                      : undefined
+                  }
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
         <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
           {!hidePortability ? (
             <>
@@ -3193,17 +3224,25 @@ export default function PosterLayoutDesigner(props: Props) {
           <div className="relative" ref={copyMenuRef}>
             <button
               type="button"
-              disabled={busy || availability !== "placeholder"}
-              title="Copy this layout's labels and grayscale to another timing or media profile"
+              disabled={studioLocked ? busy || !draft : busy || availability !== "placeholder"}
+              title={
+                studioLocked
+                  ? "Copy this layout to another recipe or create a new recipe from it"
+                  : "Copy this layout's labels and grayscale to another timing or media profile"
+              }
               onClick={() => {
                 setExportMenuOpen(false);
-                setCopyMenuOpen((open) => !open);
+                if (studioLocked) {
+                  setRecipeCopyModalOpen(true);
+                } else {
+                  setCopyMenuOpen((open) => !open);
+                }
               }}
-              className="px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border border-[#424753]/40 text-slate-400 hover:text-slate-200 disabled:opacity-40"
+              className="px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border border-[#424753]/40 text-slate-300 hover:text-slate-100 hover:border-slate-400/60 disabled:opacity-40"
             >
               Copy layout to
             </button>
-            {copyMenuOpen ? (
+            {!studioLocked && copyMenuOpen ? (
               <div className="absolute right-0 top-full z-30 mt-1 min-w-[14rem] rounded-lg border border-[#424753]/40 bg-[#171c22] py-1 shadow-lg shadow-black/30">
                 <button
                   type="button"
@@ -4057,17 +4096,37 @@ export default function PosterLayoutDesigner(props: Props) {
               )}
             </div>
           </div>
-          <div className="shrink-0 rounded-lg border border-yellow-500/40 bg-yellow-500/10 px-3 py-2 text-[12px] leading-snug text-yellow-100/95">
-            <p className="mb-0.5 font-headline text-[10px] font-semibold uppercase tracking-wider text-yellow-200/90">
+          <div className={`shrink-0 px-3 py-2 text-[12px] leading-snug ${TEAL_CALLOUT_PANEL_CLASS}`}>
+            <p className="mb-0.5 font-headline text-[10px] font-semibold uppercase tracking-wider text-[color:var(--brand-accent-3)]">
               Plex tip
             </p>
-            <p>
+            <p className="ui-field-description-compact text-[12px]">
               On Plex, the top-right watched checkbox (movies and TV) and TV unwatched episode count can cover
               badges and labels. Consider avoiding this area.
             </p>
           </div>
         </div>
       </div>
+
+      {studioLocked && draft ? (
+        <CopyRecipeLayoutModal
+          open={recipeCopyModalOpen}
+          onClose={() => setRecipeCopyModalOpen(false)}
+          accentHex={props.accentHex}
+          currentRecipeId={props.recipeStudio?.recipeId}
+          currentRecipeName={props.recipeStudio?.recipeName}
+          sourceLabelCount={(draft[activeKey]?.labels || []).length}
+          evaluateCopy={(destProfileKey, destKind) => {
+            const source = draft[activeKey] || { labels: [], grayscale: false };
+            const { profile, droppedNames } = buildCopiedProfile(source, destProfileKey, destKind as MediaKind);
+            return { profile, droppedNames };
+          }}
+          onCopied={(message) => {
+            setSaveError(null);
+            setSaveMsg(message);
+          }}
+        />
+      ) : null}
 
       {copyConfirmTarget ? (
         <div
@@ -4281,15 +4340,15 @@ export default function PosterLayoutDesigner(props: Props) {
                 <p className="text-[13px] text-red-400">{bakeReviewError}</p>
               ) : null}
               {bakeReviewUrl ? (
-                <div className="flex flex-col items-center justify-center gap-5 sm:flex-row sm:items-end sm:justify-center sm:gap-5">
-                  <div className="flex shrink-0 flex-col items-center gap-2">
+                <div className="flex flex-col items-center justify-center gap-5 sm:flex-row sm:flex-wrap sm:items-end sm:justify-center sm:gap-5">
+                  <div className="flex flex-col items-center gap-2 min-w-0">
                     <img
                       src={bakeReviewUrl}
                       alt="Preview bake large"
-                      className={`h-auto max-h-[70vh] w-auto rounded-lg border border-[#424753]/40 ${
+                      className={`h-auto max-h-[70vh] rounded-lg border border-[#424753]/40 ${
                         kind === "episode"
-                          ? "max-w-[min(100%,32rem)] aspect-video object-contain"
-                          : "max-w-[min(100%,28rem)] aspect-[2/3] object-contain"
+                          ? "w-full max-w-[28rem] aspect-video object-contain"
+                          : "w-auto max-w-[min(100%,28rem)] aspect-[2/3] object-contain"
                       }`}
                     />
                     <span className="text-[11px] font-headline uppercase tracking-wider text-slate-500">
