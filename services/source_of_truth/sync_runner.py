@@ -350,11 +350,27 @@ def _season_poster_url_from_series_entry(series_entry: Dict, season_number: int)
     return None
 
 
-def _apply_season_remote_posters(season_rows_by_number: Dict[int, Season], series_entry: Dict) -> None:
+def _apply_season_remote_posters(
+    season_rows_by_number: Dict[int, Season],
+    series_entry: Dict,
+    *,
+    session=None,
+    series_row: Any = None,
+) -> None:
+    poster_changed = False
     for season_number, season_row in season_rows_by_number.items():
         url = _season_poster_url_from_series_entry(series_entry, season_number)
-        if url:
-            season_row.remote_poster = url
+        if not url:
+            continue
+        old = str(getattr(season_row, "remote_poster", "") or "").strip()
+        new = str(url).strip()
+        if old != new:
+            season_row.remote_poster = new
+            poster_changed = True
+    if poster_changed and session is not None and series_row is not None:
+        from services.overlay_metadata_recheck import mark_overlay_recheck_for_series
+
+        mark_overlay_recheck_for_series(session, series_row)
 
 
 def _extract_poster_url(entry: Dict) -> str | None:
@@ -595,6 +611,7 @@ def _upsert_movie(session, fields: Dict) -> Tuple[Any, bool, bool]:
         )
     if existing:
         changed = False
+        overlay_metadata_changed = False
         skip_live = False
         try:
             from services.source_of_truth.live_catalog_touch import was_touched_during_sync
@@ -602,15 +619,22 @@ def _upsert_movie(session, fields: Dict) -> Tuple[Any, bool, bool]:
             skip_live = was_touched_during_sync("movie", int(existing.id))
         except Exception:
             skip_live = False
+        from services.overlay_metadata_recheck import mark_overlay_recheck_for_movie, overlay_movie_field_changed
+
         for key, value in fields.items():
             if not hasattr(existing, key):
                 continue
             # Live import/webhook already updated file presence; do not clobber from stale Arr snapshot.
             if skip_live and key in ("has_file", "radarr_filepath"):
                 continue
-            if _field_values_differ(getattr(existing, key), value):
+            old_val = getattr(existing, key)
+            if _field_values_differ(old_val, value):
+                if overlay_movie_field_changed(key, old_val, value):
+                    overlay_metadata_changed = True
                 setattr(existing, key, value)
                 changed = True
+        if overlay_metadata_changed:
+            mark_overlay_recheck_for_movie(session, existing)
         return existing, False, changed
     created = Movie(**fields)
     session.add(created)
@@ -644,12 +668,20 @@ def _upsert_series(session, fields: Dict) -> Tuple[Any, bool, bool]:
         )
     if existing:
         changed = False
+        overlay_metadata_changed = False
+        from services.overlay_metadata_recheck import mark_overlay_recheck_for_series, overlay_series_field_changed
+
         for key, value in fields.items():
             if not hasattr(existing, key):
                 continue
-            if _field_values_differ(getattr(existing, key), value):
+            old_val = getattr(existing, key)
+            if _field_values_differ(old_val, value):
+                if overlay_series_field_changed(key, old_val, value):
+                    overlay_metadata_changed = True
                 setattr(existing, key, value)
                 changed = True
+        if overlay_metadata_changed:
+            mark_overlay_recheck_for_series(session, existing)
         return existing, False, changed
     created = Series(**fields)
     session.add(created)
@@ -1050,7 +1082,12 @@ def run_full_sync(
                         else:
                             stats['episodes_updated'] += 1
 
-                    _apply_season_remote_posters(season_rows_by_number, series_entry)
+                    _apply_season_remote_posters(
+                        season_rows_by_number,
+                        series_entry,
+                        session=sess,
+                        series_row=series_row,
+                    )
                     for season_number, season_row in season_rows_by_number.items():
                         rollup = season_rollups.get(season_number) or {}
                         files_count = int(rollup.get('files') or 0)
@@ -1581,7 +1618,12 @@ def sync_sonarr_series_specials_season0_backfill(
                         extra={"emoji_type": "debug"},
                     )
 
-            _apply_season_remote_posters(season_rows_by_number, series_entry)
+            _apply_season_remote_posters(
+                season_rows_by_number,
+                series_entry,
+                session=session,
+                series_row=series_row,
+            )
             for season_number, srow in season_rows_by_number.items():
                 rollup = season_rollups.get(season_number) or {}
                 files_count = int(rollup.get("files") or 0)
@@ -1874,7 +1916,12 @@ def sync_sonarr_series_by_ids(
                         extra={'emoji_type': 'info'},
                     )
 
-            _apply_season_remote_posters(season_rows_by_number, series_entry)
+            _apply_season_remote_posters(
+                season_rows_by_number,
+                series_entry,
+                session=sess,
+                series_row=series_row,
+            )
             for season_number, season_row in season_rows_by_number.items():
                 rollup = season_rollups.get(season_number) or {}
                 files_count = int(rollup.get('files') or 0)

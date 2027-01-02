@@ -13,6 +13,52 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## Released
 
+## [0.15.0] - 2027-01-01
+
+### Summary
+
+Overlays is now a first-class workspace: recipe-based layouts for placeholder and real libraries, per-recipe Studio, and baking on Plex, Jellyfin, and Emby. The new Overlays home ties recipes to libraries, run/revert/export, and overlay sync progress users can trust.
+
+### Added
+
+- **Overlay recipes**: Database-backed recipes for placeholder and real lanes (movie, TV, episode; Released and Coming Soon where applicable), with library attachments, enable/disable, and scheduled overlay sync (#259).
+- **Overlays home**: Dedicated **Overlays** page lists recipes, lane filters, bulk run and enable, import/export bundles, and links into Studio (#259).
+- **Layout Studio**: Edit one recipe layout in isolation (sticky preview, save to the recipe only), with library-style back navigation and leave confirmation when edits are unsaved.
+- **Real-library overlays**: Bake composed layouts onto finished posters on **Plex**, **Jellyfin**, and **Emby** from player-linked art, with parallel upload batches and live queued progress (#259).
+- **Jellyfin and Emby real libraries**: Full-library real overlay support with ratings and format metadata on baked posters; post-upload refresh behavior tuned for non-Plex servers (#259).
+- **Format badges on real files**: Real-library overlay compose uses configurable format badge packs (resolution, HDR, audio, edition) on finished posters (#259).
+- **Custom format badge packs**: Backend support for user-supplied real-file format badge packs is in place for future pack-management UI. Studio ships three bundled styles (Placeholdarr Rail, Nature Canopy, Forge Ember). Power users can drop a pack folder now and pick it in Studio: create `format_badge_packs/<pack_id>/` under appdata (`/config/format_badge_packs/<pack_id>/` in Docker, or `{APPDATA_PATH}/format_badge_packs/<pack_id>/` on a host install). The folder name is the pack id. Optional `manifest.json` may set `display_name`. Put transparent PNGs in `resolution/`, `hdr/`, `audio/`, and `edition/` named with the canonical keys (`4k.png`, `dv_hdr10.png`, `truehd_atmos.png`, `directors_cut.png`, and so on). `<key>_custom.png` wins over `<key>.png`. A pack needs at least one family PNG to appear. Reload Overlay Studio after adding files. On a real-library Resolution, HDR, Audio, or Edition label, enable art and choose the pack under **Badge pack**. A new pack id falls back to bundled Placeholdarr Rail for any missing key. A user folder that reuses a bundled id (`placeholdarr-rail`, `nature-canopy`, or `forge-ember`) replaces that pack, so include every key you still need. Save the recipe, then run the overlay so bakes pick up the new art.
+- **Real episode thumbs**: Landscape episode overlay thumbs upload per episode for attached TV libraries on real recipes (#259).
+- **Copy layout between recipes**: Copy a recipe layout to another recipe or create a new recipe from Studio or the Overlays list, with compatibility preview and overwrite confirmation (#262).
+- **Preview bake from Overlays list**: Open a JPEG preview bake for any recipe without entering Studio (#262).
+- **Revert overlays**: Revert a recipe to remove baked overlays from attached libraries, with optional disable (#259).
+- **Recipe-scoped placeholder overlays**: Placeholder bakes select layout by attached overlay recipe (including multiple placeholder recipes per profile) (#259).
+- **Placeholder delivery router**: After compose, placeholders upload via the correct path (sidecar vs media-server API) per server type (#259).
+- **Overlay metadata maintenance**: Rolling recheck of overlay-related metadata, Arr invalidation hooks, and orphan overlay cleanup (#259).
+- **Overlay sync live progress**: Placeholder determination during overlay sync reports scanning progress on the task run (#261).
+- **Stop overlay sync**: Working overlay sync runs show Stop in Tasks and the sidebar pill.
+- **Calendar-scoped Coming Soon art**: Calendar sync enqueues art refresh only for placeholder IDs in the calendar window (plus status-changed), reducing unrelated TV series art work (#261).
+
+### Changed
+
+- **Posters settings → Overlays**: Poster layout work centers on the **Overlays** tab and per-recipe Studio; global layout designer remains available where still wired (#259).
+- **Real art source order**: Real overlay targets prefer the active player's poster source before falling back through the existing art chain (#259).
+- **Emby/Jellyfin overlay UX**: Skip redundant post-upload library refresh where it hurt perceived progress; live batch labels improved (#259).
+- **Copy layout callouts**: Recipe copy modal uses teal accent panels, compatibility chip rows, and acknowledged overwrite before replacing an existing layout (#262).
+
+### Fixed
+
+- **Calendar sync status updates**: Restored TV calendar chunks that failed with a missing `Season` import (regression since 0.14.0); release-window status and poster updates run again (#261).
+- **Calendar art backfill stuck runs**: Art backfill phases open only when jobs enqueue; calendar candidates respect attached recipes; stuck `art_backfill` reconciles on calendar/lite sync (#261).
+- **Real episode overlay attach**: Episode overlay recipes attach and bake correctly; Plex API art state stays consistent after placeholder delivery (#260).
+- **Overlays list copy layout**: Success toast after copy no longer throws a missing handler error (#262).
+- **Overlay sync large libraries**: Overlay sync placeholder pre-count no longer stalls for a long time on large libraries.
+- **Overlay sync Scanning**: Overlay sync shows Scanning as working during placeholder pre-count instead of leaving the phase pending.
+- **Overlay sync sidebar start**: Overlay sync sidebar stays at 0% until scan totals are known, instead of flashing 99% at 0/0.
+- **Overlay sync after image updates**: Layout fingerprints hash format badge pack file contents instead of timestamps. A new Docker image no longer rebakes every overlay. The first overlay sync after this update still rebakes once.
+- **Unused format badge packs**: Layouts that do not draw arted Resolution, HDR, Audio, or Edition labels leave those pack files out of the fingerprint.
+- **Overlay bake stamp reuse**: Placeholder bake reuses one layout stamp per recipe, matching the scan path.
+
 ## [0.14.4] - 2026-12-20
 
 ### Summary

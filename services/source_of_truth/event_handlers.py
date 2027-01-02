@@ -350,7 +350,12 @@ def process_series_add_event(payload: dict[str, Any], instance: str | None = Non
             season_row.is_deleted = False
             session.add(season_row)
 
-        _apply_season_remote_posters(season_rows_by_number, series_entry)
+        _apply_season_remote_posters(
+            season_rows_by_number,
+            series_entry,
+            session=session,
+            series_row=series_row,
+        )
         if filled_art.get("remote_poster"):
             series_row.remote_poster = filled_art["remote_poster"]
         if filled_art.get("remote_fanart"):
@@ -687,6 +692,13 @@ def process_movie_imported_event(payload: dict[str, Any], instance: str | None =
                     extra={"emoji_type": "refresh"},
                 )
         session.commit()
+
+        try:
+            from services.source_of_truth.real_art_reconciler import schedule_real_art_after_movie_import
+
+            schedule_real_art_after_movie_import(movie_row_id)
+        except Exception as real_art_exc:
+            logger.debug(f"real art movie import schedule skipped: {real_art_exc}", extra={"emoji_type": "debug"})
 
         movie_ref = session.query(Movie).filter(Movie.id == movie_row_id).first()
         g = grace_stats if isinstance(grace_stats, dict) else {}

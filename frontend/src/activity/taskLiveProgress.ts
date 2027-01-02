@@ -35,6 +35,21 @@ function normalizePhaseStatus(raw: unknown): LivePhaseBar["status"] {
   return "working";
 }
 
+/** Full progress with stale ``working`` status still paints blue; treat as done when counts match. */
+function phaseStatusWithCounts(
+  status: LivePhaseBar["status"],
+  done: number,
+  total: number,
+  liveKind?: string,
+): LivePhaseBar["status"] {
+  if (status === "failed" || status === "skipped" || status === "pending") return status;
+  if (status === "done") return status;
+  // Title refresh: backend sets status done when a phase actually finishes.
+  if (String(liveKind || "").toLowerCase() === "entity_reconcile") return status;
+  if (total > 0 && done >= total) return "done";
+  return status;
+}
+
 function mapMetrics(raw: unknown): LiveDetailMetric[] {
   if (!Array.isArray(raw)) return [];
   return raw
@@ -75,6 +90,7 @@ function mapPhaseUnits(raw: unknown): LivePhaseUnitBar[] {
         done,
         total,
         status,
+        metrics: mapMetrics((unit as { metrics?: unknown }).metrics),
       } satisfies LivePhaseUnitBar;
     })
     .filter((unit): unit is LivePhaseUnitBar => unit != null);
@@ -141,6 +157,23 @@ function refineDoneTotal(
   if (key === "calendar" || key === "calendar_status") {
     const updates = metricNumber(metrics, "Calendar updates");
     if (updates != null) return { done: updates, total: updates };
+  }
+  if (key === "updating") {
+    for (const metric of metrics) {
+      if (String(metric.label || "").trim().toLowerCase() === "processed") {
+        const parsed = parseSlashCounts(metric.value);
+        if (parsed && parsed.total > 0) return parsed;
+      }
+    }
+    const placeholders = (() => {
+      for (const metric of metrics) {
+        if (String(metric.label || "").trim().toLowerCase() === "placeholders") {
+          return parseSlashCounts(metric.value);
+        }
+      }
+      return null;
+    })();
+    if (placeholders && placeholders.total > 0) return placeholders;
   }
   if (key === "arr_sync" || key === "arr_catalog_sync") {
     let items = 0;
@@ -222,6 +255,7 @@ export function detailSectionPhaseKey(name: string): string | null {
 
 /** Prefer API ``phases``; fall back to art detail sections for older live payloads. */
 export function phasesFromLive(live: TaskRunLiveProgress): LivePhaseBar[] {
+  const liveKind = String(live.kind || "").toLowerCase();
   if (Array.isArray(live.phases) && live.phases.length) {
     return live.phases
       .map((phase) => {
@@ -230,6 +264,7 @@ export function phasesFromLive(live: TaskRunLiveProgress): LivePhaseBar[] {
           .toLowerCase()
           .replace(/\s+/g, "_");
         if (!key) return null;
+        if (liveKind === "calendar_sync" && key === "determining") return null;
         const status = normalizePhaseStatus(phase.status);
         let done = Number(phase.done ?? 0);
         let total = Number(phase.total ?? 0);
@@ -255,12 +290,13 @@ export function phasesFromLive(live: TaskRunLiveProgress): LivePhaseBar[] {
         const metrics = mapMetrics(phase.metrics);
         const units = mapPhaseUnits(phase.units);
         const refined = refineDoneTotal(key, status, done, total, metrics);
+        const resolvedStatus = phaseStatusWithCounts(status, refined.done, refined.total, liveKind);
         return {
           key,
           label: String(phase.label || key.replace(/_/g, " ")),
           done: refined.done,
           total: refined.total,
-          status,
+          status: resolvedStatus,
           metrics,
           units,
         } satisfies LivePhaseBar;
@@ -377,8 +413,11 @@ export function taskLiveFromApi(live: TaskRunLiveProgress | null | undefined): T
     phasesOpen;
   if (unitsTotal <= 0 && !progressStage) {
     overallPct = 100;
-  } else if (progressStage && (unitsTotal <= 0 || overallPct >= 100)) {
-    overallPct = Math.min(Math.max(overallPct, 1), 99);
+  } else if (progressStage && unitsTotal <= 0) {
+    // Unknown totals: keep an in-progress pill, but allow 0% until the first count.
+    overallPct = overallPct >= 100 ? 99 : Math.max(0, Math.min(99, overallPct));
+  } else if (progressStage && overallPct >= 100) {
+    overallPct = 99;
   }
   const detailSections = Array.isArray(live.detail_sections)
     ? live.detail_sections.map((section) => {
@@ -403,7 +442,17 @@ export function taskLiveFromApi(live: TaskRunLiveProgress | null | undefined): T
       })
     : [];
 
-  let phases = hydratePhaseMetrics(phasesFromLive(live), detailSections).map((phase) => {
+  let phases = hydratePhaseMetrics(phasesFromLive(live), detailSections)
+    .map((phase) => {
+      const metrics = (phase.metrics ?? []).filter((metric) => {
+        const label = String(metric.label || "").trim().toLowerCase();
+        if (label === "note" && String(metric.value || "").trim() === "—") return false;
+        return true;
+      });
+      if (metrics.length === (phase.metrics ?? []).length) return phase;
+      return { ...phase, metrics };
+    })
+    .map((phase) => {
     const refined = refineDoneTotal(
       phase.key,
       phase.status,
@@ -450,6 +499,97 @@ export function taskLiveFromApi(live: TaskRunLiveProgress | null | undefined): T
       };
     }),
     detailSections: leftoverDetailSections,
+  };
+}
+
+/** Rebuild task history live bars from ``summary.real_art`` when ``live`` was not stored. */
+export function realArtLiveFallbackFromSummary(
+  taskKey: string,
+  block: unknown,
+): TaskLiveProgressModel | null {
+  if (String(taskKey || "").trim().toLowerCase() !== "real_art_refresh") return null;
+  if (!block || typeof block !== "object") return null;
+  const ra = block as Record<string, unknown>;
+  const reverting = String(ra.mode || "").trim().toLowerCase() === "revert";
+  const batchesTotal = Math.max(0, Number(ra.batches_total ?? ra.jobs_created ?? 0));
+  const batchesDone = Math.max(0, Number(ra.batches_done ?? 0));
+  const queued = Math.max(0, Number(ra.queued ?? 0));
+  const uploadMetrics: LiveDetailMetric[] = [
+    { label: "Upload batches", value: `${batchesDone} / ${batchesTotal}` },
+  ];
+  if (reverting) {
+    uploadMetrics.unshift({ label: "Poster targets", value: queued });
+    uploadMetrics.push(
+      { label: "Reverted", value: Math.max(0, Number(ra.reverted ?? 0)) },
+      { label: "Failed", value: Math.max(0, Number(ra.failed ?? 0)) },
+    );
+  } else {
+    const scanning: LivePhaseBar = {
+      key: "scanning",
+      label: "Scanning",
+      done: Math.max(0, Number(ra.scanned ?? 0)),
+      total: Math.max(0, Number(ra.scan_total ?? ra.scanned ?? 0), 1),
+      status: "done",
+      metrics: [
+        { label: "Titles scanned", value: Math.max(0, Number(ra.scanned ?? 0)) },
+        { label: "Queued for upload", value: queued },
+      ],
+    };
+    uploadMetrics.push(
+      { label: "Applied", value: Math.max(0, Number(ra.applied ?? 0)) },
+      { label: "Skipped", value: Math.max(0, Number(ra.skipped ?? 0)) },
+      { label: "Failed", value: Math.max(0, Number(ra.failed ?? 0)) },
+    );
+    const uploading: LivePhaseBar = {
+      key: "uploading",
+      label: "Uploading",
+      done: batchesDone,
+      total: batchesTotal,
+      status: batchesTotal > 0 && batchesDone >= batchesTotal ? "done" : "working",
+      metrics: uploadMetrics,
+    };
+    const uploadPct =
+      batchesTotal > 0 ? Math.round((batchesDone / Math.max(batchesTotal, 1)) * 100) : 0;
+    const overallPct =
+      batchesTotal > 0 && batchesDone >= batchesTotal ? 100 : Math.min(99, uploadPct);
+    return {
+      label: "Real library overlays",
+      kind: "real_art_refresh",
+      stage: "updating",
+      stageLabel: "Uploading",
+      overallPct,
+      unitsDone: batchesDone,
+      unitsTotal: Math.max(batchesTotal, 1),
+      unitLabel: "batches",
+      phases: [scanning, uploading],
+      activeUnits: [],
+      detailSections: [],
+    };
+  }
+  const uploading: LivePhaseBar = {
+    key: "uploading",
+    label: "Reverting",
+    done: batchesDone,
+    total: batchesTotal,
+    status: batchesTotal > 0 && batchesDone >= batchesTotal ? "done" : "working",
+    metrics: uploadMetrics,
+  };
+  const revertPct =
+    batchesTotal > 0 ? Math.round((batchesDone / Math.max(batchesTotal, 1)) * 100) : 0;
+  const revertOverall =
+    batchesTotal > 0 && batchesDone >= batchesTotal ? 100 : Math.min(99, revertPct);
+  return {
+    label: "Real library overlays",
+    kind: "real_art_refresh",
+    stage: "updating",
+    stageLabel: "Reverting",
+    overallPct: revertOverall,
+    unitsDone: batchesDone,
+    unitsTotal: Math.max(batchesTotal, 1),
+    unitLabel: "batches",
+    phases: [uploading],
+    activeUnits: [],
+    detailSections: [],
   };
 }
 

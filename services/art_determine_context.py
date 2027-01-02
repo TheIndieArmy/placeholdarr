@@ -7,11 +7,30 @@ Bulk-loads display_status and next-air dates once per determine pass so
 from __future__ import annotations
 
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
 from core.logger import logger
+
+_BAKE_ART_CTX: ContextVar[ArtDetermineContext | None] = ContextVar(
+    "placeholdarr_bake_art_ctx",
+    default=None,
+)
+
+
+def get_bake_art_ctx() -> ArtDetermineContext | None:
+    """Run-scoped stamp cache for placeholder bake jobs."""
+    return _BAKE_ART_CTX.get()
+
+
+def set_bake_art_ctx(ctx: ArtDetermineContext | None):
+    return _BAKE_ART_CTX.set(ctx)
+
+
+def reset_bake_art_ctx(token) -> None:
+    _BAKE_ART_CTX.reset(token)
 
 
 @dataclass
@@ -45,7 +64,23 @@ class ArtDetermineContext:
     stamp_cache_misses: int = 0
     disk_stat_calls: int = 0
     disk_meta_reads: int = 0
+    meta_cache_hits: int = 0
+    stat_cache_hits: int = 0
+    cached_meta_by_path: dict[str, dict[str, Any]] = field(default_factory=dict)
+    disk_meta_backfills: dict[str, dict[str, Any]] = field(default_factory=dict)
+    valid_art_file_cache: dict[str, bool] = field(default_factory=dict)
     started_monotonic: float = field(default_factory=time.monotonic)
+    overlay_recipe_id: int | None = None
+    overlay_profile_key: str | None = None
+    overlay_profile_body: dict[str, Any] | None = None
+    _poster_overlay_enabled: bool | None = None
+
+    def is_poster_overlay_enabled(self) -> bool:
+        if self._poster_overlay_enabled is None:
+            from services.poster_overlay import poster_overlay_enabled
+
+            self._poster_overlay_enabled = bool(poster_overlay_enabled())
+        return self._poster_overlay_enabled
 
     def movie_display_status(self, movie_id: int) -> tuple[str | None, bool]:
         """Return (status, from_cache). from_cache False means caller should fallback."""
@@ -103,52 +138,100 @@ class ArtDetermineContext:
         self.layouts_ensured = True
         return self.layout_doc
 
+    def bind_overlay_recipe(self, recipe_id: int | None) -> None:
+        if recipe_id is None:
+            self.overlay_recipe_id = None
+            self.overlay_profile_key = None
+            self.overlay_profile_body = None
+            return
+        from services.overlay_recipes import get_recipe, profile_body_for_recipe, recipe_profile_key
+
+        recipe = get_recipe(int(recipe_id))
+        if recipe is None:
+            self.overlay_recipe_id = None
+            self.overlay_profile_key = None
+            self.overlay_profile_body = None
+            return
+        self.overlay_recipe_id = int(recipe.id)
+        self.overlay_profile_key = recipe_profile_key(recipe)
+        body = profile_body_for_recipe(recipe)
+        self.overlay_profile_body = dict(body) if isinstance(body, dict) else {"labels": [], "grayscale": False}
+
     def layers_stamp(
         self,
         *,
         grayscale: bool | None = None,
         profile_key: str | None = None,
     ) -> dict[str, Any]:
-        key = (grayscale, str(profile_key or "").strip())
+        effective_key = str(profile_key or "").strip()
+        if self.overlay_profile_key:
+            effective_key = str(self.overlay_profile_key)
+        locale = "en"
+        try:
+            from services.layout_locale import get_layout_locale
+
+            locale = str(get_layout_locale() or "en")
+        except Exception:
+            locale = "en"
+        key = (grayscale, effective_key, self.overlay_recipe_id, locale)
         cached = self._stamp_cache.get(key)
         if cached is not None:
             self.stamp_cache_hits += 1
             return dict(cached)
         self.stamp_cache_misses += 1
-        self.ensure_layouts()
         from services.poster_overlay import logo_asset_stamp, overlay_layer_fingerprint
         from services.poster_overlay import poster_banner_position
 
-        layers = overlay_layer_fingerprint(profile_key=profile_key)
+        if self.overlay_profile_body is not None and self.overlay_profile_key:
+            from services.poster_layouts import profile_layout_fingerprint_for_body
+
+            profile = self.overlay_profile_body
+            layout_hash = profile_layout_fingerprint_for_body(self.overlay_profile_key, profile)
+            stamp_grayscale = bool(profile.get("grayscale")) if grayscale is None else bool(grayscale)
+            layers = overlay_layer_fingerprint(profile_key=self.overlay_profile_key)
+        else:
+            self.ensure_layouts()
+            layers = overlay_layer_fingerprint(profile_key=profile_key)
+            layout_hash = str(layers.get("layout_hash") or "")
+            stamp_grayscale = bool(layers.get("grayscale")) if grayscale is None else bool(grayscale)
         stamp = {
-            "grayscale": bool(layers.get("grayscale")) if grayscale is None else bool(grayscale),
+            "grayscale": stamp_grayscale,
             "badge": bool(layers.get("badge")),
             "badge_position": str(layers.get("badge_position") or "bottom_right"),
             "placeholder_banner": bool(layers.get("placeholder_banner")),
             "banner_position": str(layers.get("banner_position") or poster_banner_position()),
             "logo_stamp": logo_asset_stamp(),
-            "layout_hash": str(layers.get("layout_hash") or ""),
+            "layout_hash": layout_hash,
             "layout_locale": str(layers.get("layout_locale") or "en"),
-            "layout_profile": str(profile_key or "").strip(),
+            "layout_profile": effective_key,
         }
         self._stamp_cache[key] = dict(stamp)
         return dict(stamp)
 
     def log_summary(self, *, scanned: int, needed: int, candidates: int | None = None) -> None:
         elapsed = time.monotonic() - self.started_monotonic
+        cand = candidates if candidates is not None else scanned
+        unchanged = max(0, int(cand) - int(needed))
+        recipe_suffix = ""
+        if self.overlay_recipe_id is not None:
+            recipe_suffix = f" recipe_id={int(self.overlay_recipe_id)}"
         logger.info(
-            "Coming Soon art determine summary: "
-            f"elapsed_s={elapsed:.1f} scanned={scanned} needed={needed} "
-            f"candidates={candidates if candidates is not None else scanned} "
-            f"bulk_status_s={self.bulk_status_s:.3f} bulk_next_air_s={self.bulk_next_air_s:.3f} "
+            f"Placeholder art determine done: scanned={scanned} needed={needed} unchanged={unchanged} "
+            f"elapsed_s={elapsed:.1f}{recipe_suffix}",
+            extra={"emoji_type": "info"},
+        )
+        logger.debug(
+            "Placeholder art determine details: "
+            f"candidates={cand} bulk_status_s={self.bulk_status_s:.3f} bulk_next_air_s={self.bulk_next_air_s:.3f} "
             f"status_hits={self.status_hits} status_fallbacks={self.status_fallbacks} "
             f"status_fallback_s={self.status_fallback_s:.3f} "
             f"next_air_hits={self.next_air_hits} next_air_fallbacks={self.next_air_fallbacks} "
             f"next_air_fallback_s={self.next_air_fallback_s:.3f} "
             f"layout_ensure_calls={self.layout_ensure_calls} layout_ensure_s={self.layout_ensure_s:.3f} "
             f"stamp_hits={self.stamp_cache_hits} stamp_misses={self.stamp_cache_misses} "
-            f"disk_stat_calls={self.disk_stat_calls} disk_meta_reads={self.disk_meta_reads}",
-            extra={"emoji_type": "info"},
+            f"disk_stat_calls={self.disk_stat_calls} disk_meta_reads={self.disk_meta_reads} "
+            f"meta_cache_hits={self.meta_cache_hits} stat_cache_hits={self.stat_cache_hits}",
+            extra={"emoji_type": "debug"},
         )
 
 
@@ -166,6 +249,16 @@ def build_art_determine_context(session, placeholders: list[Any]) -> ArtDetermin
         today = date_cls.today()
 
     ctx = ArtDetermineContext(today=today)
+    for ph in placeholders:
+        extra = getattr(ph, "extra", None)
+        if not isinstance(extra, dict):
+            continue
+        art_meta = extra.get("art_meta")
+        if not isinstance(art_meta, dict):
+            continue
+        for mp, md in art_meta.items():
+            if isinstance(mp, str) and isinstance(md, dict) and mp not in ctx.cached_meta_by_path:
+                ctx.cached_meta_by_path[mp] = md
     movie_ids = sorted(
         {int(ph.movie_id) for ph in placeholders if getattr(ph, "movie_id", None) is not None}
     )

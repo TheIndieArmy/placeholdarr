@@ -19,10 +19,25 @@ from core.logger import logger
 class LibraryDestination:
     dest_folder: str
     plex_section_id: int | None
+    jellyfin_library_id: str | None
+    emby_library_id: str | None
     arr_type: str
     instance_key: str
     arr_root_path: str
     matched: bool
+
+
+def _normalize_library_id_text(raw: Any) -> str | None:
+    text = str(raw or "").strip()
+    return text or None
+
+
+def _parse_map_jellyfin_library_id(item: dict[str, Any]) -> str | None:
+    return _normalize_library_id_text(item.get("jellyfin_library_id"))
+
+
+def _parse_map_emby_library_id(item: dict[str, Any]) -> str | None:
+    return _normalize_library_id_text(item.get("emby_library_id"))
 
 
 def _normalize_path(path: str | None) -> str:
@@ -87,6 +102,8 @@ def parse_library_destination_map(raw: str | None = None) -> list[dict[str, Any]
                 "arr_root_path": arr_root,
                 "dest_folder": dest,
                 "plex_section_id": plex_section_id,
+                "jellyfin_library_id": _parse_map_jellyfin_library_id(item),
+                "emby_library_id": _parse_map_emby_library_id(item),
             }
         )
     return out
@@ -168,6 +185,71 @@ def default_tv_plex_section_id() -> int | None:
         return None
 
 
+def default_movie_jellyfin_library_id() -> str | None:
+    return _normalize_library_id_text(getattr(settings, "JELLYFIN_MOVIE_LIBRARY_ID", None))
+
+
+def default_tv_jellyfin_library_id() -> str | None:
+    return _normalize_library_id_text(getattr(settings, "JELLYFIN_TV_LIBRARY_ID", None))
+
+
+def default_movie_emby_library_id() -> str | None:
+    return _normalize_library_id_text(getattr(settings, "EMBY_MOVIE_LIBRARY_ID", None))
+
+
+def default_tv_emby_library_id() -> str | None:
+    return _normalize_library_id_text(getattr(settings, "EMBY_TV_LIBRARY_ID", None))
+
+
+def _default_library_id_for_arr_type(*, server_type: str, arr_type: str) -> int | str | None:
+    st = str(server_type or "").strip().lower()
+    want_arr = str(arr_type or "").strip().lower()
+    is_tv = want_arr == "sonarr"
+    if st == "plex":
+        return default_tv_plex_section_id() if is_tv else default_movie_plex_section_id()
+    if st == "jellyfin":
+        return default_tv_jellyfin_library_id() if is_tv else default_movie_jellyfin_library_id()
+    if st == "emby":
+        return default_tv_emby_library_id() if is_tv else default_movie_emby_library_id()
+    return None
+
+
+def default_movie_library_id(server_type: str) -> int | str | None:
+    return _default_library_id_for_arr_type(server_type=server_type, arr_type="radarr")
+
+
+def default_tv_library_id(server_type: str) -> int | str | None:
+    return _default_library_id_for_arr_type(server_type=server_type, arr_type="sonarr")
+
+
+def all_placeholder_library_ids(server_type: str) -> set[int] | set[str]:
+    """Configured placeholder library IDs for Plex (int) or Jellyfin/Emby (str UUID)."""
+    st = str(server_type or "").strip().lower()
+    if st == "plex":
+        return {int(x) for x in all_plex_section_ids() if int(x) > 0}
+    if st == "jellyfin":
+        ids: set[str] = set()
+        for lib_id in (default_movie_jellyfin_library_id(), default_tv_jellyfin_library_id()):
+            if lib_id:
+                ids.add(str(lib_id))
+        for row in parse_library_destination_map():
+            jid = _normalize_library_id_text(row.get("jellyfin_library_id"))
+            if jid:
+                ids.add(jid)
+        return ids
+    if st == "emby":
+        ids_emby: set[str] = set()
+        for lib_id in (default_movie_emby_library_id(), default_tv_emby_library_id()):
+            if lib_id:
+                ids_emby.add(str(lib_id))
+        for row in parse_library_destination_map():
+            eid = _normalize_library_id_text(row.get("emby_library_id"))
+            if eid:
+                ids_emby.add(eid)
+        return ids_emby
+    return set()
+
+
 def default_movie_4k_plex_section_id() -> int | None:
     """Removed legacy setting; mapped dests carry their own Plex section IDs."""
     return None
@@ -210,9 +292,17 @@ def _map_default_for_instance(
             if arr_type == "sonarr"
             else default_movie_plex_section_id()
         )
+    jf_id = best.get("jellyfin_library_id")
+    if jf_id is None:
+        jf_id = default_tv_jellyfin_library_id() if arr_type == "sonarr" else default_movie_jellyfin_library_id()
+    emby_id = best.get("emby_library_id")
+    if emby_id is None:
+        emby_id = default_tv_emby_library_id() if arr_type == "sonarr" else default_movie_emby_library_id()
     return LibraryDestination(
         dest_folder=str(best.get("dest_folder") or ""),
         plex_section_id=int(plex_id) if plex_id is not None else None,
+        jellyfin_library_id=_normalize_library_id_text(jf_id),
+        emby_library_id=_normalize_library_id_text(emby_id),
         arr_type=arr_type,
         instance_key=key,
         arr_root_path=str(best.get("arr_root_path") or ""),
@@ -226,6 +316,8 @@ def _primary_default_dest(*, arr_type: str, instance_key: str) -> LibraryDestina
         return LibraryDestination(
             dest_folder=default_tv_dest_folder(),
             plex_section_id=default_tv_plex_section_id(),
+            jellyfin_library_id=default_tv_jellyfin_library_id(),
+            emby_library_id=default_tv_emby_library_id(),
             arr_type=arr_type,
             instance_key=instance_key,
             arr_root_path="",
@@ -234,6 +326,8 @@ def _primary_default_dest(*, arr_type: str, instance_key: str) -> LibraryDestina
     return LibraryDestination(
         dest_folder=default_movie_dest_folder(),
         plex_section_id=default_movie_plex_section_id(),
+        jellyfin_library_id=default_movie_jellyfin_library_id(),
+        emby_library_id=default_movie_emby_library_id(),
         arr_type=arr_type,
         instance_key=instance_key,
         arr_root_path="",
@@ -291,9 +385,25 @@ def resolve_destination(
             if normalized_type == "sonarr"
             else default_movie_plex_section_id()
         )
+    jf_id = best.get("jellyfin_library_id")
+    if jf_id is None:
+        jf_id = (
+            default_tv_jellyfin_library_id()
+            if normalized_type == "sonarr"
+            else default_movie_jellyfin_library_id()
+        )
+    emby_id = best.get("emby_library_id")
+    if emby_id is None:
+        emby_id = (
+            default_tv_emby_library_id()
+            if normalized_type == "sonarr"
+            else default_movie_emby_library_id()
+        )
     return LibraryDestination(
         dest_folder=str(best.get("dest_folder") or ""),
         plex_section_id=int(plex_id) if plex_id is not None else None,
+        jellyfin_library_id=_normalize_library_id_text(jf_id),
+        emby_library_id=_normalize_library_id_text(emby_id),
         arr_type=normalized_type,
         instance_key=key,
         arr_root_path=str(best.get("arr_root_path") or ""),
@@ -433,6 +543,49 @@ def plex_section_for_folder(
     return None
 
 
+def placeholder_library_for_folder(
+    abs_folder: str,
+    server_type: str,
+    *,
+    map_rows: list[dict[str, Any]] | None = None,
+) -> int | str | None:
+    """Pick the placeholder library ID for a folder under a mapped or default dest."""
+    st = str(server_type or "").strip().lower()
+    if st == "plex":
+        return plex_section_for_folder(abs_folder, map_rows=map_rows)
+    rows = map_rows if map_rows is not None else parse_library_destination_map()
+    folder = _normalize_path(abs_folder)
+    if not folder:
+        return None
+    id_key = "jellyfin_library_id" if st == "jellyfin" else "emby_library_id" if st == "emby" else ""
+    if not id_key:
+        return None
+    candidates: list[tuple[int, str | None]] = []
+    for row in rows:
+        dest = _normalize_path(row.get("dest_folder"))
+        if not dest or not _path_is_under_or_equal(folder, dest):
+            continue
+        lib_id = _normalize_library_id_text(row.get(id_key))
+        if lib_id is None:
+            lib_id = _default_library_id_for_arr_type(
+                server_type=st,
+                arr_type=str(row.get("arr_type") or "").strip().lower(),
+            )
+        if lib_id is None:
+            continue
+        candidates.append((len(dest), str(lib_id)))
+    if candidates:
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
+    movie_primary = default_movie_dest_folder()
+    tv_primary = default_tv_dest_folder()
+    if movie_primary and _path_is_under_or_equal(folder, movie_primary):
+        return default_movie_library_id(st)
+    if tv_primary and _path_is_under_or_equal(folder, tv_primary):
+        return default_tv_library_id(st)
+    return None
+
+
 def all_plex_section_ids(*, map_rows: list[dict[str, Any]] | None = None) -> list[int]:
     """Unique Plex section IDs from default movie/TV libraries and map rows."""
     rows = map_rows if map_rows is not None else parse_library_destination_map()
@@ -555,6 +708,34 @@ def ensure_dest_folders_exist(dir_mode: int | None = None) -> list[str]:
         if result.get("created"):
             created.append(str(result.get("path") or root))
     return created
+
+
+def media_server_item_in_placeholder_library(server_type: str, item: dict[str, Any]) -> bool:
+    """True when Jellyfin/Emby item belongs to a configured placeholder library (or dest path).
+
+    When no placeholder libraries are configured, returns True so legacy installs are unchanged.
+    """
+    st = str(server_type or "").strip().lower()
+    if st not in {"jellyfin", "emby"}:
+        return True
+    if not isinstance(item, dict):
+        return False
+    configured = {str(x).strip().lower() for x in all_placeholder_library_ids(st) if str(x).strip()}
+    if not configured:
+        return True
+    parent = str(item.get("ParentId") or "").strip().lower()
+    if parent and parent in configured:
+        return True
+    path = str(item.get("Path") or "")
+    if path:
+        try:
+            from services.source_of_truth.filesystem import is_path_under_configured_roots
+
+            if is_path_under_configured_roots(path):
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def ensure_single_dest_folder(path: str | None, *, dir_mode: int | None = None) -> dict[str, Any]:

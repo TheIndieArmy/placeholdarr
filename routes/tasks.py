@@ -47,7 +47,9 @@ TASK_LABELS = {
     "calendar_only": "Calendar sync",  # legacy task_key alias
     "placeholder_refresh": "Metadata & art refresh",
     "art_refresh": "Art refresh",
+    "real_art_refresh": "Real library overlays",
     "collections_sync": "Collections sync",
+    "overlays_sync": "Overlay sync",
     "watchlist_sync": "Watchlist sync",
 }
 
@@ -113,6 +115,7 @@ def _serialize_run(row: ScheduledTaskRun) -> dict[str, Any]:
     if row.task_key == "placeholder_refresh":
         task_label = placeholder_refresh_task_label(summary)
     live = summary.get("live") if isinstance(summary.get("live"), dict) else None
+    real_art = summary.get("real_art") if isinstance(summary.get("real_art"), dict) else None
     return {
         "id": row.id,
         "task_key": row.task_key,
@@ -130,6 +133,7 @@ def _serialize_run(row: ScheduledTaskRun) -> dict[str, Any]:
         "details": details,
         "progress": progress,
         "live": live,
+        "real_art": real_art,
     }
 
 
@@ -168,7 +172,7 @@ async def tasks_scheduled():
     else:
         clock_format = "12h"
     rows = []
-    for task_key in ("full_sync", "lite_sync", "calendar_sync", "collections_sync", "watchlist_sync"):
+    for task_key in ("full_sync", "lite_sync", "calendar_sync", "collections_sync", "overlays_sync", "watchlist_sync"):
         sched = meta.get(task_key) or {}
         interval = int(sched.get("interval_hours") or 0)
         schedule_label = str(sched.get("schedule_label") or _interval_label(interval))
@@ -247,10 +251,25 @@ async def tasks_status():
     """
 
     def _load() -> dict[str, Any]:
-        working = get_working_run_for_status()
-        if not working:
-            return {"working": False, "run": None}
-        return {"working": True, "run": _serialize_run(working)}
+        from services.postgres.db import get_session
+
+        session = get_session()
+        try:
+            rows = (
+                session.query(ScheduledTaskRun)
+                .filter(ScheduledTaskRun.status == "working")
+                .order_by(ScheduledTaskRun.started_at.desc())
+                .all()
+            )
+        finally:
+            session.close()
+        if not rows:
+            return {"working": False, "run": None, "working_runs": []}
+        working_runs = [_serialize_run(r) for r in rows]
+        primary = get_working_run_for_status()
+        if primary is None:
+            primary = rows[0]
+        return {"working": True, "run": _serialize_run(primary), "working_runs": working_runs}
 
     return await asyncio.to_thread(_load)
 
@@ -283,6 +302,7 @@ async def tasks_run(body: TaskRunRequest):
         "calendar_sync",
         "placeholder_refresh",
         "collections_sync",
+        "overlays_sync",
         "watchlist_sync",
     }:
         raise HTTPException(status_code=400, detail=f"Unknown task_key: {key}")
@@ -321,6 +341,9 @@ async def tasks_run(body: TaskRunRequest):
         elif key == "collections_sync":
             if get_working_run("collections_sync"):
                 raise HTTPException(status_code=409, detail="Task already running: collections sync in progress")
+        elif key == "overlays_sync":
+            if get_working_run("overlays_sync"):
+                raise HTTPException(status_code=409, detail="Task already running: overlays sync in progress")
         elif key == "watchlist_sync":
             if get_working_run("watchlist_sync"):
                 raise HTTPException(status_code=409, detail="Task already running: watchlist sync in progress")
@@ -340,16 +363,24 @@ async def tasks_run(body: TaskRunRequest):
                 elif key == "calendar_sync":
                     run_calendar_only_maintenance(trigger="manual")
                 elif key == "placeholder_refresh":
+                    if art:
+                        from services.overlays.scheduled import run_overlays_sync
+
+                        run_overlays_sync(trigger="manual")
                     run_placeholder_refresh_task(
                         trigger="manual",
                         source="manual_task",
                         metadata=metadata,
-                        art=art,
+                        art=False,
                     )
                 elif key == "collections_sync":
                     from services.collections.scheduled import run_collections_sync
 
                     run_collections_sync(trigger="manual")
+                elif key == "overlays_sync":
+                    from services.overlays.scheduled import run_overlays_sync
+
+                    run_overlays_sync(trigger="manual")
                 elif key == "watchlist_sync":
                     from services.watchlist.sync import run_watchlist_sync
                     from services.source_of_truth.scheduler import reschedule_task_after_completion

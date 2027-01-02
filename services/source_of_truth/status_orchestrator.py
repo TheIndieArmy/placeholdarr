@@ -646,11 +646,14 @@ class StatusOrchestrator:
             # when overlay_text in .poster-overlay.json already matches.
             if enqueue_art:
                 try:
-                    from services.source_of_truth.placeholder_art_reconciler import (
-                        enqueue_placeholder_art_refresh,
-                    )
+                    from services.placeholder_overlay_recipe import enqueue_placeholder_overlays_for_ids
 
-                    enqueue_placeholder_art_refresh(nfo_refresh_ids, session=session)
+                    enqueue_placeholder_overlays_for_ids(
+                        nfo_refresh_ids,
+                        session=session,
+                        source="status_orchestrator",
+                        skip_determination=False,
+                    )
                 except Exception as e:
                     logger.warning(f"Failed to enqueue placeholder art refresh: {e}", exc_info=True)
         

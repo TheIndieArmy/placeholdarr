@@ -488,9 +488,9 @@ def _enqueue_art_for_created_placeholders(
     movie_ids: list[int] | None,
     episode_ids: list[int] | None,
 ) -> int:
-    """Batch-enqueue art refresh after event needs passes (skip per-row FS determination)."""
+    """Batch-enqueue overlay art after event needs passes (recipe-scoped, skip determination)."""
+    from services.placeholder_overlay_recipe import enqueue_placeholder_overlays_for_ids
     from services.source_of_truth.placeholder_art_reconciler import (
-        enqueue_placeholder_art_refresh,
         note_active_full_sync_art_enqueue,
         payload_extras_for_active_full_sync_art,
     )
@@ -514,11 +514,12 @@ def _enqueue_art_for_created_placeholders(
     if not pids:
         return 0
     extras = payload_extras_for_active_full_sync_art(source="full_sync_materialization")
-    out = enqueue_placeholder_art_refresh(
+    out = enqueue_placeholder_overlays_for_ids(
         pids,
         session=session,
         skip_determination=True,
         payload_extras=extras,
+        source="full_sync_materialization",
     )
     note_active_full_sync_art_enqueue(out if isinstance(out, dict) else None, extras=extras)
     return len(pids)
@@ -1125,8 +1126,22 @@ def apply_episode_materialization(
                 series_nfo_written = False
             if ensure_art:
                 try:
-                    ensure_series_art(series, series_folder=series_folder)
-                    ensure_episode_still_art(episode, season, series, target_path)
+                    from services.placeholder_overlay_recipe import (
+                        bind_recipe_context_for_placeholder,
+                        reset_active_overlay_recipe_id,
+                    )
+
+                    recipe_token = (
+                        bind_recipe_context_for_placeholder(int(placeholder_id))
+                        if placeholder_id
+                        else None
+                    )
+                    try:
+                        ensure_series_art(series, series_folder=series_folder)
+                        ensure_episode_still_art(episode, season, series, target_path)
+                    finally:
+                        if recipe_token is not None:
+                            reset_active_overlay_recipe_id(recipe_token)
                 except Exception:
                     pass
             return {
@@ -2111,8 +2126,8 @@ def _resolve_scoped_density_series_ids(episode_ids: list[int] | None) -> list[in
 
 def _enqueue_art_for_density_stub_series(series_ids: list[int]) -> int:
     """Enqueue art for active series/season density stubs (no determination HTTP)."""
+    from services.placeholder_overlay_recipe import enqueue_placeholder_overlays_for_ids
     from services.source_of_truth.placeholder_art_reconciler import (
-        enqueue_placeholder_art_refresh,
         note_active_full_sync_art_enqueue,
         payload_extras_for_active_full_sync_art,
     )
@@ -2142,11 +2157,12 @@ def _enqueue_art_for_density_stub_series(series_ids: list[int]) -> int:
         if not pids:
             return 0
         extras = payload_extras_for_active_full_sync_art(source="full_sync_density_art")
-        out = enqueue_placeholder_art_refresh(
+        out = enqueue_placeholder_overlays_for_ids(
             pids,
             session=sess,
             skip_determination=True,
             payload_extras=extras,
+            source="full_sync_density_art",
         )
         note_active_full_sync_art_enqueue(out if isinstance(out, dict) else None, extras=extras)
         try:

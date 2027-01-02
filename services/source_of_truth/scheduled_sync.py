@@ -216,6 +216,7 @@ def _run_self_healing_pipeline_inner(run_id: str, *, include_calendar_date_refre
 
         cal = stats.get("calendar") if isinstance(stats.get("calendar"), dict) else {}
         stats["coming_soon_art"] = enqueue_art_refresh_for_calendar_coming_soon(
+            candidate_placeholder_ids=(cal or {}).get("art_candidate_placeholder_ids"),
             status_changed_placeholder_ids=(cal or {}).get("status_changed_placeholder_ids") or [],
             source="self_healing",
         )
@@ -651,6 +652,7 @@ def run_scheduled_full_sync(*, trigger: TaskTrigger = "scheduled") -> dict[str, 
                     else {}
                 )
                 pipeline_stats["coming_soon_art"] = enqueue_art_refresh_for_calendar_coming_soon(
+                    candidate_placeholder_ids=(cal or {}).get("art_candidate_placeholder_ids"),
                     status_changed_placeholder_ids=(cal or {}).get("status_changed_placeholder_ids")
                     or [],
                     source=f"full_sync:{trigger}",
@@ -1036,7 +1038,7 @@ def run_lite_sync(*, trigger: TaskTrigger = "scheduled", task_run_id: int | None
         result["orphan_placeholders"] = run_orphan_placeholder_cleanup()
 
         try:
-            from services.source_of_truth.placeholder_art_reconciler import enqueue_placeholder_art_refresh
+            from services.placeholder_overlay_recipe import enqueue_placeholder_overlays_for_ids
 
             ph_ids = _placeholder_ids_for_entity_rows(
                 movie_row_ids=movie_row_ids,
@@ -1044,7 +1046,11 @@ def run_lite_sync(*, trigger: TaskTrigger = "scheduled", task_run_id: int | None
             )
             if ph_ids:
                 # Lite art enqueue has no task_run_id; leave art off this run's live (plan v1).
-                result["placeholder_art_refresh"] = enqueue_placeholder_art_refresh(ph_ids)
+                result["placeholder_art_refresh"] = enqueue_placeholder_overlays_for_ids(
+                    ph_ids,
+                    source="full_sync",
+                    skip_determination=False,
+                )
         except Exception as art_exc:
             logger.warning(f"Lite sync art refresh enqueue failed: {art_exc}", extra={"emoji_type": "warning"})
 
@@ -1203,10 +1209,10 @@ def run_calendar_only_maintenance(*, trigger: TaskTrigger = "manual") -> dict[st
                 unit_label="placeholders",
                 metrics=[
                     {
-                        "label": "Scanned",
+                        "label": "In scope",
                         "value": f"{int(scanned or 0)} / {int(total or 0)}",
                     },
-                    {"label": "Needs refresh", "value": int(needed or 0)},
+                    {"label": "Needs rebake", "value": int(needed or 0)},
                 ],
             )
 
@@ -1218,6 +1224,7 @@ def run_calendar_only_maintenance(*, trigger: TaskTrigger = "manual") -> dict[st
             cal = result.get("calendar") if isinstance(result.get("calendar"), dict) else {}
             changed_ids = (cal or {}).get("status_changed_placeholder_ids") or []
             art_out = enqueue_art_refresh_for_calendar_coming_soon(
+                candidate_placeholder_ids=(cal or {}).get("art_candidate_placeholder_ids"),
                 status_changed_placeholder_ids=changed_ids,
                 source=f"calendar_sync:{trigger}",
                 task_run_id=int(task_run_id) if task_run_id is not None else None,
@@ -1234,33 +1241,44 @@ def run_calendar_only_maintenance(*, trigger: TaskTrigger = "manual") -> dict[st
         art_needed = int(art_summary.get("needed") or art_summary.get("placeholder_count") or 0)
         art_candidates = int(art_summary.get("candidates") or 0)
         art_scanned = art_candidates if art_candidates > 0 else int(art_summary.get("scanned") or 0)
-        art_follow_up = art_summary.get("art_refresh_task_run_id")
+        jobs_queued = int(art_summary.get("jobs_created") or art_summary.get("batch_count") or 0)
         coming_soon_metrics = [
             {
-                "label": "Scanned",
+                "label": "In scope",
                 "value": f"{art_scanned} / {art_candidates}" if art_candidates else "0 / 0",
             },
-            {"label": "Needs refresh", "value": art_needed},
+            {"label": "Needs rebake", "value": art_needed},
+            {"label": "Queued for bake", "value": jobs_queued if art_summary.get("enqueued") else 0},
             {
-                "label": "Enqueued",
-                "value": "yes" if art_summary.get("enqueued") else "no",
+                "label": "Work queued",
+                "value": "Yes" if art_summary.get("enqueued") else "No",
             },
         ]
-        if art_follow_up is not None:
-            coming_soon_metrics.append(
-                {"label": "Art refresh task", "value": int(art_follow_up)}
-            )
         phases.end(
             "coming_soon_art",
-            status="skipped" if art_summary.get("reason") in {"no_candidates", "up_to_date"} else "done",
+            status="skipped" if art_summary.get("reason") in {"no_candidates", "up_to_date", "no_attached_recipes"} else "done",
             metrics=coming_soon_metrics,
             done=art_scanned if art_candidates else art_needed,
             total=art_candidates or max(art_needed, 1),
             unit_label="placeholders",
         )
 
-        finish_task_run(task_run_id, status="done", summary=result)
-        _apply_schedule_after_success("calendar_sync", trigger)
+        from services.task_run_history import update_task_run_summary
+        from services.task_run_phases import try_complete_calendar_sync_task_run
+
+        update_task_run_summary(int(task_run_id), result)
+        if art_summary.get("enqueued"):
+            try:
+                from services.task_live_progress import publish_art_refresh_live
+
+                publish_art_refresh_live(int(task_run_id), replace_active_units=True)
+            except Exception as live_exc:
+                logger.debug("calendar_sync poster live refresh skipped: %s", live_exc, extra={"emoji_type": "debug"})
+        if not try_complete_calendar_sync_task_run(int(task_run_id)):
+            logger.info(
+                f"Calendar sync orchestration finished; task_run_id={task_run_id} awaiting Coming Soon posters",
+                extra={"emoji_type": "info"},
+            )
         return result
     except Exception as exc:
         try:

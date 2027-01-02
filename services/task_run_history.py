@@ -27,9 +27,11 @@ _KNOWN_TASK_KEYS = (
     "calendar_sync",
     "calendar_only",
     "collections_sync",
+    "overlays_sync",
     "watchlist_sync",
     "placeholder_refresh",
     "art_refresh",
+    "real_art_refresh",
 )
 
 
@@ -146,6 +148,12 @@ def finish_task_run(
         # Stop / abandon already closed the run; do not let a finishing pipeline
         # promote it back to done/working.
         interrupted = bool(existing.get("interrupted")) or current == "stopped"
+        if current == "stopped" and want in {"done", "working", "failed"}:
+            if summary is not None:
+                row.summary = {**existing, **summary, "interrupted": True}
+                session.add(row)
+                session.commit()
+            return
         if current in {"stopped", "failed"} and interrupted and want in {"done", "working"}:
             if summary is not None:
                 row.summary = {**existing, **summary, "interrupted": True}
@@ -229,6 +237,41 @@ def _cancel_follow_up_jobs_for_task_run(session, task_run_id: int) -> int:
     n = 0
     for job in rows:
         was_claimed = str(job.status or "").upper() == "CLAIMED"
+        job.status = "FAILED"
+        job.error_message = "Parent task run abandoned"
+        job.claim_token = None
+        session.add(job)
+        if was_claimed and job.id is not None:
+            try:
+                mark_claim_revoked(int(job.id))
+            except Exception:
+                pass
+        n += 1
+    return n
+
+
+def _cancel_real_art_jobs_for_task_run(session, task_run_id: int) -> int:
+    """Fail queued real-art jobs tied to ``payload.task_run_id``."""
+    from services.worker import mark_claim_revoked
+
+    tid = int(task_run_id)
+    rows = (
+        session.query(Job)
+        .filter(
+            Job.job_type.in_(("real_art_collect", "real_art_refresh", "real_art_revert")),
+            Job.status.in_(("PENDING", "CLAIMED", "WORKING")),
+        )
+        .all()
+    )
+    n = 0
+    for job in rows:
+        payload = job.payload if isinstance(job.payload, dict) else {}
+        try:
+            if int(payload.get("task_run_id") or 0) != tid:
+                continue
+        except (TypeError, ValueError):
+            continue
+        was_claimed = str(job.status or "").upper() in {"CLAIMED", "WORKING"}
         job.status = "FAILED"
         job.error_message = "Parent task run abandoned"
         job.claim_token = None
@@ -329,6 +372,7 @@ def abandon_task_run(run_id: int, *, reason: str = "interrupted") -> bool:
         summary = row.summary if isinstance(row.summary, dict) else {}
         summary = _mark_phases_interrupted(summary, ended_at=now, reason=reason_text)
         jobs_cancelled = _cancel_follow_up_jobs_for_task_run(session, int(run_id))
+        jobs_cancelled += _cancel_real_art_jobs_for_task_run(session, int(run_id))
         row.status = "stopped"
         row.ended_at = now
         row.error_message = reason_text[:4000]

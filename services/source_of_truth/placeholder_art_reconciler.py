@@ -122,6 +122,7 @@ def _publish_art_batch_live(
     total: int,
     status: str,
     reason: str | None = None,
+    recipe_id: int | None = None,
 ) -> None:
     try:
         from services.task_live_progress import publish_art_refresh_live
@@ -132,6 +133,8 @@ def _publish_art_batch_live(
             "total": int(total),
             "status": status,
         }
+        if recipe_id is not None:
+            batch["recipe_id"] = int(recipe_id)
         if reason:
             batch["reason"] = str(reason).strip().lower()
         publish_art_refresh_live(
@@ -648,11 +651,130 @@ def placeholder_art_needs_refresh(session, placeholder: Placeholder, *, art_scop
     )
 
 
+def _placeholder_meta_paths(ph: Any, *, series_by_id: dict[int, Any] | None = None) -> list[str]:
+    """Return absolute ``.poster-overlay.json`` paths relevant to a Placeholder row."""
+    from services.poster_overlay import OVERLAY_META_FILENAME
+
+    paths: list[str] = []
+    raw_path = str(getattr(ph, "path", "") or "").strip()
+    if raw_path:
+        folder = os.path.dirname(os.path.abspath(raw_path))
+        if folder:
+            paths.append(os.path.join(folder, OVERLAY_META_FILENAME))
+    sid = getattr(ph, "series_id", None)
+    if sid is not None and series_by_id:
+        series = series_by_id.get(int(sid))
+        sf = str(getattr(series, "placeholder_folder", "") or "").strip() if series is not None else ""
+        if sf:
+            s_mp = os.path.join(os.path.abspath(sf), OVERLAY_META_FILENAME)
+            if s_mp not in paths:
+                paths.append(s_mp)
+    return paths
+
+
+def _persist_placeholder_art_meta_cache(
+    session,
+    placeholders: list[Any],
+    meta_by_path: dict[str, dict[str, Any]],
+    *,
+    series_by_id: dict[int, Any] | None = None,
+) -> int:
+    """Persist ``.poster-overlay.json`` snapshots onto ``Placeholder.extra['art_meta']``."""
+    if not placeholders or not meta_by_path:
+        return 0
+    from sqlalchemy.orm.attributes import flag_modified
+
+    updated = 0
+    for ph in placeholders:
+        rel_paths = _placeholder_meta_paths(ph, series_by_id=series_by_id)
+        if not rel_paths:
+            continue
+        matched: dict[str, dict[str, Any]] = {}
+        for mp in rel_paths:
+            md = meta_by_path.get(mp)
+            if isinstance(md, dict):
+                matched[mp] = md
+        if not matched:
+            continue
+        extra = dict(ph.extra) if isinstance(getattr(ph, "extra", None), dict) else {}
+        existing = extra.get("art_meta") if isinstance(extra.get("art_meta"), dict) else {}
+        merged = dict(existing)
+        changed = False
+        for mp, md in matched.items():
+            if merged.get(mp) != md:
+                merged[mp] = md
+                changed = True
+        if not changed:
+            continue
+        extra["art_meta"] = merged
+        ph.extra = extra
+        try:
+            flag_modified(ph, "extra")
+        except Exception:
+            pass
+        session.add(ph)
+        updated += 1
+    if updated > 0:
+        try:
+            session.flush()
+        except Exception as exc:
+            logger.debug(f"art_meta cache flush skipped: {exc}", extra={"emoji_type": "debug"})
+    return updated
+
+
+def _sync_baked_art_meta_cache(work_items: list[dict[str, Any]], refresh_paths: set[str]) -> int:
+    """Refresh ``Placeholder.extra['art_meta']`` in Postgres for folders written during a bake."""
+    if not work_items or not refresh_paths:
+        return 0
+    from services.placeholder_poster_art import _read_meta
+    from services.postgres.db import session_scope
+    from services.poster_overlay import OVERLAY_META_FILENAME
+
+    meta_by_path: dict[str, dict[str, Any]] = {}
+    for folder in refresh_paths:
+        abs_folder = os.path.abspath(str(folder or "").strip())
+        if not abs_folder:
+            continue
+        mp = os.path.join(abs_folder, OVERLAY_META_FILENAME)
+        data = _read_meta(mp)
+        if isinstance(data, dict):
+            meta_by_path[mp] = data
+    if not meta_by_path:
+        return 0
+
+    ph_ids = sorted(
+        {
+            int(item["placeholder"].id)
+            for item in work_items
+            if item.get("placeholder") is not None and getattr(item["placeholder"], "id", None) is not None
+        }
+    )
+    if not ph_ids:
+        return 0
+    series_by_id = {
+        int(item["series"].id): item["series"]
+        for item in work_items
+        if item.get("series") is not None and getattr(item["series"], "id", None) is not None
+    }
+    try:
+        with session_scope() as s:
+            rows = s.query(Placeholder).filter(Placeholder.id.in_(ph_ids)).all()
+            n = _persist_placeholder_art_meta_cache(s, rows, meta_by_path, series_by_id=series_by_id)
+            if n > 0:
+                s.commit()
+            return n
+    except Exception as exc:
+        logger.debug(f"post-bake art_meta cache sync skipped: {exc}", extra={"emoji_type": "debug"})
+        return 0
+
+
 def determine_art_refresh_ids(
     session,
     placeholder_ids: list[int],
     *,
     art_scope: str | None = "all",
+    recipe_id: int | None = None,
+    require_attached_recipe: bool = False,
     on_progress=None,
 ) -> list[int]:
     """Return placeholder ids whose local art sidecar does not match desired overlay.
@@ -691,6 +813,20 @@ def determine_art_refresh_ids(
         session, list(by_id.values())
     )
     art_ctx = build_art_determine_context(session, list(by_id.values()))
+    per_placeholder_recipe = recipe_id is None
+    entity_maps = None
+    coming_soon_ids: set[int] | None = None
+    if per_placeholder_recipe:
+        from services.placeholder_overlay_recipe import (
+            _bulk_placeholder_entity_maps,
+            resolve_overlay_recipe_id_for_placeholder,
+        )
+
+        entity_maps = _bulk_placeholder_entity_maps(session, list(by_id.values()))
+        entity_maps["_rows"] = list(by_id.values())
+        coming_soon_ids = set(collect_coming_soon_placeholder_ids(session))
+    elif recipe_id is not None:
+        art_ctx.bind_overlay_recipe(int(recipe_id))
     movie_need_cache: dict[int, bool] = {}
     series_need_cache: dict[int, bool] = {}
     scope = str(art_scope or "all").strip().lower() or "all"
@@ -727,6 +863,16 @@ def determine_art_refresh_ids(
                 if series and series.id is not None
                 else None
             )
+            if per_placeholder_recipe:
+                rid = resolve_overlay_recipe_id_for_placeholder(
+                    session,
+                    int(pid),
+                    entity_maps=entity_maps,
+                    coming_soon_ids=coming_soon_ids,
+                )
+                if require_attached_recipe and rid is None:
+                    continue
+                art_ctx.bind_overlay_recipe(rid)
             if _art_needs_for_resolved(
                 ph,
                 art_scope=scope,
@@ -760,6 +906,24 @@ def determine_art_refresh_ids(
             on_progress(total, total, len(out))
         except Exception:
             pass
+    if art_ctx.disk_meta_backfills:
+        try:
+            from services.postgres.db import session_scope
+
+            ph_ids = [int(ph.id) for ph in rows if getattr(ph, "id", None) is not None]
+            if ph_ids:
+                with session_scope() as cache_session:
+                    cache_rows = cache_session.query(Placeholder).filter(Placeholder.id.in_(ph_ids)).all()
+                    n_cached = _persist_placeholder_art_meta_cache(
+                        cache_session,
+                        cache_rows,
+                        art_ctx.disk_meta_backfills,
+                        series_by_id=series_by_id,
+                    )
+                    if n_cached > 0:
+                        cache_session.commit()
+        except Exception as exc:
+            logger.debug(f"determine art_meta backfill skipped: {exc}", extra={"emoji_type": "debug"})
     try:
         art_ctx.log_summary(scanned=total, needed=len(out), candidates=total)
     except Exception:
@@ -781,9 +945,16 @@ def enqueue_placeholder_art_refresh(
     try:
         art_scope = "all"
         task_run_id_for_live = None
+        recipe_id: int | None = None
         if isinstance(payload_extras, dict):
             art_scope = str(payload_extras.get("art_scope") or "all").strip().lower() or "all"
             task_run_id_for_live = _art_task_run_id_from_payload(payload_extras)
+            layout_art = payload_extras.get("layout_art")
+            if isinstance(layout_art, dict) and layout_art.get("recipe_id") is not None:
+                try:
+                    recipe_id = int(layout_art["recipe_id"])
+                except (TypeError, ValueError):
+                    recipe_id = None
 
         ids = list(placeholder_ids or [])
         skipped = 0
@@ -801,6 +972,7 @@ def enqueue_placeholder_art_refresh(
                         scanned=int(scanned),
                         total=int(total),
                         needed=int(needed),
+                        overlay_recipe_id=recipe_id,
                     )
                 except Exception as exc:
                     logger.debug(f"art determination live publish skipped: {exc}", extra={"emoji_type": "debug"})
@@ -811,6 +983,7 @@ def enqueue_placeholder_art_refresh(
                         session,
                         ids,
                         art_scope=art_scope,
+                        recipe_id=recipe_id,
                         on_progress=_on_determine_progress if task_run_id_for_live is not None else None,
                     )
             except TaskRunCancelled:
@@ -826,7 +999,8 @@ def enqueue_placeholder_art_refresh(
                     "jobs_updated": 0,
                     "skipped_determination": 0,
                 }
-            skipped = max(0, len({int(x) for x in ids if x is not None}) - len(needed))
+            scanned_count = len({int(x) for x in ids if x is not None})
+            skipped = max(0, scanned_count - len(needed))
             ids = needed
 
         if not ids:
@@ -857,6 +1031,13 @@ def enqueue_placeholder_art_refresh(
         )
         if isinstance(out, dict):
             out["skipped_determination"] = skipped
+            if int(out.get("jobs_created") or 0) + int(out.get("jobs_updated") or 0) > 0:
+                logger.info(
+                    f"Placeholder art enqueue: queued placeholders={out.get('placeholder_count', len(ids))} "
+                    f"jobs_created={int(out.get('jobs_created') or 0)} jobs_updated={int(out.get('jobs_updated') or 0)} "
+                    f"recipe_id={recipe_id if recipe_id is not None else '-'}",
+                    extra={"emoji_type": "info"},
+                )
         return out
     except Exception as exc:
         logger.error(f"Failed to enqueue placeholder art refresh: {exc}", exc_info=True)
@@ -892,7 +1073,11 @@ def enqueue_art_refresh_for_calendar_date_changes(
         unique.append(pid)
     if not unique:
         return {"ok": True, "placeholder_count": 0, "enqueued": False, "reason": "no_placeholders"}
-    return enqueue_placeholder_art_refresh(unique, session=session)
+    return enqueue_placeholder_art_refresh(
+        unique,
+        session=session,
+        payload_extras={"art_backfill_source": "calendar_date_refresh"},
+    )
 
 
 def adopt_orphaned_calendar_art_jobs(
@@ -1011,6 +1196,7 @@ def adopt_orphaned_calendar_art_jobs(
 
 def enqueue_art_refresh_for_calendar_coming_soon(
     *,
+    candidate_placeholder_ids: list[int] | set[int] | None = None,
     status_changed_placeholder_ids: list[int] | set[int] | None = None,
     source: str = "calendar_sync",
     task_run_id: int | None = None,
@@ -1018,14 +1204,14 @@ def enqueue_art_refresh_for_calendar_coming_soon(
 ) -> dict:
     """Rebake Coming Soon / New Ep. posters whose overlay label or profile stamp is stale.
 
-    Used after calendar date refresh + calendar status so day-rollover next-unairied
-    labels update even when ARR did not change ``air_date``, and so titles that leave
-    Coming Soon are not left with a stamped CS label.
+    Used after calendar date refresh + calendar status so day-rollover labels update
+    even when ARR did not change ``air_date``, and so titles that leave Coming Soon
+    are not left with a stamped CS label.
 
-    Candidates: current Coming Soon placeholders, TV series/season posters, plus any
-    placeholders whose calendar status/reason just changed. Determination uses
-    ``art_scope="all"`` so episode thumbs exiting Coming Soon stay eligible; the job
-    skips a second determination and writes with ``all`` still rules for those ids.
+    When ``candidate_placeholder_ids`` is supplied (calendar_sync / full_sync), this
+    step does no re-scoping of its own and only evaluates the targeted ids fed by
+    ``run_calendar_phase`` (plus ``status_changed_placeholder_ids``). When omitted
+    (legacy callers), falls back to active Coming Soon placeholders plus status changes.
 
     ``on_progress(scanned, total, needed_so_far)`` is optional (calendar sync uses it for
     the Coming Soon art phase). When omitted and ``task_run_id`` is set, progress is
@@ -1033,7 +1219,15 @@ def enqueue_art_refresh_for_calendar_coming_soon(
     """
     session = get_session()
     try:
-        candidates = set(collect_placeholder_ids_for_art_scope(session, "coming_soon_and_tv"))
+        candidates: set[int] = set()
+        if candidate_placeholder_ids is not None:
+            for raw in candidate_placeholder_ids:
+                try:
+                    candidates.add(int(raw))
+                except (TypeError, ValueError):
+                    continue
+        else:
+            candidates.update(collect_coming_soon_placeholder_ids(session))
         for raw in status_changed_placeholder_ids or []:
             try:
                 candidates.add(int(raw))
@@ -1046,13 +1240,13 @@ def enqueue_art_refresh_for_calendar_coming_soon(
                 "enqueued": False,
                 "reason": "no_candidates",
                 "source": source,
-                "art_scope": "coming_soon_and_tv",
+                "art_scope": "calendar_targeted" if candidate_placeholder_ids is not None else "coming_soon",
             }
 
         def _progress(scanned: int, total: int, needed: int) -> None:
-            logger.info(
+            logger.debug(
                 f"Coming Soon art determine: scanned={scanned}/{total} needed={needed}",
-                extra={"emoji_type": "info"},
+                extra={"emoji_type": "debug"},
             )
             if callable(on_progress):
                 try:
@@ -1079,10 +1273,13 @@ def enqueue_art_refresh_for_calendar_coming_soon(
 
         # Determine with ``all`` so episode thumbs that just left Coming Soon
         # (status_changed) are not vetoed by the coming_soon_and_tv still gate.
+        # Require an attached enabled overlay recipe so unattached slots (e.g.
+        # released TV/episodes with no recipe) are not reported as needing rebake.
         needed = determine_art_refresh_ids(
             session,
             sorted(candidates),
             art_scope="all",
+            require_attached_recipe=True,
             on_progress=_progress,
         )
         if not needed:
@@ -1096,23 +1293,7 @@ def enqueue_art_refresh_for_calendar_coming_soon(
                 "candidates": len(candidates),
             }
 
-        # Calendar sync: enqueue onto a sibling art_refresh task run so Updating
-        # progress does not rewrite the finished calendar row. Full sync keeps
-        # art live merged into the parent pipeline task.
-        from services.task_run_phases import _task_run_key
-
-        parent_key = _task_run_key(int(task_run_id)) if task_run_id is not None else ""
-        use_sibling = parent_key in {"calendar_sync", "calendar_only"}
         art_task_run_id: int | None = int(task_run_id) if task_run_id is not None else None
-        reused_sibling = False
-        if use_sibling:
-            from services.task_run_phases import ensure_art_refresh_follow_up_task_run
-
-            art_task_run_id, reused_sibling = ensure_art_refresh_follow_up_task_run(
-                parent_task_run_id=int(task_run_id) if task_run_id is not None else None,
-                source=source,
-                trigger="follow_up",
-            )
 
         art_run_id = uuid.uuid4().hex
         batch_index_base = 0
@@ -1146,38 +1327,35 @@ def enqueue_art_refresh_for_calendar_coming_soon(
             ART_BACKFILL_RUN_ID_KEY: art_run_id,
             ART_BACKFILL_REFRESH_ON_COMPLETION_KEY: False,
             "batch_index_base": int(batch_index_base),
+            "job_priority": int(PRIORITY_INTERACTIVE),
         }
-        # Jump ahead of leftover calendar-linked art batches so sibling Updating moves.
-        if use_sibling:
-            extras["job_priority"] = PRIORITY_INTERACTIVE
         if art_task_run_id is not None:
             tid = int(art_task_run_id)
             extras[FULL_SYNC_TASK_RUN_ID_KEY] = tid
             extras[ART_BACKFILL_TASK_RUN_ID_KEY] = tid
-        out = enqueue_placeholder_art_refresh(
+        from services.placeholder_overlay_recipe import enqueue_placeholder_overlays_for_ids
+
+        out = enqueue_placeholder_overlays_for_ids(
             needed,
             session=session,
-            # When attaching to an existing sibling wave, merge into pending jobs
-            # so overlapping calendar runs do not stack duplicate queues.
-            merge_into_pending=bool(use_sibling and reused_sibling),
-            payload_extras=extras,
+            source=source,
             skip_determination=True,
+            payload_extras=extras,
+            merge_into_pending=False,
         )
-        new_batch_count = int(out.get("jobs_created") or 0)
-        new_queued_count = int(out.get("placeholder_count") or len(needed))
-        adopted: dict[str, Any] = {"adopted_jobs": 0, "adopted_placeholders": 0}
-        if use_sibling and art_task_run_id is not None and out.get("ok"):
-            adopted = adopt_orphaned_calendar_art_jobs(
-                art_task_run_id=int(art_task_run_id),
-                art_run_id=art_run_id,
-                session=session,
-                job_priority=PRIORITY_INTERACTIVE,
-            )
-        adopted_jobs = int(adopted.get("adopted_jobs") or 0)
-        adopted_placeholders = int(adopted.get("adopted_placeholders") or 0)
-        if art_task_run_id is not None and out.get("ok") and (
-            new_batch_count > 0 or new_queued_count > 0 or adopted_jobs > 0
-        ):
+        recipe_rows = out.get("recipes") if isinstance(out.get("recipes"), list) else []
+        new_batch_count = sum(int(r.get("jobs_created") or 0) for r in recipe_rows)
+        out["jobs_created"] = new_batch_count
+        bake_queue_count = sum(
+            int(r.get("placeholder_count") or 0)
+            for r in recipe_rows
+            if int(r.get("jobs_created") or 0) > 0
+        )
+        adopted_jobs = 0
+        adopted_placeholders = 0
+        if new_batch_count <= 0 and int(out.get("unmatched_count") or 0) > 0:
+            out.setdefault("reason", "no_attached_recipes")
+        if art_task_run_id is not None and out.get("ok") and new_batch_count > 0:
             try:
                 from services.task_live_progress import (
                     publish_art_refresh_live,
@@ -1197,7 +1375,7 @@ def enqueue_art_refresh_for_calendar_coming_soon(
                     note_art_backfill_jobs_enqueued(
                         int(art_task_run_id),
                         art_run_id=art_run_id,
-                        placeholder_count=new_queued_count + adopted_placeholders,
+                        placeholder_count=bake_queue_count + adopted_placeholders,
                         batch_count=new_batch_count + adopted_jobs,
                         source=source,
                     )
@@ -1205,10 +1383,11 @@ def enqueue_art_refresh_for_calendar_coming_soon(
                     begin_art_backfill_phase(
                         int(art_task_run_id),
                         art_run_id=art_run_id,
-                        placeholder_count=new_queued_count,
+                        placeholder_count=bake_queue_count,
                         batch_count=new_batch_count,
                         source=source,
                         determination_skipped=True,
+                        candidates_in_scope=len(candidates),
                     )
                     if adopted_jobs > 0 or adopted_placeholders > 0:
                         note_art_backfill_jobs_enqueued(
@@ -1233,9 +1412,18 @@ def enqueue_art_refresh_for_calendar_coming_soon(
         out["batch_count"] = new_batch_count
         out["adopted_jobs"] = adopted_jobs
         out["adopted_placeholders"] = adopted_placeholders
-        if art_task_run_id is not None:
-            out["art_refresh_task_run_id"] = int(art_task_run_id)
-            out["art_refresh_task_reused"] = bool(reused_sibling)
+        try:
+            from services.source_of_truth.real_art_reconciler import enqueue_real_art_calendar_series
+
+            series_with_files = [
+                int(r[0])
+                for r in session.query(Series.id)
+                .filter(Series.has_files == True, Series.is_deleted == False)  # noqa: E712
+                .all()
+            ]
+            out["real_art"] = enqueue_real_art_calendar_series(series_with_files)
+        except Exception as real_exc:
+            logger.debug(f"real art calendar follow-up skipped: {real_exc}", extra={"emoji_type": "debug"})
         return out
     finally:
         session.close()
@@ -1250,6 +1438,7 @@ def enqueue_placeholder_art_backfill_all(
     art_scope: str | None = None,
     skip_determination: bool = False,
     layout_art: dict[str, Any] | None = None,
+    recipe_attachments: list[Any] | None = None,
 ) -> dict:
     """Queue art refresh for active placeholders.
 
@@ -1283,6 +1472,10 @@ def enqueue_placeholder_art_backfill_all(
             effective_art_scope = art_scope_for_layout_filter(layout_filter)
         else:
             ids = collect_placeholder_ids_for_art_scope(session, scope)
+        if recipe_attachments and ids:
+            from services.placeholder_overlay_recipe import filter_placeholder_ids_for_recipe_attachments
+
+            ids = filter_placeholder_ids_for_recipe_attachments(session, ids, list(recipe_attachments))
         if not ids:
             return {
                 "ok": True,
@@ -1331,6 +1524,8 @@ def enqueue_placeholder_art_backfill_all(
                 "variants": list(layout_filter.get("variants") or []),
                 "reason": str(layout_filter.get("reason") or ""),
             }
+            if layout_filter.get("recipe_id") is not None:
+                extras["layout_art"]["recipe_id"] = int(layout_filter["recipe_id"])
         if task_run_id is not None:
             tid = int(task_run_id)
             extras[FULL_SYNC_TASK_RUN_ID_KEY] = tid
@@ -1523,7 +1718,7 @@ def _art_refresh_load_work_items(session, ids: list[int], *, art_scope: str) -> 
                 getattr(movie, "plex_id", None),
                 getattr(movie, "plex_dummy_id", None),
             )
-            items.append({"kind": "movie", "movie": movie, "path": path})
+            items.append({"kind": "movie", "movie": movie, "path": path, "placeholder": placeholder})
             continue
 
         series = None
@@ -1580,6 +1775,7 @@ def _art_refresh_load_work_items(session, ids: list[int], *, art_scope: str) -> 
                 "episode": episode if episode and bool(getattr(episode, "has_placeholder", False)) else None,
                 "path": path,
                 "series_folder": series_folder,
+                "placeholder": placeholder,
                 "write_episode_still": bool(
                     episode
                     and season
@@ -1591,6 +1787,12 @@ def _art_refresh_load_work_items(session, ids: list[int], *, art_scope: str) -> 
             }
         )
     return items
+
+
+def _placeholder_art_stamps_metadata_clock(payload: dict[str, Any]) -> bool:
+    """Calendar art updates Coming Soon labels only; do not reset N-day metadata clocks."""
+    src = str(payload.get("art_backfill_source") or "").strip().lower()
+    return not (src.startswith("calendar") or ":calendar" in src)
 
 
 def _art_refresh_release_handler_session(session) -> None:
@@ -1643,11 +1845,41 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
     from services.task_run_phases import accumulate_art_backfill_counts, empty_art_counts
 
     art_scope = str(payload.get("art_scope") or "all").strip().lower() or "all"
+    stamp_recheck_clock = _placeholder_art_stamps_metadata_clock(payload)
     layout_art = payload.get("layout_art") if isinstance(payload.get("layout_art"), dict) else None
+    recipe_token = None
+    bake_ctx_token = None
+    recipe_id: int | None = None
+    if isinstance(layout_art, dict) and layout_art.get("recipe_id") is not None:
+        try:
+            recipe_id = int(layout_art["recipe_id"])
+        except (TypeError, ValueError):
+            recipe_id = None
+    if recipe_id is not None:
+        from services.placeholder_overlay_recipe import reset_active_overlay_recipe_id, set_active_overlay_recipe_id
+
+        recipe_token = set_active_overlay_recipe_id(recipe_id)
+    from datetime import date as date_cls
+
+    from services.app_timezone import local_today
+    from services.art_determine_context import ArtDetermineContext, reset_bake_art_ctx, set_bake_art_ctx
+
+    bake_today = local_today()
+    if not isinstance(bake_today, date_cls):
+        bake_today = date_cls.today()
+    bake_ctx = ArtDetermineContext(today=bake_today)
+    if recipe_id is not None:
+        bake_ctx.bind_overlay_recipe(int(recipe_id))
+    bake_ctx_token = set_bake_art_ctx(bake_ctx)
     write_series_posters = layout_art_writes_series_posters(layout_art)
     write_episode_stills = layout_art_writes_episode_stills(layout_art)
     work_items = _art_refresh_load_work_items(session, ids, art_scope=art_scope)
     n_total = len(work_items)
+    logger.info(
+        f"Placeholder art bake started job_id={job_id_int} items={n_total} "
+        f"recipe_id={recipe_id if recipe_id is not None else '-'} art_scope={art_scope}",
+        extra={"emoji_type": "info"},
+    )
     # Capture job fields before close: expire_on_commit would break later job.payload access.
     job_ref = SimpleNamespace(id=job_id_int, payload=payload)
     # Detach loaded rows, then return the pool connection before HTTP/image I/O.
@@ -1662,8 +1894,13 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
     refresh_paths: set[str] = set()
     rewritten_movies: list = []
     rewritten_series: list = []
+    sidecar_refresh_movies: list = []
+    sidecar_refresh_series: list = []
+    api_deliver_movies: list[tuple] = []
+    api_deliver_series: list[tuple] = []
     processed_movies: set[int] = set()
     processed_series: set[int] = set()
+    series_season_only_bake: set[int] = set()
     loop_pos = [0]
     started = time.monotonic()
     stop_hb = threading.Event()
@@ -1683,6 +1920,7 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
             done=0,
             total=max(1, n_total),
             status="working",
+            recipe_id=recipe_id,
         )
 
     def _heartbeat():
@@ -1700,6 +1938,7 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
                     done=int(loop_pos[0]),
                     total=max(1, n_total),
                     status="working",
+                    recipe_id=recipe_id,
                 )
 
     hb_thread = None
@@ -1713,6 +1952,20 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
 
     from services.task_run_cancel import TaskRunCancelled, ensure_task_run_not_cancelled
     from services.worker import is_claim_revoked
+
+    def _profile_key_for_entity(*, media_kind: str, coming_soon: bool) -> str:
+        if recipe_id is not None:
+            try:
+                from services.overlay_recipes import get_recipe, recipe_profile_key
+
+                row = get_recipe(int(recipe_id))
+                if row is not None:
+                    return recipe_profile_key(row)
+            except Exception:
+                pass
+        from services.poster_layouts import pick_profile_key
+
+        return pick_profile_key(media_kind, coming_soon=coming_soon)
 
     cancelled = False
     try:
@@ -1732,13 +1985,39 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
                 if mid in processed_movies:
                     continue
                 processed_movies.add(mid)
-                result = ensure_movie_art(movie, path)
+                folder = os.path.dirname(os.path.abspath(path))
+                from services.placeholder_poster_art import _movie_or_episode_banner_state
+
+                _text, coming_soon, _cs = _movie_or_episode_banner_state(None, movie=movie)
+                if not coming_soon:
+                    from services.placeholder_art_delivery import strip_composited_sidecar_for_released
+
+                    strip_composited_sidecar_for_released(folder, media_kind="movie")
+                result = ensure_movie_art(
+                    movie,
+                    path,
+                    stamp_recheck_clock=stamp_recheck_clock,
+                )
+                pk = _profile_key_for_entity(media_kind="movie", coming_soon=bool(coming_soon))
+                api_deliver_movies.append(
+                    (movie, folder, bool(coming_soon), pk, item.get("placeholder"))
+                )
                 if result.wrote_any:
                     wrote += 1
+                    title = str(getattr(movie, "title", "") or "").strip() or os.path.basename(path)
+                    logger.debug(
+                        f'Placeholder art bake: movie "{title}" poster wrote path={path!r} '
+                        f"recipe_id={recipe_id if recipe_id is not None else '-'}",
+                        extra={"emoji_type": "debug"},
+                    )
                     rewritten_movies.append(movie)
                     for k, v in result.art_counts.items():
                         batch_counts[k] = int(batch_counts.get(k, 0)) + int(v)
-                    refresh_paths.add(os.path.dirname(os.path.abspath(path)))
+                    refresh_paths.add(folder)
+                from services.placeholder_art_delivery import sidecar_refresh_needed
+
+                if result.wrote_any and sidecar_refresh_needed(bool(coming_soon)):
+                    sidecar_refresh_movies.append(movie)
                 continue
 
             series = item.get("series")
@@ -1750,17 +2029,78 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
                 continue
 
             sid = int(series.id)
+            series_folder_abs = os.path.abspath(str(series_folder or "")) if series_folder else ""
+            from services.placeholder_poster_art import (
+                _series_or_season_banner_state,
+                ensure_season_art,
+                season_art_needs_refresh,
+                series_art_needs_refresh,
+                series_poster_only_art_needs_refresh,
+            )
+
+            _stext, coming_soon_tv, _slabel = _series_or_season_banner_state(
+                None, series=series, season=season
+            )
             if sid not in processed_series:
                 processed_series.add(sid)
-                if write_series_posters is not False:
-                    series_result = ensure_series_art(series, series_folder=series_folder)
-                    if series_result.wrote_any:
-                        wrote += 1
-                        rewritten_series.append(series)
-                        for k, v in series_result.art_counts.items():
-                            batch_counts[k] = int(batch_counts.get(k, 0)) + int(v)
-                        if series_folder:
-                            refresh_paths.add(os.path.abspath(str(series_folder)))
+                series_result = None
+                if write_series_posters is not False and series_folder_abs:
+                    if not coming_soon_tv:
+                        from services.placeholder_art_delivery import strip_composited_sidecar_for_released
+
+                        strip_composited_sidecar_for_released(series_folder_abs, media_kind="tv")
+                    series_needs = series_art_needs_refresh(series, series_folder=series_folder_abs)
+                    show_poster_needs = series_poster_only_art_needs_refresh(
+                        series, series_folder=series_folder_abs
+                    )
+                    overlay_due = bool(getattr(series, "overlay_recheck_due", False))
+                    if series_needs and (show_poster_needs or overlay_due):
+                        series_result = ensure_series_art(
+                            series,
+                            series_folder=series_folder,
+                            stamp_recheck_clock=stamp_recheck_clock,
+                        )
+                    elif series_needs:
+                        series_season_only_bake.add(sid)
+                    pk_tv = _profile_key_for_entity(media_kind="tv", coming_soon=bool(coming_soon_tv))
+                    api_deliver_series.append(
+                        (series, series_folder_abs, bool(coming_soon_tv), pk_tv, item.get("placeholder"))
+                    )
+                if series_result is not None and series_result.wrote_any:
+                    wrote += 1
+                    stitle = str(getattr(series, "title", "") or "").strip() or str(series_folder or "")
+                    logger.debug(
+                        f'Placeholder art bake: series "{stitle}" posters wrote folder={series_folder!r} '
+                        f"recipe_id={recipe_id if recipe_id is not None else '-'}",
+                        extra={"emoji_type": "debug"},
+                    )
+                    rewritten_series.append(series)
+                    for k, v in series_result.art_counts.items():
+                        batch_counts[k] = int(batch_counts.get(k, 0)) + int(v)
+                    if series_folder_abs:
+                        refresh_paths.add(series_folder_abs)
+                    from services.placeholder_art_delivery import sidecar_refresh_needed
+
+                    if sidecar_refresh_needed(bool(coming_soon_tv)):
+                        sidecar_refresh_series.append(series)
+
+            if (
+                season
+                and series_folder_abs
+                and sid in series_season_only_bake
+                and season_art_needs_refresh(season, series, series_folder_abs)
+            ):
+                season_only_result = ensure_season_art(
+                    season,
+                    series,
+                    series_folder_abs,
+                    stamp_recheck_clock=stamp_recheck_clock,
+                )
+                if season_only_result.wrote_any:
+                    wrote += 1
+                    for k, v in season_only_result.art_counts.items():
+                        batch_counts[k] = int(batch_counts.get(k, 0)) + int(v)
+                    refresh_paths.add(series_folder_abs)
 
             if not episode or not season or not path:
                 continue
@@ -1769,7 +2109,13 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
             if write_episode_stills is None and not item.get("write_episode_still"):
                 continue
 
-            still_result = ensure_episode_still_art(episode, season, series, path)
+            still_result = ensure_episode_still_art(
+                episode,
+                season,
+                series,
+                path,
+                stamp_recheck_clock=stamp_recheck_clock,
+            )
             if still_result.wrote_any:
                 wrote += 1
                 for k, v in still_result.art_counts.items():
@@ -1799,6 +2145,7 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
                 total=max(1, n_total),
                 status="failed",
                 reason="timed_out",
+                recipe_id=recipe_id,
             )
     except Exception:
         if idem_claim_committed and idem_key:
@@ -1818,6 +2165,28 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
         raise
     finally:
         stop_hb.set()
+        if recipe_token is not None:
+            from services.placeholder_overlay_recipe import reset_active_overlay_recipe_id
+
+            reset_active_overlay_recipe_id(recipe_token)
+        if bake_ctx_token is not None:
+            reset_bake_art_ctx(bake_ctx_token)
+
+    if work_items:
+        sync_folders = set(refresh_paths)
+        for item in work_items:
+            ph = item.get("placeholder")
+            p_raw = str(getattr(ph, "path", "") or "").strip() if ph is not None else ""
+            if p_raw:
+                f_dir = os.path.dirname(os.path.abspath(p_raw))
+                if f_dir:
+                    sync_folders.add(f_dir)
+            ser = item.get("series")
+            sf_raw = str(getattr(ser, "placeholder_folder", "") or "").strip() if ser is not None else ""
+            if sf_raw:
+                sync_folders.add(os.path.abspath(sf_raw))
+        if sync_folders:
+            _sync_baked_art_meta_cache(work_items, sync_folders)
 
     bulk_completion = bool(payload.get(ART_BACKFILL_REFRESH_ON_COMPLETION_KEY))
     run_id = str(payload.get(ART_BACKFILL_RUN_ID_KEY) or "").strip()
@@ -1841,6 +2210,7 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
                         "done": int(batch_done),
                         "total": int(batch_total),
                         "status": "done",
+                        "recipe_id": int(recipe_id) if recipe_id is not None else None,
                     }
                     if batch_index > 0
                     else None
@@ -1858,6 +2228,48 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
             "series_count": len(processed_series),
         }
 
+    if api_deliver_movies or api_deliver_series:
+        from services.placeholder_art_delivery import (
+            deliver_placeholder_movie_poster,
+            deliver_placeholder_series_poster,
+        )
+        from services.postgres.db import session_scope
+
+        for movie, folder, cs, pk, ph in api_deliver_movies:
+            try:
+                with session_scope() as deliver_session:
+                    deliver_placeholder_movie_poster(
+                        deliver_session,
+                        movie=movie,
+                        folder=folder,
+                        coming_soon=cs,
+                        profile_key=pk,
+                        recipe_id=recipe_id,
+                        placeholder=ph,
+                    )
+            except Exception as exc:
+                logger.debug(
+                    f"placeholder API movie delivery failed movie_id={getattr(movie, 'id', None)}: {exc}",
+                    extra={"emoji_type": "debug"},
+                )
+        for series, folder, cs, pk, ph in api_deliver_series:
+            try:
+                with session_scope() as deliver_session:
+                    deliver_placeholder_series_poster(
+                        deliver_session,
+                        series=series,
+                        series_folder=folder,
+                        coming_soon=cs,
+                        profile_key=pk,
+                        recipe_id=recipe_id,
+                        placeholder=ph,
+                    )
+            except Exception as exc:
+                logger.debug(
+                    f"placeholder API series delivery failed series_id={getattr(series, 'id', None)}: {exc}",
+                    extra={"emoji_type": "debug"},
+                )
+
     # Always path/item refresh rewritten art (#181). Bulk runs used to defer to a
     # force full-section metadata refresh on the last batch.
     if refresh_paths:
@@ -1872,16 +2284,16 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
         except Exception as exc:
             logger.warning(f"placeholder_art_refresh path refresh failed: {exc}", extra={"emoji_type": "warning"})
 
-    # Path scans do not update Plex posters; refresh rewritten titles at item level.
-    if rewritten_movies or rewritten_series:
+    # Plex Coming Soon: sidecar-only; item refresh so Plex picks up folder poster.jpg.
+    if sidecar_refresh_movies or sidecar_refresh_series:
         try:
             refresh_players_after_local_art_rewrite(
-                movies=rewritten_movies,
-                series_rows=rewritten_series,
+                movies=sidecar_refresh_movies,
+                series_rows=sidecar_refresh_series,
             )
         except Exception as exc:
             logger.warning(
-                f"placeholder_art_refresh player item refresh failed: {exc}",
+                f"placeholder_art_refresh sidecar player refresh failed: {exc}",
                 extra={"emoji_type": "warning"},
             )
 
@@ -1899,4 +2311,10 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
             except Exception:
                 pass
 
+    logger.info(
+        f"Placeholder art bake done job_id={job_id_int} scanned={n_total} wrote={wrote} "
+        f"movies={len(processed_movies)} series={len(processed_series)} "
+        f"recipe_id={recipe_id if recipe_id is not None else '-'}",
+        extra={"emoji_type": "info"},
+    )
     return {"ok": True, "wrote": wrote, "scanned": n_total, "series_count": len(processed_series)}

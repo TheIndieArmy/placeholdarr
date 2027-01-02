@@ -23,6 +23,7 @@ export type LivePhaseUnitBar = {
   done: number;
   total: number;
   status: "working" | "done" | "pending" | "skipped" | "failed";
+  metrics?: LiveDetailMetric[];
 };
 
 /** Persistent phase row (Determination / Updating); unlike batch bars, these stay visible. */
@@ -166,7 +167,7 @@ export function TaskLiveDetailSections(props: {
   const fg = glass ? "text-slate-100" : "text-slate-900";
   const sectionBorder = glass ? "border-[#424753]/45 bg-[#1a2028]/80" : "border-[#c5d0de] bg-white/70";
   const tileBorder = glass ? "border-[#424753]/40 bg-[#141a24]/90" : "border-[#c5d0de] bg-white/80";
-  const layout = props.metricsLayout ?? "cards";
+  const layout = props.metricsLayout ?? (compact ? "list" : "cards");
   if (!props.sections.length) return null;
   return (
     <div className={compact ? "space-y-2" : "space-y-2.5"}>
@@ -177,12 +178,15 @@ export function TaskLiveDetailSections(props: {
             <span className={`font-headline uppercase tracking-wider ${muted}`}>{section.status}</span>
           </div>
           {layout === "list" ? (
-            <ul className="space-y-1">
+            <ul className="min-w-0 space-y-1">
               {section.metrics.map((metric) => (
-                <li key={metric.label} className={`flex items-center justify-between gap-2 ${compact ? "text-[12px]" : "text-[13px]"}`}>
-                  <span className={muted}>{metric.label}</span>
-                  <span className={`tabular-nums ${fg}`}>{metric.value}</span>
-                </li>
+                <MetricRow
+                  key={metric.label}
+                  label={compact ? compactMetricLabel(metric.label) : metric.label}
+                  value={metric.value}
+                  muted={muted}
+                  fg={fg}
+                />
               ))}
             </ul>
           ) : (
@@ -220,6 +224,19 @@ function phaseBarPct(done: number, total: number, status: LivePhaseBar["status"]
   return Math.min(99, Math.floor((100 * done) / total));
 }
 
+/** Shorter labels for narrow sidebar rows (full labels still used as React keys). */
+function compactMetricLabel(label: string): string {
+  const key = label.trim().toLowerCase();
+  const shortcuts: Record<string, string> = {
+    "items updated": "Updated",
+    "needs update": "To update",
+    "no change": "Unchanged",
+    "no change needed": "Unchanged",
+    "needs refresh": "To refresh",
+  };
+  return shortcuts[key] ?? label;
+}
+
 /** Count card: two-line label slot, value always on the third line. */
 function MetricTile(props: {
   label: string;
@@ -246,6 +263,16 @@ function MetricTile(props: {
   );
 }
 
+/** Single-row metric for narrow sidebar (label left, value right). */
+function MetricRow(props: { label: string; value: string | number; muted: string; fg: string }) {
+  return (
+    <li className="flex min-w-0 items-baseline justify-between gap-2 text-[11px] leading-snug">
+      <span className={`min-w-0 ${props.muted}`}>{props.label}</span>
+      <span className={`shrink-0 text-right tabular-nums ${props.fg}`}>{props.value}</span>
+    </li>
+  );
+}
+
 function PhaseMetricTiles(props: {
   metrics: LiveDetailMetric[];
   density: Density;
@@ -256,14 +283,29 @@ function PhaseMetricTiles(props: {
   const fg = props.glass ? "text-slate-100" : "text-slate-900";
   const tileBorder = props.glass ? "border-[#424753]/40 bg-[#141a24]/90" : "border-[#c5d0de] bg-white/80";
   if (!props.metrics.length) return null;
+  if (compact) {
+    return (
+      <ul className="min-w-0 space-y-1">
+        {props.metrics.map((metric) => (
+          <MetricRow
+            key={metric.label}
+            label={compactMetricLabel(metric.label)}
+            value={metric.value}
+            muted={muted}
+            fg={fg}
+          />
+        ))}
+      </ul>
+    );
+  }
   return (
-    <div className={`grid items-stretch gap-2 ${compact ? "grid-cols-2" : "grid-cols-2 sm:grid-cols-3 lg:grid-cols-5"}`}>
+    <div className="grid items-stretch gap-2 grid-cols-2 sm:grid-cols-3 lg:grid-cols-5">
       {props.metrics.map((metric) => (
         <MetricTile
           key={metric.label}
           label={metric.label}
           value={metric.value}
-          compact={compact}
+          compact={false}
           muted={muted}
           fg={fg}
           tileBorder={tileBorder}
@@ -324,13 +366,20 @@ export function TaskLiveProgress(props: {
   const stage = String(props.model.stage || "").toLowerCase();
   const determining = stage === "determining";
   const phases = props.model.phases ?? [];
-  const updatingPhase = phases.find((phase) => phase.key === "updating");
-  const updatingLive = !updatingPhase || updatingPhase.status === "working";
-  // Batch bars are ephemeral while Updating is live; hide them once Updating is done/skipped
-  // (and for older payloads that still stored finished batches).
-  const units = updatingLive
-    ? [...props.model.activeUnits].sort((a, b) => a.index - b.index)
-    : [];
+  const batchHostPhase = phases.find((phase) =>
+    ["updating", "uploading"].includes(String(phase.key || "").toLowerCase()),
+  );
+  const batchHostLive =
+    !batchHostPhase ||
+    batchHostPhase.status === "working" ||
+    batchHostPhase.status === "pending";
+  const scanPhase = phases.find((phase) => phase.key === "scanning");
+  const scanWorking = scanPhase?.status === "working";
+  // Batch bars are ephemeral while upload/updating is live; hide once that phase finishes.
+  const units =
+    batchHostLive && !scanWorking
+      ? [...props.model.activeUnits].sort((a, b) => a.index - b.index)
+      : [];
   const details = props.showFullDetails ? props.model.detailSections ?? [] : [];
   const unitLabel = props.model.unitLabel || "batches";
   const hasPhases = phases.length > 0;
@@ -342,6 +391,11 @@ export function TaskLiveProgress(props: {
 
   const togglePhase = (key: string) => {
     setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const toggleUnit = (phaseKey: string, unitKey: string) => {
+    const composite = `${phaseKey}::${unitKey}`;
+    setExpandedKeys((prev) => ({ ...prev, [composite]: !prev[composite] }));
   };
 
   return (
@@ -423,7 +477,9 @@ export function TaskLiveProgress(props: {
                   />
                 </div>
                 {(phase.units?.length ?? 0) > 0 ? (
-                  <ul className={`ml-2 border-l pl-3 ${compact ? "space-y-1.5" : "space-y-2"} ${glass ? "border-[#424753]/40" : "border-[#c5d0de]"}`}>
+                  <ul
+                    className={`border-l ${compact ? "ml-1 space-y-1.5 pl-2" : "ml-2 space-y-2 pl-3"} ${glass ? "border-[#424753]/40" : "border-[#c5d0de]"}`}
+                  >
                     {phase.units!.map((unit) => {
                       const unitPct = phaseBarPct(unit.done, unit.total, unit.status);
                       const unitWorking = unit.status === "working";
@@ -440,6 +496,10 @@ export function TaskLiveProgress(props: {
                             : unitFailed
                               ? "stopped"
                               : null;
+                      const unitMetrics = unit.metrics ?? [];
+                      const unitCanExpand = unitMetrics.length > 0;
+                      const unitExpanded =
+                        unitCanExpand && Boolean(expandedKeys[`${phase.key}::${unit.key}`]);
                       const split = compact ? splitPhaseUnitLabel(unit.label) : null;
                       return (
                         <li key={unit.key} className="space-y-1 min-w-0">
@@ -460,6 +520,30 @@ export function TaskLiveProgress(props: {
                                 </span>
                               </div>
                             </div>
+                          ) : unitCanExpand ? (
+                            <button
+                              type="button"
+                              onClick={() => toggleUnit(phase.key, unit.key)}
+                              className={`flex w-full gap-x-2 gap-y-0.5 text-left ${compact ? "flex-col text-[10px]" : "items-center justify-between text-[11px]"}`}
+                              aria-expanded={unitExpanded}
+                            >
+                              <span
+                                className={`inline-flex min-w-0 items-center gap-1 font-headline uppercase tracking-wider ${unitWorking ? fg : muted}`}
+                              >
+                                <span className="material-symbols-outlined shrink-0 opacity-70" style={{ fontSize: 13 }}>
+                                  {unitExpanded ? "expand_less" : "expand_more"}
+                                </span>
+                                <span className="min-w-0 truncate">
+                                  {unit.label}
+                                  {unitNote ? (
+                                    <span className="ml-1.5 normal-case tracking-normal opacity-70">{unitNote}</span>
+                                  ) : null}
+                                </span>
+                              </span>
+                              <span className={`tabular-nums ${compact ? "self-end" : "shrink-0"} ${muted}`}>
+                                {phaseCountsLabel(unit)}
+                              </span>
+                            </button>
                           ) : (
                             <div
                               className={`flex gap-x-2 gap-y-0.5 ${compact ? "flex-col text-[10px]" : "items-center justify-between text-[11px]"}`}
@@ -483,13 +567,18 @@ export function TaskLiveProgress(props: {
                               style={{ width: `${unitPct}%` }}
                             />
                           </div>
+                          {unitExpanded ? (
+                            <div className={`rounded-lg border ${compact ? "p-1.5" : "p-2"} ${nestBorder}`}>
+                              <PhaseMetricTiles metrics={unitMetrics} density={density} glass={glass} />
+                            </div>
+                          ) : null}
                         </li>
                       );
                     })}
                   </ul>
                 ) : null}
                 {expanded ? (
-                  <div className={`rounded-lg border p-2.5 ${nestBorder}`}>
+                  <div className={`rounded-lg border ${compact ? "p-1.5" : "p-2.5"} ${nestBorder}`}>
                     <PhaseMetricTiles metrics={metrics} density={density} glass={glass} />
                   </div>
                 ) : null}

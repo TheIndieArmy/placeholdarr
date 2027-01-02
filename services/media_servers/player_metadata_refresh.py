@@ -10,7 +10,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from core.config import settings
 from core.logger import logger
@@ -30,6 +30,23 @@ from services.media_servers.plex_lookup import find_episode_by_series_tvdb, find
 from services.messages.context import build_projection_context
 from services.postgres.models import Episode, Movie, Placeholder, Season, Series
 from services.status_projection import project_summary, project_title
+
+
+def _jellyfin_coalesce_cached_dummy_id(entity: object) -> str:
+    """Placeholder-library Jellyfin item id only (#241 parity with Plex ``plex_dummy_id``)."""
+    return str(getattr(entity, "jellyfin_dummy_id", "") or "").strip()
+
+
+def _placeholder_library_parent_id(folder: str | None, server_type: str) -> str | None:
+    from services.library_destinations import placeholder_library_for_folder
+
+    text = str(folder or "").strip()
+    if not text:
+        return None
+    lib = placeholder_library_for_folder(text, server_type)
+    if lib is None:
+        return None
+    return str(lib).strip()
 
 
 def _plex_coalesce_cached_rating_key(entity: object) -> str:
@@ -122,8 +139,8 @@ def _pick_jellyfin_series_item_id(series: Series, items: list[dict[str, Any]]) -
     return None
 
 
-def _find_jellyfin_movie_item_id(movie: Movie) -> str | None:
-    cached = str(getattr(movie, "jellyfin_id", "") or "").strip()
+def _find_jellyfin_movie_item_id(movie: Movie, *, parent_id: str | None = None) -> str | None:
+    cached = _jellyfin_coalesce_cached_dummy_id(movie)
     if cached:
         cached_item = jellyfin_get_item_fields(cached, fields="ProviderIds,Name,ProductionYear")
         if isinstance(cached_item, dict) and _movie_provider_match(cached_item, movie):
@@ -156,6 +173,9 @@ def _find_jellyfin_movie_item_id(movie: Movie) -> str | None:
             "limit": 100,
             "hasTmdbId": "true",
         }
+        pid = str(parent_id or "").strip()
+        if pid:
+            query["parentId"] = pid
         if year:
             query["years"] = str(year)
         if term:
@@ -177,13 +197,20 @@ def _find_jellyfin_movie_item_id(movie: Movie) -> str | None:
     return None
 
 
-def _find_emby_movie_item_id(movie: Movie, placeholder: Placeholder) -> str | None:
-    cached_ph = str(getattr(placeholder, "emby_placeholder_id", "") or "").strip()
-    if cached_ph:
-        return cached_ph
+def _find_emby_movie_item_id(
+    movie: Movie,
+    placeholder: Placeholder | None = None,
+    *,
+    parent_id: str | None = None,
+) -> str | None:
+    if placeholder is not None:
+        cached_ph = str(getattr(placeholder, "emby_placeholder_id", "") or "").strip()
+        if cached_ph:
+            return cached_ph
     tmdb = int(getattr(movie, "tmdbid", 0) or 0)
     if not tmdb:
         return None
+    pid = str(parent_id or "").strip()
     for key in (
         f"Tmdb-{tmdb}",
         f"MovieDb-{tmdb}",
@@ -191,22 +218,23 @@ def _find_emby_movie_item_id(movie: Movie, placeholder: Placeholder) -> str | No
         f"tmdb.{tmdb}",
         f"MovieDb.{tmdb}",
     ):
-        items = emby_search_items(
-            {
-                "Recursive": "true",
-                "IncludeItemTypes": "Movie",
-                "AnyProviderIdEquals": key,
-                "Limit": 5,
-            }
-        )
+        params: dict[str, Any] = {
+            "Recursive": "true",
+            "IncludeItemTypes": "Movie",
+            "AnyProviderIdEquals": key,
+            "Limit": 5,
+        }
+        if pid:
+            params["ParentId"] = pid
+        items = emby_search_items(params)
         hit = _first_item_id(items)
         if hit:
             return hit
     return None
 
 
-def _find_jellyfin_series_item_id(series: Series) -> str | None:
-    cached = str(getattr(series, "jellyfin_id", "") or "").strip()
+def _find_jellyfin_series_item_id(series: Series, *, parent_id: str | None = None) -> str | None:
+    cached = _jellyfin_coalesce_cached_dummy_id(series)
     if cached:
         cached_item = jellyfin_get_item_fields(cached, fields="ProviderIds,Name")
         if isinstance(cached_item, dict) and _series_provider_match(cached_item, series):
@@ -233,6 +261,9 @@ def _find_jellyfin_series_item_id(series: Series) -> str | None:
             "limit": 100,
             "hasTvdbId": "true",
         }
+        pid = str(parent_id or "").strip()
+        if pid:
+            query["parentId"] = pid
         if year:
             query["years"] = str(year)
         if term:
@@ -254,27 +285,35 @@ def _find_jellyfin_series_item_id(series: Series) -> str | None:
     return None
 
 
-def _find_emby_series_item_id(series: Series) -> str | None:
+def _find_emby_series_item_id(series: Series, *, parent_id: str | None = None) -> str | None:
     # No persisted Emby series id on Series rows; resolve via TVDB like path-based flows.
     tvdb = int(getattr(series, "tvdbid", 0) or 0)
     if not tvdb:
         return None
+    pid = str(parent_id or "").strip()
     for key in (f"Tvdb-{tvdb}", f"tvdb-{tvdb}", f"Tvdb.{tvdb}", f"tvdb.{tvdb}"):
-        items = emby_search_items(
-            {
-                "Recursive": "true",
-                "IncludeItemTypes": "Series",
-                "AnyProviderIdEquals": key,
-                "Limit": 5,
-            }
-        )
+        params: dict[str, Any] = {
+            "Recursive": "true",
+            "IncludeItemTypes": "Series",
+            "AnyProviderIdEquals": key,
+            "Limit": 5,
+        }
+        if pid:
+            params["ParentId"] = pid
+        items = emby_search_items(params)
         hit = _first_item_id(items)
         if hit:
             return hit
     return None
 
 
-def _find_jellyfin_episode_item_id(series: Series, season: Season, episode: Episode) -> str | None:
+def _find_jellyfin_episode_item_id(
+    series: Series,
+    season: Season,
+    episode: Episode,
+    *,
+    scope: Literal["real", "placeholder"] = "placeholder",
+) -> str | None:
     cached = str(getattr(episode, "jellyfin_id", "") or "").strip()
     if cached:
         cached_item = jellyfin_get_item_fields(
@@ -293,7 +332,12 @@ def _find_jellyfin_episode_item_id(series: Series, season: Season, episode: Epis
             f"Jellyfin cached episode id mismatch episode_id={getattr(episode, 'id', None)} cached_item_id={cached}; re-resolving",
             extra={"emoji_type": "debug"},
         )
-    parent_series_id = _find_jellyfin_series_item_id(series)
+    jf_lib: str | None
+    if scope == "placeholder":
+        jf_lib = _placeholder_library_parent_id(getattr(series, "placeholder_folder", None), "jellyfin")
+    else:
+        jf_lib = None
+    parent_series_id = _find_jellyfin_series_item_id(series, parent_id=jf_lib)
     if not parent_series_id:
         return None
     items = jellyfin_search_items(
@@ -327,10 +371,18 @@ def _find_jellyfin_episode_item_id(series: Series, season: Season, episode: Epis
     return None
 
 
-def _find_emby_episode_item_id(series: Series, season: Season, episode: Episode, placeholder: Placeholder) -> str | None:
-    cached_ph = str(getattr(placeholder, "emby_placeholder_id", "") or "").strip()
-    if cached_ph:
-        return cached_ph
+def _find_emby_episode_item_id(
+    series: Series,
+    season: Season,
+    episode: Episode,
+    placeholder: Placeholder | None = None,
+    *,
+    scope: Literal["real", "placeholder"] = "placeholder",
+) -> str | None:
+    if placeholder is not None:
+        cached_ph = str(getattr(placeholder, "emby_placeholder_id", "") or "").strip()
+        if cached_ph:
+            return cached_ph
     etvdb = getattr(episode, "sonarr_episode_tvdbid", None)
     if etvdb is not None:
         try:
@@ -350,7 +402,12 @@ def _find_emby_episode_item_id(series: Series, season: Season, episode: Episode,
         except (TypeError, ValueError):
             pass
 
-    parent_series_id = _find_emby_series_item_id(series)
+    em_lib: str | None
+    if scope == "placeholder":
+        em_lib = _placeholder_library_parent_id(getattr(series, "placeholder_folder", None), "emby")
+    else:
+        em_lib = None
+    parent_series_id = _find_emby_series_item_id(series, parent_id=em_lib)
     if not parent_series_id:
         return None
     items = emby_search_items(
@@ -513,10 +570,13 @@ def _push_movie(
     )
 
     if getattr(settings, "jellyfin_enabled", False):
-        jf = _find_jellyfin_movie_item_id(movie)
+        jf_lib = _placeholder_library_parent_id(getattr(movie, "placeholder_folder", None), "jellyfin")
+        jf = _jellyfin_coalesce_cached_dummy_id(movie)
+        if not jf:
+            jf = _find_jellyfin_movie_item_id(movie, parent_id=jf_lib)
         if jf:
-            if str(getattr(movie, "jellyfin_id", "") or "").strip() != str(jf):
-                movie.jellyfin_id = str(jf)
+            if _jellyfin_coalesce_cached_dummy_id(movie) != str(jf):
+                movie.jellyfin_dummy_id = str(jf)
                 session.add(movie)
                 session.flush()
             jf_ok = update_jellyfin_item_text(jf, title=projected_title, overview=projected_summary)
@@ -545,7 +605,8 @@ def _push_movie(
         summary.jellyfin_disabled += 1
 
     if getattr(settings, "emby_enabled", False):
-        em = _find_emby_movie_item_id(movie, placeholder)
+        em_lib = _placeholder_library_parent_id(getattr(movie, "placeholder_folder", None), "emby")
+        em = _find_emby_movie_item_id(movie, placeholder, parent_id=em_lib)
         if em:
             em_ok = update_emby_item_text(em, title=projected_title, overview=projected_summary)
             _summary_mark(summary, "emby", em_ok)

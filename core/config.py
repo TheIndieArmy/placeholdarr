@@ -177,6 +177,10 @@ class Settings(BaseSettings):
     PLEX_TOKEN: Optional[str] = None
     PLEX_MOVIE_SECTION_ID: Optional[int] = None
     PLEX_TV_SECTION_ID: Optional[int] = None
+    JELLYFIN_MOVIE_LIBRARY_ID: Optional[str] = None
+    JELLYFIN_TV_LIBRARY_ID: Optional[str] = None
+    EMBY_MOVIE_LIBRARY_ID: Optional[str] = None
+    EMBY_TV_LIBRARY_ID: Optional[str] = None
     # Optional plex.tv account token for watchlist APIs (falls back to PLEX_TOKEN).
     PLEX_WATCHLIST_TOKEN: Optional[str] = None
     PLEX_OAUTH_CLIENT_ID: Optional[str] = None
@@ -268,6 +272,8 @@ class Settings(BaseSettings):
     FULL_SYNC_SCHEDULE: Optional[dict] = None
     LITE_SYNC_SCHEDULE: Optional[dict] = None
     COLLECTIONS_SYNC_SCHEDULE: Optional[dict] = None
+    OVERLAYS_SYNC_SCHEDULE: Optional[dict] = None
+    OVERLAY_METADATA_RECHECK_DAYS: int = 7
     CALENDAR_SYNC_SCHEDULE: Optional[dict] = None
     # Dashboard clock display for schedules / next-run (values still stored as HH:MM).
     UI_CLOCK_FORMAT: str = "12h"
@@ -279,6 +285,8 @@ class Settings(BaseSettings):
     TMDB_API_KEY: Optional[str] = None
     # Trakt API Client ID (public list access only; no OAuth/account linking).
     TRAKT_CLIENT_ID: Optional[str] = None
+    # OMDb API key for non-Arr real overlay ratings (IMDb, Rotten Tomatoes, Metacritic).
+    OMDB_API_KEY: Optional[str] = None
     # Optional outbound Tautulli API for Collections "most played" sources.
     TAUTULLI_URL: Optional[str] = None
     TAUTULLI_API_KEY: Optional[str] = None
@@ -427,7 +435,11 @@ class Settings(BaseSettings):
         os.getenv("PLACEHOLDER_POSTER_SERIES_NEW_EP_BANNER", "false").split("#")[0].strip().lower()
         in {"1", "true", "yes", "on"}
     )
-    # Preferred TMDB poster language (ISO 639-1). Requires ENABLE_PREFERRED_POSTER_LANGUAGE.
+    # Primary clean poster before overlays: arr | tmdb | player
+    POSTER_PRIMARY_SOURCE: str = (
+        os.getenv("POSTER_PRIMARY_SOURCE", "arr").split("#")[0].strip().lower() or "arr"
+    )
+    # Preferred TMDB poster language (ISO 639-1). Requires primary source tmdb.
     ENABLE_PREFERRED_POSTER_LANGUAGE: bool = (
         os.getenv("ENABLE_PREFERRED_POSTER_LANGUAGE", "false").split("#")[0].strip().lower()
         in {"1", "true", "yes", "on"}

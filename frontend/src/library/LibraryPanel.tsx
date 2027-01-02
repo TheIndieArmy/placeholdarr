@@ -65,6 +65,7 @@ function renderLibraryItems(
 }
 
 export function LibraryPanel(props: {
+  shelf: "movies" | "tv";
   shelfTitle: string;
   items: LibraryItem[];
   catalogTotal: number;
@@ -143,7 +144,7 @@ export function LibraryPanel(props: {
           themeMode={props.themeMode}
           sortKey={props.sortKey}
           sortOptions={props.sortOptions}
-          sortShelf={props.shelfTitle === "TV Library" ? "tv" : "movies"}
+          sortShelf={props.shelf}
           onSortChange={props.onSortChange}
         />
       </div>

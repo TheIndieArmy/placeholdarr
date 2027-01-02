@@ -168,6 +168,68 @@ def test_preview_lineup_tags_arr_and_pending(monkeypatch):
     assert out["lineup"][1]["title"] == "Will Add"
 
 
+def _patch_lineup(monkeypatch, candidates):
+    class _Row:
+        tmdb_id = 1
+        imdb_id = None
+        tvdb_id = None
+
+    monkeypatch.setattr("services.collections.engine._gather_source_candidates", lambda *a, **k: candidates)
+    monkeypatch.setattr("services.collections.engine._load_catalog_rows", lambda *a, **k: [_Row()])
+    monkeypatch.setattr(
+        "services.collections.engine._catalog_id_sets",
+        lambda rows, section_type: {"tmdb": {1}, "imdb": set(), "tvdb": set()},
+    )
+    monkeypatch.setattr("services.collections.engine._tmdb_genre_map", lambda *a, **k: {})
+    monkeypatch.setattr("services.collections.engine._candidate_poster_url", lambda c: None)
+    monkeypatch.setattr(
+        "services.collections.membership.classify_catalog_rows_for_preview",
+        lambda *a, **k: {"tmdb:1": "in_plex"},
+    )
+
+
+_LINEUP_DEF = {
+    "sources": [{"type": "tmdb", "subtype": "trending", "window": "week"}],
+    "filters": [],
+    "limit": 10,
+    "sort": "popularity",
+}
+
+
+def test_preview_lineup_reports_which_selected_libraries_hold_each_title(monkeypatch):
+    candidates = [
+        {"title": "In Arr", "year": 2020, "tmdb_id": 1},
+        {"title": "Will Add", "year": 2021, "tmdb_id": 2},
+    ]
+    _patch_lineup(monkeypatch, candidates)
+    from services.media_servers import plex_collections
+
+    def _mask(section_id, section_type, groups):
+        # Only the first title exists, and only in library 5.
+        return [section_id == 5 and group == ["tmdb:1"] for group in groups]
+
+    monkeypatch.setattr(plex_collections, "membership_mask", _mask)
+
+    out = auto_add.preview_lineup(_LINEUP_DEF, section_type="movie", section_ids=[5, 1])
+
+    assert out["lineup"][0]["in_libraries"] == [5]
+    assert out["lineup"][1]["in_libraries"] == []
+
+
+def test_preview_lineup_libraries_unknown_when_plex_unreadable(monkeypatch):
+    _patch_lineup(monkeypatch, [{"title": "In Arr", "year": 2020, "tmdb_id": 1}])
+    from services.media_servers import plex_collections
+
+    def _boom(*a, **k):
+        raise plex_collections.PlexCollectionsError("down")
+
+    monkeypatch.setattr(plex_collections, "membership_mask", _boom)
+
+    out = auto_add.preview_lineup(_LINEUP_DEF, section_type="movie", section_ids=[5])
+
+    assert out["lineup"][0]["in_libraries"] is None
+
+
 def test_preview_lineup_needs_max_items():
     out = auto_add.preview_lineup(
         {

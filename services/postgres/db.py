@@ -469,6 +469,22 @@ def init_db(engine=None, convert_ts: bool | None = None):
                         extra={'emoji_type': 'error'},
                     )
 
+                try:
+                    _migrate_overlay_library_attachment_slot(engine)
+                except Exception as ex:
+                    logger.error(
+                        f"Runtime overlay attachment slot migration failed: {ex}",
+                        extra={'emoji_type': 'error'},
+                    )
+
+                try:
+                    _migrate_real_media_art_state_string_widths(engine)
+                except Exception as ex:
+                    logger.error(
+                        f"Runtime real_media_art_state string width migration failed: {ex}",
+                        extra={'emoji_type': 'error'},
+                    )
+
                 # Optionally perform timestamp conversions if configured
                 try:
                     if os.getenv('CONVERT_TS') == '1':
@@ -782,6 +798,107 @@ def _ensure_job_notify_trigger(engine):
         f"server_major={server_major or 'unknown'})",
         extra={'emoji_type': 'success'},
     )
+
+
+def _migrate_real_media_art_state_string_widths(engine) -> None:
+    """Widen VARCHAR columns when an older DB schema is too narrow for current values."""
+    if engine.dialect.name != "postgresql":
+        return
+    inspector = inspect(engine)
+    if "real_media_art_state" not in inspector.get_table_names():
+        return
+    min_widths = {
+        "entity_type": 32,
+        "layout_hash": 32,
+        "desired_fingerprint": 64,
+        "uploaded_jpeg_sha256": 64,
+    }
+    try:
+        with engine.connect() as conn:
+            for col, need in min_widths.items():
+                row = conn.execute(
+                    text(
+                        """
+                        SELECT character_maximum_length
+                        FROM information_schema.columns
+                        WHERE table_schema = current_schema()
+                          AND table_name = 'real_media_art_state'
+                          AND column_name = :c
+                        """
+                    ),
+                    {"c": col},
+                ).fetchone()
+                if row is None or row[0] is None:
+                    continue
+                current = int(row[0])
+                if current >= need:
+                    continue
+                conn.execute(
+                    text(f'ALTER TABLE real_media_art_state ALTER COLUMN "{col}" TYPE VARCHAR({need})')
+                )
+                conn.commit()
+                logger.info(
+                    f"Widened real_media_art_state.{col} from VARCHAR({current}) to VARCHAR({need})",
+                    extra={"emoji_type": "success"},
+                )
+    except Exception as ex:
+        logger.warning(
+            f"real_media_art_state string width migration skipped or partial: {ex}",
+            extra={"emoji_type": "warning"},
+        )
+
+
+def _migrate_overlay_library_attachment_slot(engine) -> None:
+    """Drop legacy (server_type, section_id) uniqueness; allow one recipe per slot."""
+    inspector = inspect(engine)
+    if "overlay_library_attachment" not in inspector.get_table_names():
+        return
+
+    backfill = """
+        UPDATE overlay_library_attachment AS att
+        SET
+            lane = r.lane,
+            media_type = r.media_type,
+            variant = r.variant
+        FROM overlay_recipe AS r
+        WHERE r.id = att.recipe_id
+    """
+    try:
+        with engine.connect() as conn:
+            conn.execute(text(backfill.strip()))
+            conn.commit()
+    except Exception as ex:
+        logger.warning(
+            f"overlay attachment slot backfill skipped or partial: {ex}",
+            extra={"emoji_type": "warning"},
+        )
+
+    drop_legacy = "DROP INDEX IF EXISTS ux_overlay_library_attachment_server_section"
+    try:
+        with engine.connect() as conn:
+            conn.execute(text(drop_legacy))
+            conn.commit()
+            logger.info(
+                "Dropped legacy ux_overlay_library_attachment_server_section index (if present)",
+                extra={"emoji_type": "info"},
+            )
+    except Exception as ex:
+        logger.warning(f"Could not drop legacy overlay library index: {ex}", extra={"emoji_type": "warning"})
+
+    create_slot = (
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_overlay_library_attachment_slot "
+        "ON overlay_library_attachment (server_type, section_id, lane, media_type, variant)"
+    )
+    try:
+        with engine.connect() as conn:
+            conn = conn.execution_options(isolation_level="AUTOCOMMIT")
+            conn.execute(text(create_slot))
+            logger.info(
+                "Ensured ux_overlay_library_attachment_slot unique index",
+                extra={"emoji_type": "success"},
+            )
+    except Exception as ex:
+        logger.warning(f"Could not ensure overlay attachment slot index: {ex}", extra={"emoji_type": "warning"})
 
 
 def _migrate_instance_key_constraints(engine):

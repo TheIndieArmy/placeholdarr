@@ -10,6 +10,7 @@ import {
 } from "react";
 import { fetchJson, getCsrfToken } from "../api/client";
 import { FG_ON_ACCENT_TEXT_CLASS, accentFilledStyle } from "../brandAccentUi";
+import CopyRecipeLayoutModal from "./CopyRecipeLayoutModal";
 import {
   DATE_FORMAT_OPTIONS,
   LAYOUT_STAMPED_DATE_TOKENS,
@@ -18,7 +19,18 @@ import {
   normalizeDateFormat,
   type DateFormatOption,
 } from "../dateFormats";
+import {
+  EPISODE_FORMAT_OPTIONS,
+  LAYOUT_EPISODE_TOKENS,
+  LAYOUT_SEASON_TOKENS,
+  SEASON_FORMAT_OPTIONS,
+  formatEpisodeToken,
+  formatSeasonToken,
+  normalizeEpisodeFormat,
+  normalizeSeasonFormat,
+} from "../seasonEpisodeFormats";
 import { UI_SECTION_FRAME_CLASS } from "../uiSectionFrame";
+import FormatBadgePackPreviewModal from "./FormatBadgePackPreviewModal";
 import {
   buildLayoutExportPayload,
   downloadJsonFile,
@@ -69,6 +81,8 @@ export type PosterLayoutLabel = {
   size_scale?: number;
   /** Arted Rating logo placement: left / right / above / below / fill. */
   rating_art_layout?: "left" | "right" | "above" | "below" | "fill";
+  /** Override default doc pack when arted format badge. */
+  badge_pack?: string;
   /** Legacy single depth; prefer y_end - y_start. */
   thickness: number;
   /** Horizontal coverage start/end (0..1). */
@@ -113,7 +127,23 @@ export type PosterLayoutCatalog = {
   custom_text_max_length?: number;
   custom_date_tokens?: string[];
   custom_date_formats?: Array<{ id: string; label: string; example: string }>;
+  custom_season_formats?: Array<{ id: string; label: string; example: string }>;
+  custom_episode_formats?: Array<{ id: string; label: string; example: string }>;
   rating_art_layouts?: Array<"left" | "right" | "above" | "below" | "fill">;
+  format_badge_pack?: string;
+  format_arted_tokens?: string[];
+  format_badges?: {
+    default_pack_id: string;
+    packs: Array<{
+      id: string;
+      display_name: string;
+      source: string;
+      default?: boolean;
+      keys: Record<string, string[]>;
+    }>;
+    families: string[];
+    display_by_key: Record<string, string>;
+  };
   size_scale_min?: number;
   size_scale_max?: number;
   size_scale_presets?: Record<string, number>;
@@ -122,7 +152,7 @@ export type PosterLayoutCatalog = {
 const LABEL_SIZES: LabelSize[] = ["small", "medium", "large"];
 const SIZE_SCALE_PRESETS: Record<LabelSize, number> = { small: 0.85, medium: 1.1, large: 1.4 };
 const SIZE_SCALE_MIN = 0.5;
-const SIZE_SCALE_MAX = 2.0;
+const SIZE_SCALE_MAX = 4.0;
 /** Common angle presets (slider allows any degree). */
 const ROTATION_STEPS = [-135, -90, -45, 0, 45, 90, 135, 180] as const;
 
@@ -397,6 +427,10 @@ const POSTER_TEXT_TOKEN_META: Record<string, Omit<PosterTextTokenMeta, "name">> 
   Genres: { label: "Genres", group: "Media" },
   Runtime: { label: "Runtime", group: "Media" },
   Rating: { label: "Rating", group: "Media" },
+  Resolution: { label: "Resolution", group: "Media" },
+  HDR: { label: "HDR", group: "Media" },
+  Audio: { label: "Audio", group: "Media" },
+  Edition: { label: "Edition", group: "Media" },
   Sep: { label: "Separator", group: "Media" },
   TheatricalDate: { label: "Theatrical date", group: "Movie" },
   DigitalDate: { label: "Digital date", group: "Movie" },
@@ -404,9 +438,22 @@ const POSTER_TEXT_TOKEN_META: Record<string, Omit<PosterTextTokenMeta, "name">> 
   SeriesStatus: { label: "Series status", group: "TV" },
   SeriesPremiereDate: { label: "Series premiere date", group: "TV" },
   AirDate: { label: "Air date", group: "TV" },
+  Season: { label: "Season (Season N)", group: "TV" },
   SXXEYY: { label: "Season/Episode (SxxEyy)", group: "TV" },
 };
 const POSTER_TEXT_TOKEN_GROUP_ORDER = ["Media", "Movie", "TV"];
+
+const FORMAT_ARTED_TOKEN_SET = new Set(["Resolution", "HDR", "Audio", "Edition"]);
+const FORMAT_TOKEN_TO_FAMILY: Record<string, string> = {
+  Resolution: "resolution",
+  HDR: "hdr",
+  Audio: "audio",
+  Edition: "edition",
+};
+
+function isFormatArtedToken(token: string): boolean {
+  return FORMAT_ARTED_TOKEN_SET.has(token);
+}
 
 /** Fresh regex each call (global flag must not share ``lastIndex``). */
 function customDateTokenRe(): RegExp {
@@ -450,6 +497,12 @@ const VARIANT_TABS: Array<{ variant: Variant; label: string }> = [
   { variant: "coming_soon", label: "Coming Soon" },
 ];
 
+const TEAL_CALLOUT_PANEL_CLASS =
+  "rounded-lg border border-[color:color-mix(in_srgb,var(--brand-accent-3)_42%,transparent)] bg-[color:color-mix(in_srgb,var(--brand-surface-panel)_88%,var(--brand-accent-3)_12%)]";
+
+const TEAL_CALLOUT_CHIP_CLASS =
+  "inline-flex flex-wrap items-center rounded-lg border border-[color:color-mix(in_srgb,var(--brand-accent-3)_42%,transparent)] bg-[color:color-mix(in_srgb,var(--brand-surface-panel)_88%,var(--brand-accent-3)_12%)] px-3 py-1.5 text-[12px] font-headline uppercase tracking-wider";
+
 function mediaKindLabel(kind: MediaKind): string {
   if (kind === "tv") return "TV";
   if (kind === "episode") return "Episode";
@@ -458,6 +511,15 @@ function mediaKindLabel(kind: MediaKind): string {
 
 function variantLabel(variant: Variant): string {
   return variant === "coming_soon" ? "Coming Soon" : "Released";
+}
+
+function availabilityLabel(availability: Availability): string {
+  return availability === "real" ? "Real" : "Placeholder";
+}
+
+function activeProfileSummary(kind: MediaKind, availability: Availability, variant: Variant): string {
+  const timing = availability === "real" && variant === "coming_soon" ? "Released" : variantLabel(variant);
+  return `${mediaKindLabel(kind)} · ${availabilityLabel(availability)} · ${timing}`;
 }
 
 /** When each timing profile is used (shown under tabs + hover titles). */
@@ -506,6 +568,16 @@ function copyDestinations(kind: MediaKind, availability: Availability, variant: 
     }
   }
   return out;
+}
+
+/** Placeholder → Real Released (any media kind; incompatible labels dropped on paste). */
+function realReleasedCopyDestinations(): CopyDest[] {
+  return MEDIA_TABS.map((media) => ({
+    key: profileKey(media.kind, "real", "default"),
+    kind: media.kind,
+    variant: "default",
+    label: `Real · Released (${media.label})`,
+  }));
 }
 
 /** Quick-fill templates for Custom chips (recreate the old smart Coming Soon chip). */
@@ -568,6 +640,18 @@ const CUSTOM_TEXT_PRESETS: CustomTextPreset[] = [
     id: "sxxeyy",
     label: "Title and episode code",
     template: "{Title} {Sep} {SXXEYY}",
+    kinds: ["tv", "episode"],
+  },
+  {
+    id: "season-name",
+    label: "Title and season name",
+    template: "{Title} {Sep} {Season:name}",
+    kinds: ["tv", "episode"],
+  },
+  {
+    id: "season-short",
+    label: "Season code (S01)",
+    template: "{Season:short}",
     kinds: ["tv", "episode"],
   },
   {
@@ -870,6 +954,32 @@ function templateHasDateToken(template: string): boolean {
   return customDateTokenRe().test(String(template || ""));
 }
 
+function seasonTokenRe(): RegExp {
+  return /\{Season(?::([A-Za-z0-9_-]+))?\}/g;
+}
+
+function episodeTokenRe(): RegExp {
+  return /\{(SXXEYY|Episode)(?::([A-Za-z0-9_-]+))?\}/g;
+}
+
+function templateFormatPickerKind(template: string): "date" | "season" | "episode" | null {
+  const text = String(template || "");
+  if (customDateTokenRe().test(text)) return "date";
+  if (seasonTokenRe().test(text)) return "season";
+  if (episodeTokenRe().test(text)) return "episode";
+  return null;
+}
+
+function applySeasonFormatToTemplate(template: string, formatId: string): string {
+  const fmt = normalizeSeasonFormat(formatId);
+  return String(template || "").replace(seasonTokenRe(), "{Season:" + fmt + "}");
+}
+
+function applyEpisodeFormatToTemplate(template: string, formatId: string): string {
+  const fmt = normalizeEpisodeFormat(formatId);
+  return String(template || "").replace(episodeTokenRe(), (_m, name: string) => `{${name}:${fmt}}`);
+}
+
 /** Rewrite date tokens in a preset/template to include the chosen format id. */
 function applyDateFormatToTemplate(template: string, formatId: string): string {
   const fmt = normalizeDateFormat(formatId);
@@ -901,6 +1011,12 @@ function renderCustomChipText(template: string, tokenMap: Record<string, string>
       if (CUSTOM_DATE_TOKENS.has(name) || STATUS_AND_LAYOUT_DATE_TOKENS.has(name)) {
         return formatDateToken(raw, fmt);
       }
+      if (LAYOUT_SEASON_TOKENS.has(name)) {
+        return formatSeasonToken(tokenMap, fmt);
+      }
+      if (LAYOUT_EPISODE_TOKENS.has(name)) {
+        return formatEpisodeToken(tokenMap, fmt);
+      }
       return raw;
     },
   );
@@ -923,7 +1039,10 @@ function renderCustomChipText(template: string, tokenMap: Record<string, string>
     .trim();
 }
 
-type DateFormatPickerState = { mode: "preset"; preset: CustomTextPreset };
+type TokenFormatPickerState = {
+  mode: "date" | "season" | "episode";
+  preset: CustomTextPreset;
+};
 
 function PosterTextTokensModal(props: {
   open: boolean;
@@ -1663,9 +1782,24 @@ function EditorHeightLock(props: {
   );
 }
 
+export type RecipeStudioLayout = {
+  labels: PosterLayoutLabel[];
+  grayscale: boolean;
+};
+
 type Props = {
   accentHex: string;
   compact?: boolean;
+  /** Recipe Studio: lock to one profile; save updates the recipe only (no global apply modal). */
+  recipeStudio?: {
+    recipeId?: number;
+    recipeName?: string;
+    profileKey: string;
+    layoutJson: RecipeStudioLayout;
+    onSave: (layout: RecipeStudioLayout) => Promise<void>;
+  };
+  /** Layout JSON import/export lives on the Posters overlay list; hide in Studio. */
+  hidePortability?: boolean;
   /** Notify parent so the sticky preview can follow the active draft. */
   onPreviewChange?: (state: {
     profileKey: string;
@@ -1715,6 +1849,8 @@ type Props = {
   onPreviewArtControlsChange?: (node: ReactNode | null) => void;
   /** Mount Unsaved / Discard / Save on the Layout designer legend row. */
   onHeaderActionsChange?: (node: ReactNode | null) => void;
+  /** Notifies parent when draft differs from saved baseline (e.g. Studio leave guard). */
+  onDirtyChange?: (dirty: boolean) => void;
   /** Register a handler so the desk can drag-update label x/y (optional labelId). */
   onRegisterPlacementDrag?: (handler: ((x: number, y: number, labelId?: string) => void) | null) => void;
   /** Register a handler so the desk can select / clear a label. */
@@ -1779,8 +1915,9 @@ export default function PosterLayoutDesigner(props: Props) {
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   /** Single destination, or all other profiles for this availability. */
   const [copyConfirmTarget, setCopyConfirmTarget] = useState<CopyDest | "all" | null>(null);
+  const [recipeCopyModalOpen, setRecipeCopyModalOpen] = useState(false);
   const [importConfirmPayload, setImportConfirmPayload] = useState<LayoutSharePayload | null>(null);
-  const [dateFormatPicker, setDateFormatPicker] = useState<DateFormatPickerState | null>(null);
+  const [tokenFormatPicker, setTokenFormatPicker] = useState<TokenFormatPickerState | null>(null);
   const [textTokensOpen, setTextTokensOpen] = useState(false);
   const copyMenuRef = useRef<HTMLDivElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
@@ -1791,13 +1928,22 @@ export default function PosterLayoutDesigner(props: Props) {
   const [previewArtTokens, setPreviewArtTokens] = useState<Record<string, string> | null>(null);
   const [previewArtBusy, setPreviewArtBusy] = useState(false);
   const [previewArtError, setPreviewArtError] = useState<string | null>(null);
+  const [formatBadgePack, setFormatBadgePack] = useState("placeholdarr-rail");
+  const [packPreviewOpen, setPackPreviewOpen] = useState(false);
+  const [formatPreviewKeys, setFormatPreviewKeys] = useState<Record<string, string>>({});
 
   const activeKey = profileKey(kind, availability, variant);
+  const studioLocked = Boolean(props.recipeStudio);
+  const hidePortability = props.hidePortability ?? true;
+  const recipeSeededRef = useRef(false);
 
   const reload = useCallback(async () => {
     const data = await fetchJson<PosterLayoutCatalog>("/api/settings/poster-layouts");
     setCatalog(data);
     setDraft(cloneProfiles(data.profiles || {}));
+    setFormatBadgePack(
+      String(data.format_badge_pack || data.format_badges?.default_pack_id || "placeholdarr-rail"),
+    );
     setLoadError(null);
   }, []);
 
@@ -1810,6 +1956,29 @@ export default function PosterLayoutDesigner(props: Props) {
       cancelled = true;
     };
   }, [reload]);
+
+  useEffect(() => {
+    if (!props.recipeStudio || !draft || recipeSeededRef.current) return;
+    const parsed = parseLayoutProfileKey(props.recipeStudio.profileKey);
+    if (parsed) {
+      setKind(parsed.kind);
+      setAvailability(parsed.availability);
+      setVariant(parsed.variant);
+    }
+    const key = props.recipeStudio.profileKey;
+    const seededProf = cloneProfiles({
+      [key]: {
+        labels: props.recipeStudio.layoutJson.labels,
+        grayscale: props.recipeStudio.layoutJson.grayscale,
+      },
+    });
+    setDraft((prev) => (prev ? { ...prev, [key]: seededProf[key] } : prev));
+    recipeSeededRef.current = true;
+  }, [props.recipeStudio, draft]);
+
+  useEffect(() => {
+    recipeSeededRef.current = false;
+  }, [props.recipeStudio?.profileKey, props.recipeStudio?.layoutJson]);
 
   const labels = draft?.[activeKey]?.labels || [];
   const profileGrayscale = Boolean(draft?.[activeKey]?.grayscale);
@@ -1831,7 +2000,20 @@ export default function PosterLayoutDesigner(props: Props) {
 
   const sampleTokens = useMemo(() => {
     const catalogSampleTokens = catalog?.sample_tokens?.[activeKey] || {};
-    if (!previewArtTokens || Object.keys(previewArtTokens).length === 0) return catalogSampleTokens;
+    const applyFormatPackDemo = (base: Record<string, string>) => {
+      const out = { ...base, FormatBadgePack: formatBadgePack };
+      const displayByKey = catalog?.format_badges?.display_by_key || {};
+      for (const [token, key] of Object.entries(formatPreviewKeys)) {
+        if (!key) continue;
+        out[`${token}Key`] = key;
+        const label = displayByKey[key];
+        if (label) out[token] = label;
+      }
+      return out;
+    };
+    if (!previewArtTokens || Object.keys(previewArtTokens).length === 0) {
+      return applyFormatPackDemo(catalogSampleTokens);
+    }
     // Drop title-specific catalog demos when preview art is active. Rating sources with
     // no value for this title stay blank (bake shows —); they must not keep leftover demos.
     const structural = new Set(["FillRectangle", "PLACEHOLDER", "Badge", "Sep", "Custom"]);
@@ -1850,10 +2032,39 @@ export default function PosterLayoutDesigner(props: Props) {
     }
     if (!("Rating" in merged)) merged.Rating = "";
     if (!("RatingSource" in merged)) merged.RatingSource = "";
-    return merged;
-  }, [activeKey, catalog?.sample_tokens, previewArtTokens, ratingSourcesForKind]);
+    const formatDemoKeys = [
+      "Resolution",
+      "HDR",
+      "Audio",
+      "Edition",
+      "ResolutionKey",
+      "HDRKey",
+      "AudioKey",
+      "EditionKey",
+    ] as const;
+    for (const fk of formatDemoKeys) {
+      if (fk in catalogSampleTokens && !(fk in previewArtTokens)) {
+        merged[fk] = String(catalogSampleTokens[fk] ?? "");
+      }
+    }
+    return applyFormatPackDemo(merged);
+  }, [
+    activeKey,
+    catalog?.sample_tokens,
+    previewArtTokens,
+    ratingSourcesForKind,
+    formatBadgePack,
+    formatPreviewKeys,
+    catalog?.format_badges?.display_by_key,
+  ]);
 
   const whenUsed = variantWhenUsed(kind);
+
+  useEffect(() => {
+    if (availability === "real" && variant === "coming_soon") {
+      setVariant("default");
+    }
+  }, [availability, variant]);
   const copyDests = useMemo(
     () => copyDestinations(kind, availability, variant),
     [kind, availability, variant],
@@ -1884,9 +2095,19 @@ export default function PosterLayoutDesigner(props: Props) {
   }, [exportMenuOpen]);
 
   const dirty = useMemo(() => {
-    if (!catalog || !draft) return false;
+    if (!draft) return false;
+    if (props.recipeStudio) {
+      const key = props.recipeStudio.profileKey;
+      const cur = draft[key];
+      const baseline = {
+        labels: props.recipeStudio.layoutJson.labels,
+        grayscale: props.recipeStudio.layoutJson.grayscale,
+      };
+      return JSON.stringify(cur) !== JSON.stringify(baseline);
+    }
+    if (!catalog) return false;
     return JSON.stringify(draft) !== JSON.stringify(catalog.profiles);
-  }, [catalog, draft]);
+  }, [catalog, draft, props.recipeStudio]);
 
   useEffect(() => {
     const first = placeOptions.includes(placeToken) ? placeToken : placeOptions[0] || "Custom";
@@ -2160,12 +2381,26 @@ export default function PosterLayoutDesigner(props: Props) {
   }, [previewArtControls]);
 
   const discardUnsavedProfile = useCallback(() => {
+    if (props.recipeStudio && draft) {
+      const key = props.recipeStudio.profileKey;
+      const seededProf = cloneProfiles({
+        [key]: {
+          labels: props.recipeStudio.layoutJson.labels,
+          grayscale: props.recipeStudio.layoutJson.grayscale,
+        },
+      });
+      setDraft((prev) => (prev ? { ...prev, [key]: seededProf[key] } : prev));
+      setSelectedId(null);
+      setSaveError(null);
+      setSaveMsg("Discarded unsaved edits.");
+      return;
+    }
     if (!catalog) return;
     setDraft(cloneProfiles(catalog.profiles || {}));
     setSelectedId(null);
     setSaveError(null);
     setSaveMsg("Discarded unsaved edits. Layout restored to the last saved version.");
-  }, [catalog]);
+  }, [catalog, draft, props.recipeStudio]);
 
   const runPreviewBake = useCallback(async () => {
     if (!draft) return;
@@ -2225,7 +2460,9 @@ export default function PosterLayoutDesigner(props: Props) {
   const headerActions = useMemo(
     () => (
       <>
-        {dirty ? <span className="text-[12px] text-amber-200/90">Unsaved changes</span> : null}
+        {dirty ? (
+          <span className="text-[12px] font-semibold text-[color:var(--brand-accent-3)]">Unsaved changes</span>
+        ) : null}
         {saveMsg ? <span className="text-[12px] text-slate-400">{saveMsg}</span> : null}
         {saveError ? <span className="text-[12px] text-red-400">{saveError}</span> : null}
         <button
@@ -2249,11 +2486,11 @@ export default function PosterLayoutDesigner(props: Props) {
         <button
           type="button"
           disabled={!dirty || busy}
-          onClick={() => setApplyOpen(true)}
+          onClick={() => (studioLocked ? void persistRecipeStudio() : setApplyOpen(true))}
           className={`px-4 py-2 rounded-lg text-[13px] font-headline uppercase tracking-wider ${FG_ON_ACCENT_TEXT_CLASS} disabled:opacity-40`}
           style={accentFilledStyle(props.accentHex)}
         >
-          {busy ? "Saving…" : "Save layouts"}
+          {busy ? "Saving…" : studioLocked ? "Save design" : "Save layouts"}
         </button>
       </>
     ),
@@ -2267,6 +2504,7 @@ export default function PosterLayoutDesigner(props: Props) {
       runPreviewBake,
       saveError,
       saveMsg,
+      studioLocked,
     ],
   );
 
@@ -2275,6 +2513,10 @@ export default function PosterLayoutDesigner(props: Props) {
     return () => props.onHeaderActionsChange?.(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [headerActions]);
+
+  useEffect(() => {
+    props.onDirtyChange?.(dirty);
+  }, [dirty, props.onDirtyChange]);
 
   const selected = labels.find((l) => l.id === selectedId) || null;
 
@@ -2384,6 +2626,7 @@ export default function PosterLayoutDesigner(props: Props) {
       style: "chip",
       arted: placeToken === "Rating",
       rating_source: placeToken === "Rating" ? "imdb" : "auto",
+      badge_pack: "",
       custom_text: placeToken === "Custom" ? "{Title} {Sep} {Year}" : "",
     };
     updateActiveLabels([...labels, next]);
@@ -2462,6 +2705,27 @@ export default function PosterLayoutDesigner(props: Props) {
     if (selectedId === id) setSelectedId(null);
   }
 
+  async function persistRecipeStudio() {
+    if (!draft || !props.recipeStudio) return;
+    const key = props.recipeStudio.profileKey;
+    const profile = draft[key];
+    if (!profile) return;
+    setBusy(true);
+    setSaveError(null);
+    setSaveMsg(null);
+    try {
+      await props.recipeStudio.onSave({
+        labels: profile.labels,
+        grayscale: Boolean(profile.grayscale),
+      });
+      setSaveMsg("Recipe design saved.");
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function persist(scope: ApplyScope) {
     if (!draft) return;
     setBusy(true);
@@ -2476,12 +2740,14 @@ export default function PosterLayoutDesigner(props: Props) {
           body: JSON.stringify({
             version: catalog?.version,
             profiles: draft,
+            format_badge_pack: formatBadgePack,
             apply_scope: scope,
           }),
         },
       );
       setCatalog(data);
       setDraft(cloneProfiles(data.profiles || {}));
+      setFormatBadgePack(String(data.format_badge_pack || formatBadgePack));
       setApplyOpen(false);
       if (data.changed === false) setSaveMsg("No layout changes to apply.");
       else if (scope === "now") setSaveMsg("Saved. Art refresh queued for the library.");
@@ -2565,7 +2831,11 @@ export default function PosterLayoutDesigner(props: Props) {
       if (parsed) {
         setKind(parsed.kind);
         setAvailability(parsed.availability);
-        setVariant(parsed.variant);
+        setVariant(
+          parsed.availability === "real" && parsed.variant === "coming_soon"
+            ? "default"
+            : parsed.variant,
+        );
       }
     }
     setSelectedId(null);
@@ -2612,32 +2882,35 @@ export default function PosterLayoutDesigner(props: Props) {
     source: PosterLayoutProfile,
     destKey: string,
     destKind: MediaKind,
-  ): { profile: PosterLayoutProfile; dropped: number } {
+  ): { profile: PosterLayoutProfile; dropped: number; droppedNames: string[] } {
     const allowed = new Set(catalog?.allowed_tokens?.[destKey] || []);
     const destLandscape = destKind === "episode";
     const sourceLabels = source.labels || [];
-    const clonedLabels = sourceLabels
-      .filter((label) => {
-        const token = label.token === "Banner" ? FILL_RECTANGLE_TOKEN : label.token;
-        if (allowed.size === 0) return true;
-        return allowed.has(token);
-      })
-      .map((label) =>
-        normalizeLabelColors(
-          {
-            ...JSON.parse(JSON.stringify(label)),
-            id: newLabelId(),
-          } as PosterLayoutLabel,
-          destLandscape,
-          destKind,
-        ),
-      );
+    const tokenMeta = catalog?.tokens || [];
+    const droppedNames: string[] = [];
+    const keptSource = sourceLabels.filter((label) => {
+      const token = label.token === "Banner" ? FILL_RECTANGLE_TOKEN : label.token;
+      if (allowed.size === 0 || allowed.has(token)) return true;
+      droppedNames.push(labelElementName(label, tokenMeta));
+      return false;
+    });
+    const clonedLabels = keptSource.map((label) =>
+      normalizeLabelColors(
+        {
+          ...JSON.parse(JSON.stringify(label)),
+          id: newLabelId(),
+        } as PosterLayoutLabel,
+        destLandscape,
+        destKind,
+      ),
+    );
     return {
       profile: {
         labels: clonedLabels,
         grayscale: Boolean(source.grayscale),
       },
-      dropped: sourceLabels.length - clonedLabels.length,
+      dropped: droppedNames.length,
+      droppedNames,
     };
   }
 
@@ -2649,16 +2922,24 @@ export default function PosterLayoutDesigner(props: Props) {
       if (!prev) return prev;
       return { ...prev, [dest.key]: profile };
     });
-    setKind(dest.kind);
-    setVariant(dest.variant);
+    const parsed = parseLayoutProfileKey(dest.key);
+    if (parsed) {
+      setKind(parsed.kind);
+      setAvailability(parsed.availability);
+      setVariant(parsed.variant);
+    } else {
+      setKind(dest.kind);
+      setVariant(dest.variant);
+    }
     setSelectedId(null);
     setCopyMenuOpen(false);
     setCopyConfirmTarget(null);
     setSaveError(null);
+    const destLabel = dest.label || `${variantLabel(dest.variant)} (${mediaKindLabel(dest.kind)})`;
     setSaveMsg(
       dropped > 0
-        ? `Copied layout to ${mediaKindLabel(dest.kind)} · ${variantLabel(dest.variant)} (${dropped} incompatible label${dropped === 1 ? "" : "s"} dropped). Save to keep.`
-        : `Copied layout to ${mediaKindLabel(dest.kind)} · ${variantLabel(dest.variant)}. Save to keep.`,
+        ? `Copied layout to ${destLabel} (${dropped} incompatible label${dropped === 1 ? "" : "s"} dropped). Save to keep.`
+        : `Copied layout to ${destLabel}. Save to keep.`,
     );
   }
 
@@ -2712,18 +2993,34 @@ export default function PosterLayoutDesigner(props: Props) {
     if (copyConfirmTarget) applyCopyToDest(copyConfirmTarget);
   }
 
-  function applyDateFormatChoice(formatId: string) {
-    if (!dateFormatPicker || !selected) return;
+  function applyTokenFormatChoice(formatId: string) {
+    if (!tokenFormatPicker || !selected) return;
     const maxLen = catalog?.custom_text_max_length || CUSTOM_TEXT_MAX_LEN;
-    const fmt = normalizeDateFormat(formatId);
-    const next = applyDateFormatToTemplate(dateFormatPicker.preset.template, fmt).slice(0, maxLen);
-    patchSelected({ custom_text: next });
-    setDateFormatPicker(null);
+    let next = String(tokenFormatPicker.preset.template || "");
+    if (tokenFormatPicker.mode === "date") {
+      next = applyDateFormatToTemplate(next, normalizeDateFormat(formatId));
+    } else if (tokenFormatPicker.mode === "season") {
+      next = applySeasonFormatToTemplate(next, formatId);
+    } else {
+      next = applyEpisodeFormatToTemplate(next, formatId);
+    }
+    patchSelected({ custom_text: next.slice(0, maxLen) });
+    setTokenFormatPicker(null);
   }
 
   const dateFormatOptions: DateFormatOption[] = catalog?.custom_date_formats?.length
     ? catalog.custom_date_formats
     : DATE_FORMAT_OPTIONS;
+  const seasonFormatOptions =
+    catalog?.custom_season_formats?.length ? catalog.custom_season_formats : SEASON_FORMAT_OPTIONS;
+  const episodeFormatOptions =
+    catalog?.custom_episode_formats?.length ? catalog.custom_episode_formats : EPISODE_FORMAT_OPTIONS;
+  const tokenFormatOptions =
+    tokenFormatPicker?.mode === "season"
+      ? seasonFormatOptions
+      : tokenFormatPicker?.mode === "episode"
+        ? episodeFormatOptions
+        : dateFormatOptions;
   const dateTokenNames = catalog?.custom_date_tokens?.length
     ? new Set(catalog.custom_date_tokens)
     : CUSTOM_DATE_TOKENS;
@@ -2738,160 +3035,220 @@ export default function PosterLayoutDesigner(props: Props) {
   return (
     <div className="space-y-4 min-w-0 overflow-x-clip">
       <p className="ui-field-description leading-relaxed">
-        Design placeholder posters for Movie, TV, and Episode. Each has Released and Coming Soon layouts.
+        {studioLocked
+          ? "Edit this overlay layout only. Saving updates the overlay; use Run now from the Overlays list when you are ready to apply."
+          : "Design placeholder and real Plex overlays. Placeholders use Released and Coming Soon; Real libraries use Released only."}
       </p>
 
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          {MEDIA_TABS.map((tab) => (
-            <button
-              key={tab.kind}
-              type="button"
-              onClick={() => {
-                setKind(tab.kind);
-                setSelectedId(null);
-                setCopyMenuOpen(false);
-              }}
-              className={`px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border ${
-                kind === tab.kind ? "" : "border-[#424753]/40 text-slate-400 hover:text-slate-200"
-              }`}
-              style={
-                kind === tab.kind
-                  ? { borderColor: props.accentHex, color: props.accentHex, backgroundColor: `${props.accentHex}14` }
-                  : undefined
-              }
+      {!studioLocked && availability === "real" ? (
+        <div className="flex flex-wrap items-end gap-3">
+          <label className="block space-y-1 text-[12px] text-slate-400 min-w-[200px]">
+            <span>Default format badge pack</span>
+            <select
+              value={formatBadgePack}
+              onChange={(e) => setFormatBadgePack(e.target.value)}
+              className={SELECT_CLASS}
             >
-              {tab.label}
-            </button>
-          ))}
-          <span className="self-center text-slate-600 px-1">·</span>
-          {AVAILABILITY_TABS.map((tab) => {
-            const realSoon = tab.availability === "real";
-            const active = availability === tab.availability;
-            return (
+              {(catalog.format_badges?.packs || []).map((pack) => (
+                <option key={pack.id} value={pack.id} className="bg-[#0b111b] text-slate-100">
+                  {pack.display_name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            type="button"
+            onClick={() => setPackPreviewOpen(true)}
+            className="rounded-lg border border-[#424753]/55 px-3 py-2 text-[12px] text-slate-300 hover:text-white"
+          >
+            Preview pack
+          </button>
+        </div>
+      ) : null}
+
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        {studioLocked ? (
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
+            {props.recipeStudio?.recipeName ? (
+              <span className="text-[15px] font-semibold font-headline text-slate-100 truncate max-w-full">
+                {props.recipeStudio.recipeName}
+              </span>
+            ) : null}
+            <span className={`${TEAL_CALLOUT_CHIP_CLASS} text-[color:var(--brand-accent-3)]`}>
+              {activeProfileSummary(kind, availability, variant)}
+            </span>
+          </div>
+        ) : (
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {MEDIA_TABS.map((tab) => (
               <button
-                key={tab.availability}
+                key={tab.kind}
                 type="button"
-                disabled={realSoon}
-                title={
-                  realSoon
-                    ? "Coming soon: overlays for real posters"
-                    : undefined
-                }
                 onClick={() => {
-                  if (realSoon) return;
-                  setAvailability(tab.availability);
+                  setKind(tab.kind);
                   setSelectedId(null);
                   setCopyMenuOpen(false);
                 }}
                 className={`px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border ${
-                  realSoon
-                    ? "cursor-not-allowed border-[#424753]/25 text-slate-600 opacity-55"
-                    : active
-                      ? ""
-                      : "border-[#424753]/40 text-slate-400 hover:text-slate-200"
+                  kind === tab.kind ? "" : "border-[#424753]/40 text-slate-400 hover:text-slate-200"
                 }`}
                 style={
-                  !realSoon && active
+                  kind === tab.kind
                     ? { borderColor: props.accentHex, color: props.accentHex, backgroundColor: `${props.accentHex}14` }
                     : undefined
                 }
               >
                 {tab.label}
               </button>
-            );
-          })}
-          <span className="self-center text-slate-600 px-1">·</span>
-          {VARIANT_TABS.map((tab) => (
-            <button
-              key={tab.variant}
-              type="button"
-              title={tab.variant === "coming_soon" ? whenUsed.comingSoon : whenUsed.released}
-              onClick={() => {
-                setVariant(tab.variant);
-                setSelectedId(null);
-                setCopyMenuOpen(false);
-              }}
-              className={`px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border ${
-                variant === tab.variant ? "" : "border-[#424753]/40 text-slate-400 hover:text-slate-200"
-              }`}
-              style={
-                variant === tab.variant
-                  ? { borderColor: props.accentHex, color: props.accentHex, backgroundColor: `${props.accentHex}14` }
-                  : undefined
-              }
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-          <div className="relative" ref={exportMenuRef}>
-            <button
-              type="button"
-              disabled={busy || !draft}
-              title="Download layout JSON to share or back up"
-              onClick={() => {
-                setCopyMenuOpen(false);
-                setExportMenuOpen((open) => !open);
-              }}
-              className="px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border border-[#424753]/40 text-slate-400 hover:text-slate-200 disabled:opacity-40"
-            >
-              Export
-            </button>
-            {exportMenuOpen ? (
-              <div className="absolute right-0 top-full z-30 mt-1 min-w-[12rem] rounded-lg border border-[#424753]/40 bg-[#171c22] py-1 shadow-lg shadow-black/30">
+            ))}
+            <span className="self-center text-slate-600 px-1">·</span>
+            {AVAILABILITY_TABS.map((tab) => {
+              const active = availability === tab.availability;
+              return (
                 <button
+                  key={tab.availability}
                   type="button"
-                  onClick={() => exportLayouts("single")}
-                  className="block w-full px-3 py-1.5 text-left text-[13px] text-slate-300 hover:bg-white/5 hover:text-slate-100"
+                  onClick={() => {
+                    const nextAvailability = tab.availability;
+                    setAvailability(nextAvailability);
+                    if (nextAvailability === "real" && variant === "coming_soon") {
+                      setVariant("default");
+                    }
+                    setSelectedId(null);
+                    setCopyMenuOpen(false);
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border ${
+                    active ? "" : "border-[#424753]/40 text-slate-400 hover:text-slate-200"
+                  }`}
+                  style={
+                    active
+                      ? { borderColor: props.accentHex, color: props.accentHex, backgroundColor: `${props.accentHex}14` }
+                      : undefined
+                  }
                 >
-                  Current layout
+                  {tab.label}
                 </button>
+              );
+            })}
+            <span className="self-center text-slate-600 px-1">·</span>
+            {VARIANT_TABS.map((tab) => {
+              const comingSoonDisabled = availability === "real" && tab.variant === "coming_soon";
+              return (
                 <button
+                  key={tab.variant}
                   type="button"
-                  onClick={() => exportLayouts("all")}
-                  className="block w-full px-3 py-1.5 text-left text-[13px] text-slate-300 hover:bg-white/5 hover:text-slate-100"
+                  disabled={comingSoonDisabled}
+                  title={
+                    comingSoonDisabled
+                      ? "Real library overlays use Released only"
+                      : tab.variant === "coming_soon"
+                        ? whenUsed.comingSoon
+                        : whenUsed.released
+                  }
+                  onClick={() => {
+                    if (comingSoonDisabled) return;
+                    setVariant(tab.variant);
+                    setSelectedId(null);
+                    setCopyMenuOpen(false);
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border ${
+                    comingSoonDisabled
+                      ? "cursor-not-allowed border-[#424753]/25 text-slate-600 opacity-55"
+                      : variant === tab.variant
+                        ? ""
+                        : "border-[#424753]/40 text-slate-400 hover:text-slate-200"
+                  }`}
+                  style={
+                    !comingSoonDisabled && variant === tab.variant
+                      ? { borderColor: props.accentHex, color: props.accentHex, backgroundColor: `${props.accentHex}14` }
+                      : undefined
+                  }
                 >
-                  All layouts
+                  {tab.label}
                 </button>
-              </div>
-            ) : null}
+              );
+            })}
           </div>
-          <button
-            type="button"
-            disabled={busy || !draft}
-            title="Import a Placeholdarr layout JSON file"
-            onClick={() => {
-              setCopyMenuOpen(false);
-              setExportMenuOpen(false);
-              importFileRef.current?.click();
-            }}
-            className="px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border border-[#424753]/40 text-slate-400 hover:text-slate-200 disabled:opacity-40"
-          >
-            Import
-          </button>
-          <input
-            ref={importFileRef}
-            type="file"
-            accept="application/json,.json"
-            className="hidden"
-            onChange={(e) => void onImportFileSelected(e.target.files?.[0] || null)}
-          />
+        )}
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+          {!hidePortability ? (
+            <>
+              <div className="relative" ref={exportMenuRef}>
+                <button
+                  type="button"
+                  disabled={busy || !draft}
+                  title="Download layout JSON to share or back up"
+                  onClick={() => {
+                    setCopyMenuOpen(false);
+                    setExportMenuOpen((open) => !open);
+                  }}
+                  className="px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border border-[#424753]/40 text-slate-400 hover:text-slate-200 disabled:opacity-40"
+                >
+                  Export
+                </button>
+                {exportMenuOpen ? (
+                  <div className="absolute right-0 top-full z-30 mt-1 min-w-[12rem] rounded-lg border border-[#424753]/40 bg-[#171c22] py-1 shadow-lg shadow-black/30">
+                    <button
+                      type="button"
+                      onClick={() => exportLayouts("single")}
+                      className="block w-full px-3 py-1.5 text-left text-[13px] text-slate-300 hover:bg-white/5 hover:text-slate-100"
+                    >
+                      Current layout
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => exportLayouts("all")}
+                      className="block w-full px-3 py-1.5 text-left text-[13px] text-slate-300 hover:bg-white/5 hover:text-slate-100"
+                    >
+                      All layouts
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                disabled={busy || !draft}
+                title="Import a Placeholdarr layout JSON file"
+                onClick={() => {
+                  setCopyMenuOpen(false);
+                  setExportMenuOpen(false);
+                  importFileRef.current?.click();
+                }}
+                className="px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border border-[#424753]/40 text-slate-400 hover:text-slate-200 disabled:opacity-40"
+              >
+                Import
+              </button>
+              <input
+                ref={importFileRef}
+                type="file"
+                accept="application/json,.json"
+                className="hidden"
+                onChange={(e) => void onImportFileSelected(e.target.files?.[0] || null)}
+              />
+            </>
+          ) : null}
           <div className="relative" ref={copyMenuRef}>
             <button
               type="button"
-              disabled={busy || availability !== "placeholder"}
-              title="Copy this layout's labels and grayscale to another timing or media profile"
+              disabled={studioLocked ? busy || !draft : busy || availability !== "placeholder"}
+              title={
+                studioLocked
+                  ? "Copy this layout to another recipe or create a new recipe from it"
+                  : "Copy this layout's labels and grayscale to another timing or media profile"
+              }
               onClick={() => {
                 setExportMenuOpen(false);
-                setCopyMenuOpen((open) => !open);
+                if (studioLocked) {
+                  setRecipeCopyModalOpen(true);
+                } else {
+                  setCopyMenuOpen((open) => !open);
+                }
               }}
-              className="px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border border-[#424753]/40 text-slate-400 hover:text-slate-200 disabled:opacity-40"
+              className="px-3 py-1.5 rounded-lg text-[13px] font-headline uppercase tracking-wider border border-[#424753]/40 text-slate-300 hover:text-slate-100 hover:border-slate-400/60 disabled:opacity-40"
             >
               Copy layout to
             </button>
-            {copyMenuOpen ? (
+            {!studioLocked && copyMenuOpen ? (
               <div className="absolute right-0 top-full z-30 mt-1 min-w-[14rem] rounded-lg border border-[#424753]/40 bg-[#171c22] py-1 shadow-lg shadow-black/30">
                 <button
                   type="button"
@@ -2911,13 +3268,26 @@ export default function PosterLayoutDesigner(props: Props) {
                     {dest.label}
                   </button>
                 ))}
+                <div className="my-1 border-t border-[#424753]/30" />
+                {realReleasedCopyDestinations().map((dest) => (
+                  <button
+                    key={dest.key}
+                    type="button"
+                    onClick={() => requestCopyToDest(dest)}
+                    className="block w-full px-3 py-1.5 text-left text-[13px] text-slate-200 hover:bg-white/5 hover:text-slate-100"
+                  >
+                    {dest.label}
+                  </button>
+                ))}
               </div>
             ) : null}
           </div>
         </div>
       </div>
 
-      <p className="text-center text-[13px] leading-snug text-amber-200/90 -mt-1">{whenUsed.note}</p>
+      {availability === "placeholder" ? (
+        <p className="text-center text-[13px] leading-snug text-amber-200/90 -mt-1">{whenUsed.note}</p>
+      ) : null}
 
       <div className={`flex flex-col gap-4 min-w-0 ${props.compact ? "" : "xl:flex-row-reverse xl:items-start"}`}>
         <div className="w-full max-w-md shrink-0 space-y-3 xl:w-[17rem]">
@@ -3374,7 +3744,9 @@ export default function PosterLayoutDesigner(props: Props) {
                             <div className="text-[12px] text-slate-400">Presets</div>
                             <div className="flex flex-wrap gap-1.5">
                               {CUSTOM_TEXT_PRESETS.filter(
-                                (preset) => !preset.kinds || preset.kinds.includes(kind),
+                                (preset) =>
+                                  (!preset.kinds || preset.kinds.includes(kind)) &&
+                                  !(availability === "real" && preset.id === "smart-cs"),
                               ).map((preset) => {
                                 const active = presetMatchesCustomText(
                                   preset.template,
@@ -3386,8 +3758,9 @@ export default function PosterLayoutDesigner(props: Props) {
                                     type="button"
                                     title={preset.template}
                                     onClick={() => {
-                                      if (templateHasDateToken(preset.template)) {
-                                        setDateFormatPicker({ mode: "preset", preset });
+                                      const pickerKind = templateFormatPickerKind(preset.template);
+                                      if (pickerKind) {
+                                        setTokenFormatPicker({ mode: pickerKind, preset });
                                         return;
                                       }
                                       patchSelected({
@@ -3411,7 +3784,14 @@ export default function PosterLayoutDesigner(props: Props) {
                           </div>
                         </div>
                       ) : null}
-                      {(catalog?.arted_tokens || ["Rating"]).includes(selected.token) ? (
+                      {isFormatArtedToken(selected.token) && availability !== "real" ? (
+                        <p className="text-[12px] leading-snug text-amber-200/90">
+                          Format badges apply only to Real library overlays. Placeholder art has no
+                          file format metadata. Switch to the Real tab or remove this element.
+                        </p>
+                      ) : null}
+                      {selected.token === "Rating" ||
+                      (isFormatArtedToken(selected.token) && availability === "real") ? (
                         <div className="space-y-2">
                           <div className="text-[12px] text-slate-400">Chip look</div>
                           <div className="flex flex-wrap gap-2">
@@ -3426,20 +3806,24 @@ export default function PosterLayoutDesigner(props: Props) {
                                   type="button"
                                   onClick={() => {
                                     if (opt.id) {
-                                      const preferred =
-                                        selected.rating_source && selected.rating_source !== "auto"
-                                          ? selected.rating_source
-                                          : "imdb";
-                                      const source = ratingSourcesForKind.includes(preferred)
-                                        ? preferred
-                                        : ratingSourcesForKind[0] || "imdb";
-                                      patchSelected({
-                                        arted: true,
-                                        rating_source: source,
-                                        rating_art_layout: normalizeRatingArtLayout(
-                                          selected.rating_art_layout,
-                                        ),
-                                      });
+                                      if (selected.token === "Rating") {
+                                        const preferred =
+                                          selected.rating_source && selected.rating_source !== "auto"
+                                            ? selected.rating_source
+                                            : "imdb";
+                                        const source = ratingSourcesForKind.includes(preferred)
+                                          ? preferred
+                                          : ratingSourcesForKind[0] || "imdb";
+                                        patchSelected({
+                                          arted: true,
+                                          rating_source: source,
+                                          rating_art_layout: normalizeRatingArtLayout(
+                                            selected.rating_art_layout,
+                                          ),
+                                        });
+                                        return;
+                                      }
+                                      patchSelected({ arted: true });
                                       return;
                                     }
                                     patchSelected({ arted: false, rating_art_layout: "left" });
@@ -3455,48 +3839,116 @@ export default function PosterLayoutDesigner(props: Props) {
                               );
                             })}
                           </div>
-                          <label
-                            className={`block space-y-1 text-[12px] min-w-0 ${
-                              selected.arted
-                                ? "text-slate-400"
-                                : "pointer-events-none text-slate-600 opacity-40"
-                            }`}
-                            aria-hidden={!selected.arted}
-                          >
-                            <span>Rating source</span>
-                            <select
-                              value={
-                                selected.rating_source &&
-                                selected.rating_source !== "auto" &&
-                                ratingSourcesForKind.includes(selected.rating_source)
-                                  ? selected.rating_source
-                                  : ratingSourcesForKind[0] || "imdb"
-                              }
-                              disabled={!selected.arted}
-                              tabIndex={selected.arted ? undefined : -1}
-                              onChange={(e) => patchSelected({ rating_source: e.target.value })}
-                              className={SELECT_CLASS}
+                          {selected.token === "Rating" ? (
+                            <label
+                              className={`block space-y-1 text-[12px] min-w-0 ${
+                                selected.arted
+                                  ? "text-slate-400"
+                                  : "pointer-events-none text-slate-600 opacity-40"
+                              }`}
+                              aria-hidden={!selected.arted}
                             >
-                              {ratingSourcesForKind.map((source) => (
-                                <option key={source} value={source} className="bg-[#0b111b] text-slate-100">
-                                  {source === "rottentomatoes"
-                                    ? "Rotten Tomatoes"
-                                    : source === "tmdb"
-                                      ? "TMDB"
-                                      : source === "imdb"
-                                        ? "IMDb"
-                                        : source.charAt(0).toUpperCase() + source.slice(1)}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
+                              <span>Rating source</span>
+                              <select
+                                value={
+                                  selected.rating_source &&
+                                  selected.rating_source !== "auto" &&
+                                  ratingSourcesForKind.includes(selected.rating_source)
+                                    ? selected.rating_source
+                                    : ratingSourcesForKind[0] || "imdb"
+                                }
+                                disabled={!selected.arted}
+                                tabIndex={selected.arted ? undefined : -1}
+                                onChange={(e) => patchSelected({ rating_source: e.target.value })}
+                                className={SELECT_CLASS}
+                              >
+                                {ratingSourcesForKind.map((source) => (
+                                  <option key={source} value={source} className="bg-[#0b111b] text-slate-100">
+                                    {source === "rottentomatoes"
+                                      ? "Rotten Tomatoes"
+                                      : source === "tmdb"
+                                        ? "TMDB"
+                                        : source === "imdb"
+                                          ? "IMDb"
+                                          : source.charAt(0).toUpperCase() + source.slice(1)}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          ) : null}
+                          {isFormatArtedToken(selected.token) && availability === "real" ? (
+                            <div className="space-y-2">
+                              {selected.arted ? (
+                              <label className="block space-y-1 text-[12px] text-slate-400 min-w-0">
+                                <span>Badge pack</span>
+                                <select
+                                  value={selected.badge_pack || formatBadgePack}
+                                  onChange={(e) =>
+                                    patchSelected({
+                                      badge_pack: e.target.value === formatBadgePack ? "" : e.target.value,
+                                    })
+                                  }
+                                  className={SELECT_CLASS}
+                                >
+                                  {(catalog?.format_badges?.packs || []).map((pack) => (
+                                    <option key={pack.id} value={pack.id} className="bg-[#0b111b] text-slate-100">
+                                      {pack.display_name}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                              ) : null}
+                              <label className="block space-y-1 text-[12px] text-slate-400 min-w-0">
+                                <span>{selected.arted ? "Preview icon" : "Preview value"}</span>
+                                <select
+                                  value={
+                                    formatPreviewKeys[selected.token] ||
+                                    sampleTokens[`${selected.token}Key`] ||
+                                    ""
+                                  }
+                                  onChange={(e) =>
+                                    setFormatPreviewKeys((prev) => ({
+                                      ...prev,
+                                      [selected.token]: e.target.value,
+                                    }))
+                                  }
+                                  className={SELECT_CLASS}
+                                >
+                                  {(
+                                    catalog?.format_badges?.packs?.find(
+                                      (p) => p.id === (selected.badge_pack || formatBadgePack),
+                                    )?.keys?.[FORMAT_TOKEN_TO_FAMILY[selected.token] || ""] || []
+                                  ).map((key) => (
+                                    <option key={key} value={key} className="bg-[#0b111b] text-slate-100">
+                                      {catalog?.format_badges?.display_by_key?.[key] || key}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                              {selected.arted ? (
+                                <label className="block space-y-1 text-[12px] text-slate-400">
+                                  <span>Logo opacity ({Math.round((selected.logo_opacity ?? 1) * 100)}%)</span>
+                                  <input
+                                    type="range"
+                                    min={0}
+                                    max={100}
+                                    value={Math.round((selected.logo_opacity ?? 1) * 100)}
+                                    onChange={(e) =>
+                                      patchSelected({ logo_opacity: Number(e.target.value) / 100 })
+                                    }
+                                    className="w-full accent-[var(--brand-accent)]"
+                                  />
+                                </label>
+                              ) : null}
+                            </div>
+                          ) : null}
                           <div
                             className={`space-y-2 ${
-                              selected.arted
+                              selected.arted && selected.token === "Rating"
                                 ? ""
-                                : "pointer-events-none opacity-40"
+                                : "pointer-events-none opacity-40 hidden"
                             }`}
-                            aria-hidden={!selected.arted}
+                            aria-hidden={!selected.arted || selected.token !== "Rating"}
                           >
                             <div className="text-[12px] text-slate-400">Logo placement</div>
                             <div className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-end sm:gap-4">
@@ -3544,7 +3996,8 @@ export default function PosterLayoutDesigner(props: Props) {
                           </div>
                         </div>
                       ) : null}
-                      {selected.token !== "Badge" ? (
+                      {selected.token !== "Badge" &&
+                      !(isFormatArtedToken(selected.token) && selected.arted) ? (
                         <div className="flex min-w-0 flex-col gap-3">
                           <div className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-end sm:gap-4">
                             <div className="min-w-0 shrink-0">
@@ -3649,17 +4102,37 @@ export default function PosterLayoutDesigner(props: Props) {
               )}
             </div>
           </div>
-          <div className="shrink-0 rounded-lg border border-yellow-500/40 bg-yellow-500/10 px-3 py-2 text-[12px] leading-snug text-yellow-100/95">
-            <p className="mb-0.5 font-headline text-[10px] font-semibold uppercase tracking-wider text-yellow-200/90">
+          <div className={`shrink-0 px-3 py-2 text-[12px] leading-snug ${TEAL_CALLOUT_PANEL_CLASS}`}>
+            <p className="mb-0.5 font-headline text-[10px] font-semibold uppercase tracking-wider text-[color:var(--brand-accent-3)]">
               Plex tip
             </p>
-            <p>
+            <p className="ui-field-description-compact text-[12px]">
               On Plex, the top-right watched checkbox (movies and TV) and TV unwatched episode count can cover
               badges and labels. Consider avoiding this area.
             </p>
           </div>
         </div>
       </div>
+
+      {studioLocked && draft ? (
+        <CopyRecipeLayoutModal
+          open={recipeCopyModalOpen}
+          onClose={() => setRecipeCopyModalOpen(false)}
+          accentHex={props.accentHex}
+          currentRecipeId={props.recipeStudio?.recipeId}
+          currentRecipeName={props.recipeStudio?.recipeName}
+          sourceLabelCount={(draft[activeKey]?.labels || []).length}
+          evaluateCopy={(destProfileKey, destKind) => {
+            const source = draft[activeKey] || { labels: [], grayscale: false };
+            const { profile, droppedNames } = buildCopiedProfile(source, destProfileKey, destKind as MediaKind);
+            return { profile, droppedNames };
+          }}
+          onCopied={(message) => {
+            setSaveError(null);
+            setSaveMsg(message);
+          }}
+        />
+      ) : null}
 
       {copyConfirmTarget ? (
         <div
@@ -3784,28 +4257,48 @@ export default function PosterLayoutDesigner(props: Props) {
         />
       ) : null}
 
-      {dateFormatPicker ? (
+      <FormatBadgePackPreviewModal
+        open={packPreviewOpen}
+        packId={formatBadgePack}
+        catalog={catalog}
+        onClose={() => setPackPreviewOpen(false)}
+      />
+
+      {tokenFormatPicker ? (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm px-4"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setDateFormatPicker(null);
+            if (e.target === e.currentTarget) setTokenFormatPicker(null);
           }}
         >
           <div className="w-full max-w-md rounded-2xl border border-[#424753]/40 bg-[#171c22] overflow-hidden">
             <div className="px-5 py-4 border-b border-[#424753]/30">
-              <h3 className="text-[18px] font-bold text-white font-headline">Date format</h3>
+              <h3 className="text-[18px] font-bold text-white font-headline">
+                {tokenFormatPicker.mode === "date"
+                  ? "Date format"
+                  : tokenFormatPicker.mode === "season"
+                    ? "Season format"
+                    : "Episode format"}
+              </h3>
               <p className="ui-field-description mt-1">
-                Choose how dates appear in the &quot;{dateFormatPicker.preset.label}&quot; preset. The token is
+                Choose how the token appears in the &quot;{tokenFormatPicker.preset.label}&quot; preset. The token is
                 written with your choice (for example{" "}
-                <span className="font-mono text-slate-300">{"{TheatricalDate:short}"}</span>).
+                <span className="font-mono text-slate-300">
+                  {tokenFormatPicker.mode === "date"
+                    ? "{TheatricalDate:short}"
+                    : tokenFormatPicker.mode === "season"
+                      ? "{Season:name}"
+                      : "{SXXEYY:short}"}
+                </span>
+                ).
               </p>
             </div>
             <div className="px-5 py-4 space-y-2">
-              {dateFormatOptions.map((opt) => (
+              {tokenFormatOptions.map((opt) => (
                 <button
                   key={opt.id}
                   type="button"
-                  onClick={() => applyDateFormatChoice(opt.id)}
+                  onClick={() => applyTokenFormatChoice(opt.id)}
                   className="flex w-full items-center justify-between gap-3 rounded-lg border border-[#424753]/55 px-3 py-2.5 text-left hover:border-[#424753] hover:bg-white/[0.03]"
                 >
                   <span className="text-[13px] font-headline uppercase tracking-wider text-slate-200">
@@ -3818,7 +4311,7 @@ export default function PosterLayoutDesigner(props: Props) {
             <div className="px-5 py-3 border-t border-[#424753]/30 flex justify-end">
               <button
                 type="button"
-                onClick={() => setDateFormatPicker(null)}
+                onClick={() => setTokenFormatPicker(null)}
                 className="text-[14px] font-headline uppercase tracking-wider text-slate-400 hover:text-slate-200"
               >
                 Cancel
@@ -3853,15 +4346,15 @@ export default function PosterLayoutDesigner(props: Props) {
                 <p className="text-[13px] text-red-400">{bakeReviewError}</p>
               ) : null}
               {bakeReviewUrl ? (
-                <div className="flex flex-col items-center justify-center gap-5 sm:flex-row sm:items-end sm:justify-center sm:gap-5">
-                  <div className="flex shrink-0 flex-col items-center gap-2">
+                <div className="flex flex-col items-center justify-center gap-5 sm:flex-row sm:flex-wrap sm:items-end sm:justify-center sm:gap-5">
+                  <div className="flex flex-col items-center gap-2 min-w-0">
                     <img
                       src={bakeReviewUrl}
                       alt="Preview bake large"
-                      className={`h-auto max-h-[70vh] w-auto rounded-lg border border-[#424753]/40 ${
+                      className={`h-auto max-h-[70vh] rounded-lg border border-[#424753]/40 ${
                         kind === "episode"
-                          ? "max-w-[min(100%,32rem)] aspect-video object-contain"
-                          : "max-w-[min(100%,28rem)] aspect-[2/3] object-contain"
+                          ? "w-full max-w-[28rem] aspect-video object-contain"
+                          : "w-auto max-w-[min(100%,28rem)] aspect-[2/3] object-contain"
                       }`}
                     />
                     <span className="text-[11px] font-headline uppercase tracking-wider text-slate-500">

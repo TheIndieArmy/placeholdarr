@@ -1,8 +1,6 @@
-"""Calendar Coming Soon art enqueues onto a sibling art_refresh task run."""
+"""Calendar Coming Soon art enqueues inline on the parent sync task run."""
 
 from __future__ import annotations
-
-from types import SimpleNamespace
 
 import pytest
 
@@ -13,6 +11,17 @@ class _StubSession:
     def close(self):
         return None
 
+    def query(self, *_args, **_kwargs):
+        return _EmptyQuery()
+
+
+class _EmptyQuery:
+    def filter(self, *_args, **_kwargs):
+        return self
+
+    def all(self):
+        return []
+
 
 @pytest.fixture
 def stub_session(monkeypatch):
@@ -21,31 +30,16 @@ def stub_session(monkeypatch):
     return sess
 
 
-def test_calendar_enqueue_spawns_sibling_and_links_jobs(stub_session, monkeypatch):
-    monkeypatch.setattr(
-        reconciler,
-        "collect_placeholder_ids_for_art_scope",
-        lambda _session, _scope: [11, 22, 33],
-    )
+def test_calendar_enqueue_uses_targeted_candidates_without_rescoping(stub_session, monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise AssertionError("must not re-scope when candidate_placeholder_ids is supplied")
+
+    monkeypatch.setattr(reconciler, "collect_placeholder_ids_for_art_scope", boom)
+    monkeypatch.setattr(reconciler, "collect_coming_soon_placeholder_ids", boom)
     monkeypatch.setattr(
         reconciler,
         "determine_art_refresh_ids",
-        lambda *_args, **_kwargs: [11, 22],
-    )
-    monkeypatch.setattr(
-        "services.task_run_phases._task_run_key",
-        lambda tid: "calendar_sync" if int(tid) == 100 else "art_refresh",
-    )
-
-    ensure_calls: list[dict] = []
-
-    def fake_ensure(**kwargs):
-        ensure_calls.append(dict(kwargs))
-        return 501, False
-
-    monkeypatch.setattr(
-        "services.task_run_phases.ensure_art_refresh_follow_up_task_run",
-        fake_ensure,
+        lambda _s, ids, **_kwargs: [11, 22] if sorted(ids) == [11, 22, 33] else [],
     )
     monkeypatch.setattr("services.task_run_phases._load_summary", lambda _tid: {})
 
@@ -67,58 +61,130 @@ def test_calendar_enqueue_spawns_sibling_and_links_jobs(stub_session, monkeypatc
         lambda tid, **_kwargs: publish_calls.append(int(tid)) or None,
     )
 
-    def fake_enqueue(ids, *, session=None, merge_into_pending=False, payload_extras=None, skip_determination=False):
+    def fake_enqueue_overlays(
+        ids,
+        *,
+        session=None,
+        source="",
+        skip_determination=False,
+        payload_extras=None,
+        merge_into_pending=True,
+    ):
         enqueue_payloads.append(
             {
                 "ids": list(ids),
+                "source": source,
                 "merge_into_pending": bool(merge_into_pending),
                 "payload_extras": dict(payload_extras or {}),
                 "skip_determination": bool(skip_determination),
             }
         )
-        return {"ok": True, "jobs_created": 1, "placeholder_count": len(ids)}
+        return {
+            "ok": True,
+            "enqueued": True,
+            "placeholder_count": len(ids),
+            "unmatched_count": 0,
+            "recipes": [{"recipe_id": 14, "ok": True, "jobs_created": 1, "placeholder_count": len(ids)}],
+        }
 
-    monkeypatch.setattr(reconciler, "enqueue_placeholder_art_refresh", fake_enqueue)
+    monkeypatch.setattr(
+        "services.placeholder_overlay_recipe.enqueue_placeholder_overlays_for_ids",
+        fake_enqueue_overlays,
+    )
 
     out = reconciler.enqueue_art_refresh_for_calendar_coming_soon(
+        candidate_placeholder_ids=[11, 22],
+        status_changed_placeholder_ids=[33],
         source="calendar_sync:manual",
         task_run_id=100,
     )
 
     assert out.get("enqueued") is True
-    assert out.get("art_refresh_task_run_id") == 501
-    assert out.get("art_refresh_task_reused") is False
-    assert ensure_calls and ensure_calls[0]["parent_task_run_id"] == 100
+    assert out.get("candidates") == 3
     assert enqueue_payloads
     extras = enqueue_payloads[0]["payload_extras"]
-    assert extras[reconciler.FULL_SYNC_TASK_RUN_ID_KEY] == 501
-    assert extras[reconciler.ART_BACKFILL_TASK_RUN_ID_KEY] == 501
+    assert extras[reconciler.FULL_SYNC_TASK_RUN_ID_KEY] == 100
+    assert extras[reconciler.ART_BACKFILL_TASK_RUN_ID_KEY] == 100
     assert extras[reconciler.ART_BACKFILL_REFRESH_ON_COMPLETION_KEY] is False
-    assert seed_calls and seed_calls[0]["task_run_id"] == 501
+    assert extras.get("job_priority") is not None
+    assert seed_calls and seed_calls[0]["task_run_id"] == 100
     assert seed_calls[0]["skip_determination"] is True
-    assert begin_calls and begin_calls[0]["task_run_id"] == 501
-    assert publish_calls == [501]
+    assert begin_calls and begin_calls[0]["task_run_id"] == 100
+    assert begin_calls[0]["batch_count"] == 1
+    assert begin_calls[0]["placeholder_count"] == 2
+    assert publish_calls == [100]
+
+
+def test_calendar_enqueue_empty_targeted_candidates_returns_no_candidates(stub_session, monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise AssertionError("must not re-scope when candidate_placeholder_ids is empty list")
+
+    monkeypatch.setattr(reconciler, "collect_placeholder_ids_for_art_scope", boom)
+    monkeypatch.setattr(reconciler, "collect_coming_soon_placeholder_ids", boom)
+
+    out = reconciler.enqueue_art_refresh_for_calendar_coming_soon(
+        candidate_placeholder_ids=[],
+        status_changed_placeholder_ids=[],
+        source="calendar_sync:manual",
+        task_run_id=100,
+    )
+
+    assert out.get("ok") is True
+    assert out.get("enqueued") is False
+    assert out.get("reason") == "no_candidates"
+
+
+def test_calendar_enqueue_skips_art_phase_when_all_unmatched(stub_session, monkeypatch):
+    """Unattached slots produce 0 batches and must not leave art_backfill WORKING."""
+    monkeypatch.setattr(
+        reconciler,
+        "determine_art_refresh_ids",
+        lambda *_args, **_kwargs: [1, 2],
+    )
+    monkeypatch.setattr("services.task_run_phases._load_summary", lambda _tid: {})
+    begin_calls: list[dict] = []
+    seed_calls: list[dict] = []
+    monkeypatch.setattr(
+        "services.task_run_phases.begin_art_backfill_phase",
+        lambda tid, **kwargs: begin_calls.append({"task_run_id": int(tid), **kwargs}),
+    )
+    monkeypatch.setattr(
+        "services.task_live_progress.seed_art_refresh_live_phases",
+        lambda tid, **kwargs: seed_calls.append({"task_run_id": int(tid), **kwargs}) or None,
+    )
+    monkeypatch.setattr(
+        "services.task_live_progress.publish_art_refresh_live",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        "services.placeholder_overlay_recipe.enqueue_placeholder_overlays_for_ids",
+        lambda ids, **_kwargs: {
+            "ok": True,
+            "enqueued": False,
+            "placeholder_count": len(ids),
+            "unmatched_count": len(ids),
+            "recipes": [],
+        },
+    )
+
+    out = reconciler.enqueue_art_refresh_for_calendar_coming_soon(
+        candidate_placeholder_ids=[1, 2, 3],
+        source="calendar_sync:scheduled",
+        task_run_id=898,
+    )
+
+    assert out.get("enqueued") is False
+    assert out.get("batch_count") == 0
+    assert out.get("reason") == "no_attached_recipes"
+    assert begin_calls == []
+    assert seed_calls == []
 
 
 def test_full_sync_enqueue_keeps_parent_task_run(stub_session, monkeypatch):
     monkeypatch.setattr(
         reconciler,
-        "collect_placeholder_ids_for_art_scope",
-        lambda _session, _scope: [7],
-    )
-    monkeypatch.setattr(
-        reconciler,
         "determine_art_refresh_ids",
         lambda *_args, **_kwargs: [7],
-    )
-    monkeypatch.setattr("services.task_run_phases._task_run_key", lambda tid: "full_sync")
-
-    def boom(**_kwargs):
-        raise AssertionError("full_sync must not spawn an art_refresh sibling")
-
-    monkeypatch.setattr(
-        "services.task_run_phases.ensure_art_refresh_follow_up_task_run",
-        boom,
     )
     monkeypatch.setattr("services.task_run_phases._load_summary", lambda _tid: {})
     monkeypatch.setattr(
@@ -136,18 +202,27 @@ def test_full_sync_enqueue_keeps_parent_task_run(stub_session, monkeypatch):
 
     captured: list[dict] = []
 
-    def fake_enqueue(ids, *, session=None, merge_into_pending=False, payload_extras=None, skip_determination=False):
+    def fake_enqueue_overlays(ids, *, payload_extras=None, **_kwargs):
         captured.append(dict(payload_extras or {}))
-        return {"ok": True, "jobs_created": 1, "placeholder_count": len(ids)}
+        return {
+            "ok": True,
+            "enqueued": True,
+            "placeholder_count": len(ids),
+            "unmatched_count": 0,
+            "recipes": [{"recipe_id": 14, "ok": True, "jobs_created": 1, "placeholder_count": len(ids)}],
+        }
 
-    monkeypatch.setattr(reconciler, "enqueue_placeholder_art_refresh", fake_enqueue)
+    monkeypatch.setattr(
+        "services.placeholder_overlay_recipe.enqueue_placeholder_overlays_for_ids",
+        fake_enqueue_overlays,
+    )
 
-    out = reconciler.enqueue_art_refresh_for_calendar_coming_soon(
+    reconciler.enqueue_art_refresh_for_calendar_coming_soon(
+        candidate_placeholder_ids=[7],
         source="full_sync:manual",
         task_run_id=200,
     )
 
-    assert out.get("art_refresh_task_run_id") == 200
     assert captured and captured[0][reconciler.FULL_SYNC_TASK_RUN_ID_KEY] == 200
 
 
