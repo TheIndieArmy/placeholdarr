@@ -136,6 +136,10 @@ def _layers_stamp_from_settings(
     to the legacy global PLACEHOLDER_POSTER_GRAYSCALE setting.
     ``profile_key`` scopes ``layout_hash`` to that profile only.
     """
+    if art_ctx is None:
+        from services.art_determine_context import get_bake_art_ctx
+
+        art_ctx = get_bake_art_ctx()
     if art_ctx is not None:
         return art_ctx.layers_stamp(grayscale=grayscale, profile_key=profile_key)
     effective_key = str(profile_key or "").strip()

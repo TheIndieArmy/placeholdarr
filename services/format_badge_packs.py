@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,10 @@ _PACK_DISPLAY_NAMES: dict[str, str] = {
     "nature-canopy": "Nature Canopy",
     "forge-ember": "Forge Ember",
 }
+
+# Process cache: reuse content hashes while resolved file stats stay the same.
+_DIGEST_CACHE_LOCK = threading.Lock()
+_DIGEST_CACHE: dict[str, tuple[tuple[Any, ...], str]] = {}
 
 
 def bundled_packs_root() -> Path:
@@ -166,28 +170,60 @@ def resolve_badge_asset_path(pack_id: str | None, family: str, key: str) -> Path
     return None
 
 
+def clear_pack_asset_digest_cache() -> None:
+    """Drop cached pack digests (tests and pack reloads)."""
+    with _DIGEST_CACHE_LOCK:
+        _DIGEST_CACHE.clear()
+
+
+def _resolved_pack_assets(pack_id: str) -> list[tuple[str, str, Path]]:
+    """PNG paths the renderer would actually draw, including per-key fallbacks."""
+    resolved: list[tuple[str, str, Path]] = []
+    for family in FORMAT_FAMILIES:
+        for key in KEYS_BY_FAMILY[family]:
+            path = resolve_badge_asset_path(pack_id, family, key)
+            if path is not None:
+                resolved.append((family, key, path))
+    return resolved
+
+
+def _asset_stat_key(path: Path) -> tuple[str, int, int]:
+    stat = path.stat()
+    return (str(path.resolve()), int(stat.st_size), int(getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1e9))))
+
+
+def _asset_content_token(path: Path) -> str:
+    data = path.read_bytes()
+    return f"{hashlib.sha256(data).hexdigest()[:16]}:{len(data)}"
+
+
 def pack_asset_digest(pack_id: str | None) -> str:
-    """Stable digest of pack PNG mtimes/sizes for layout fingerprints."""
+    """Stable digest of resolved pack PNG contents for layout fingerprints.
+
+    Hashes file bytes so Docker image copies and checkout restamps do not look
+    like pack changes. mtime/size are only a process-cache key.
+    """
     pid = _safe_pack_id(pack_id or "") or default_pack_id()
     pack_dir = _pack_dir(pid)
     if pack_dir is None:
+        pack_dir = _pack_dir(default_pack_id(), source="bundled")
+    if pack_dir is None:
         return ""
+    assets = _resolved_pack_assets(pid)
+    if not assets:
+        return ""
+    cache_key = tuple((family, key, *_asset_stat_key(path)) for family, key, path in assets)
+    with _DIGEST_CACHE_LOCK:
+        cached = _DIGEST_CACHE.get(pid)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
     parts: list[str] = [pid]
-    for family in FORMAT_FAMILIES:
-        fam_dir = pack_dir / family
-        if not fam_dir.is_dir():
-            continue
-        for path in sorted(fam_dir.glob("*.png")):
-            try:
-                stat = path.stat()
-                rel = path.relative_to(pack_dir).as_posix()
-                parts.append(f"{rel}:{stat.st_size}:{int(stat.st_mtime)}")
-            except OSError:
-                continue
-    if len(parts) == 1:
-        return ""
-    blob = "|".join(parts)
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+    for family, key, path in assets:
+        parts.append(f"{family}/{key}:{_asset_content_token(path)}")
+    digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+    with _DIGEST_CACHE_LOCK:
+        _DIGEST_CACHE[pid] = (cache_key, digest)
+    return digest
 
 
 def serialize_packs_catalog() -> dict[str, Any]:

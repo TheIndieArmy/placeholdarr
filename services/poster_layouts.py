@@ -1397,15 +1397,34 @@ def _profile_uses_format_arted(prof: dict[str, Any] | None) -> bool:
     return False
 
 
+def _arted_format_pack_ids(prof: dict[str, Any] | None, doc: dict[str, Any] | None) -> set[str]:
+    """Pack ids a profile actually draws for arted Resolution/HDR/Audio/Edition labels."""
+    profile = prof if isinstance(prof, dict) else {}
+    if not _profile_uses_format_arted(profile):
+        return set()
+    data = doc if isinstance(doc, dict) else {}
+    default = _normalize_badge_pack(data.get("format_badge_pack")) or DEFAULT_FORMAT_BADGE_PACK
+    found: set[str] = {default}
+    for lab in profile.get("labels") or []:
+        if not isinstance(lab, dict):
+            continue
+        token = str(lab.get("token") or "").strip()
+        if token not in FORMAT_ARTED_TOKENS or not bool(lab.get("arted")):
+            continue
+        bp = _normalize_badge_pack(lab.get("badge_pack"))
+        if bp:
+            found.add(bp)
+    found.add(DEFAULT_FORMAT_BADGE_PACK)
+    return found
+
+
 def format_pack_digests_for_doc(doc: dict[str, Any] | None) -> dict[str, str]:
     from services.format_badge_packs import pack_asset_digest
 
-    pack_ids = set(collect_format_badge_pack_ids(doc))
     data = doc if isinstance(doc, dict) else {}
+    pack_ids: set[str] = set()
     for prof in (data.get("profiles") or {}).values():
-        if _profile_uses_format_arted(prof if isinstance(prof, dict) else None):
-            pack_ids.add(DEFAULT_FORMAT_BADGE_PACK)
-            break
+        pack_ids.update(_arted_format_pack_ids(prof if isinstance(prof, dict) else None, data))
     out: dict[str, str] = {}
     for pid in sorted(pack_ids):
         digest = pack_asset_digest(pid)
@@ -1419,18 +1438,8 @@ def format_pack_digests_for_profile(prof: dict[str, Any] | None, doc: dict[str, 
 
     data = doc if isinstance(doc, dict) else get_layout_doc()
     profile = prof if isinstance(prof, dict) else {}
-    default = _normalize_badge_pack(data.get("format_badge_pack")) or DEFAULT_FORMAT_BADGE_PACK
-    found: set[str] = {default}
-    for lab in profile.get("labels") or []:
-        if not isinstance(lab, dict):
-            continue
-        bp = _normalize_badge_pack(lab.get("badge_pack"))
-        if bp:
-            found.add(bp)
-    if _profile_uses_format_arted(profile):
-        found.add(DEFAULT_FORMAT_BADGE_PACK)
     out: dict[str, str] = {}
-    for pid in sorted(found):
+    for pid in sorted(_arted_format_pack_ids(profile, data)):
         digest = pack_asset_digest(pid)
         if digest:
             out[pid] = digest

@@ -7,11 +7,30 @@ Bulk-loads display_status and next-air dates once per determine pass so
 from __future__ import annotations
 
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
 from core.logger import logger
+
+_BAKE_ART_CTX: ContextVar[ArtDetermineContext | None] = ContextVar(
+    "placeholdarr_bake_art_ctx",
+    default=None,
+)
+
+
+def get_bake_art_ctx() -> ArtDetermineContext | None:
+    """Run-scoped stamp cache for placeholder bake jobs."""
+    return _BAKE_ART_CTX.get()
+
+
+def set_bake_art_ctx(ctx: ArtDetermineContext | None):
+    return _BAKE_ART_CTX.set(ctx)
+
+
+def reset_bake_art_ctx(token) -> None:
+    _BAKE_ART_CTX.reset(token)
 
 
 @dataclass
@@ -147,7 +166,14 @@ class ArtDetermineContext:
         effective_key = str(profile_key or "").strip()
         if self.overlay_profile_key:
             effective_key = str(self.overlay_profile_key)
-        key = (grayscale, effective_key, self.overlay_recipe_id)
+        locale = "en"
+        try:
+            from services.layout_locale import get_layout_locale
+
+            locale = str(get_layout_locale() or "en")
+        except Exception:
+            locale = "en"
+        key = (grayscale, effective_key, self.overlay_recipe_id, locale)
         cached = self._stamp_cache.get(key)
         if cached is not None:
             self.stamp_cache_hits += 1

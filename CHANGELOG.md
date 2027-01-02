@@ -9,6 +9,12 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+### Fixed
+
+- **Overlay sync after image updates**: Layout fingerprints hash format badge pack file contents instead of timestamps. A new Docker image no longer rebakes every overlay. The first overlay sync after this update still rebakes once.
+- **Unused format badge packs**: Layouts that do not draw arted Resolution, HDR, Audio, or Edition labels leave those pack files out of the fingerprint.
+- **Overlay bake stamp reuse**: Placeholder bake reuses one layout stamp per recipe, matching the scan path.
+
 ## Pre-release
 
 ## Released

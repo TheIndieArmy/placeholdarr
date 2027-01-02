@@ -1848,6 +1848,7 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
     stamp_recheck_clock = _placeholder_art_stamps_metadata_clock(payload)
     layout_art = payload.get("layout_art") if isinstance(payload.get("layout_art"), dict) else None
     recipe_token = None
+    bake_ctx_token = None
     recipe_id: int | None = None
     if isinstance(layout_art, dict) and layout_art.get("recipe_id") is not None:
         try:
@@ -1858,6 +1859,18 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
         from services.placeholder_overlay_recipe import reset_active_overlay_recipe_id, set_active_overlay_recipe_id
 
         recipe_token = set_active_overlay_recipe_id(recipe_id)
+    from datetime import date as date_cls
+
+    from services.app_timezone import local_today
+    from services.art_determine_context import ArtDetermineContext, reset_bake_art_ctx, set_bake_art_ctx
+
+    bake_today = local_today()
+    if not isinstance(bake_today, date_cls):
+        bake_today = date_cls.today()
+    bake_ctx = ArtDetermineContext(today=bake_today)
+    if recipe_id is not None:
+        bake_ctx.bind_overlay_recipe(int(recipe_id))
+    bake_ctx_token = set_bake_art_ctx(bake_ctx)
     write_series_posters = layout_art_writes_series_posters(layout_art)
     write_episode_stills = layout_art_writes_episode_stills(layout_art)
     work_items = _art_refresh_load_work_items(session, ids, art_scope=art_scope)
@@ -2156,6 +2169,8 @@ def process_placeholder_art_refresh_job(session, job: Job) -> dict:
             from services.placeholder_overlay_recipe import reset_active_overlay_recipe_id
 
             reset_active_overlay_recipe_id(recipe_token)
+        if bake_ctx_token is not None:
+            reset_bake_art_ctx(bake_ctx_token)
 
     if work_items:
         sync_folders = set(refresh_paths)
