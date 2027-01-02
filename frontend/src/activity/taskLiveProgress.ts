@@ -413,8 +413,11 @@ export function taskLiveFromApi(live: TaskRunLiveProgress | null | undefined): T
     phasesOpen;
   if (unitsTotal <= 0 && !progressStage) {
     overallPct = 100;
-  } else if (progressStage && (unitsTotal <= 0 || overallPct >= 100)) {
-    overallPct = Math.min(Math.max(overallPct, 1), 99);
+  } else if (progressStage && unitsTotal <= 0) {
+    // Unknown totals: keep an in-progress pill, but allow 0% until the first count.
+    overallPct = overallPct >= 100 ? 99 : Math.max(0, Math.min(99, overallPct));
+  } else if (progressStage && overallPct >= 100) {
+    overallPct = 99;
   }
   const detailSections = Array.isArray(live.detail_sections)
     ? live.detail_sections.map((section) => {

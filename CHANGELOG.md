@@ -47,6 +47,7 @@ Overlays is now a first-class workspace: recipe-based layouts for placeholder an
 - **Overlays list copy layout**: Success toast after copy no longer throws a missing handler error (#262).
 - **Overlay sync large libraries**: Overlay sync placeholder pre-count no longer stalls for a long time on large libraries.
 - **Overlay sync Scanning**: Overlay sync shows Scanning as working during placeholder pre-count instead of leaving the phase pending.
+- **Overlay sync sidebar start**: Overlay sync sidebar stays at 0% until scan totals are known, instead of flashing 99% at 0/0.
 
 ## Pre-release
 
