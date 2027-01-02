@@ -25,6 +25,8 @@ import {
   overlayRecipeRevertConfirmMessage,
 } from "./overlayRecipeRevertMessage";
 import { ToggleSwitch } from "../ToggleSwitch";
+import { fetchJson, getCsrfToken } from "../api/client";
+import CopyRecipeLayoutModal from "../settings/CopyRecipeLayoutModal";
 import plexIcon from "../assets/services/plex.svg";
 import jellyfinIcon from "../assets/services/jellyfin.svg";
 import embyIcon from "../assets/services/emby.svg";
@@ -232,6 +234,18 @@ export function OverlaysControlPanel(props: {
   const [newVariant, setNewVariant] = useState<"default" | "coming_soon">("default");
   const [laneFilter, setLaneFilter] = useState<"all" | "placeholder" | "real">("all");
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const [previewModal, setPreviewModal] = useState<{
+    recipe: OverlayRecipe;
+    loading: boolean;
+    error: string | null;
+    imageUrl: string | null;
+  } | null>(null);
+  const previewUrlRef = useRef<string | null>(null);
+  const [copyRecipe, setCopyRecipe] = useState<OverlayRecipe | null>(null);
+  const [layoutCatalog, setLayoutCatalog] = useState<{
+    allowed_tokens?: Record<string, string[]>;
+    tokens?: Array<{ name: string; label: string }>;
+  } | null>(null);
 
   const themeMode = props.themeMode ?? "dark";
   const isLight = themeMode === "light";
@@ -252,6 +266,89 @@ export function OverlaysControlPanel(props: {
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  useEffect(() => {
+    return () => {
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  const closePreviewModal = useCallback(() => {
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = null;
+    }
+    setPreviewModal(null);
+  }, []);
+
+  const openPreviewBake = useCallback(async (recipe: OverlayRecipe) => {
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = null;
+    }
+    setPreviewModal({ recipe, loading: true, error: null, imageUrl: null });
+    try {
+      const raw = recipe.layout_json && typeof recipe.layout_json === "object" ? recipe.layout_json : {};
+      const labels = Array.isArray((raw as { labels?: unknown[] }).labels) ? (raw as { labels: unknown[] }).labels : [];
+      const grayscale = Boolean((raw as { grayscale?: boolean }).grayscale);
+      const kind = recipe.media_type === "episode" ? "episode" : recipe.media_type === "tv" ? "series" : "movie";
+      const csrf = getCsrfToken();
+      const res = await fetch("/api/settings/poster-overlay-preview", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          Accept: "image/jpeg",
+          "Content-Type": "application/json",
+          ...(csrf ? { "X-CSRF-Token": csrf } : {}),
+        },
+        body: JSON.stringify({
+          kind,
+          grayscale,
+          profile_key: recipe.profile_key,
+          labels,
+          dim_base: false,
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(`Preview failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      previewUrlRef.current = url;
+      setPreviewModal({ recipe, loading: false, error: null, imageUrl: url });
+    } catch (e) {
+      setPreviewModal({
+        recipe,
+        loading: false,
+        error: e instanceof Error ? e.message : String(e),
+        imageUrl: null,
+      });
+    }
+  }, []);
+
+  const openCopyModal = useCallback(
+    async (recipe: OverlayRecipe) => {
+      setCopyRecipe(recipe);
+      if (!layoutCatalog) {
+        try {
+          const data = await fetchJson<{
+            allowed_tokens?: Record<string, string[]>;
+            tokens?: Array<{ name: string; label: string }>;
+          }>("/api/settings/poster-layouts");
+          setLayoutCatalog({
+            allowed_tokens: data?.allowed_tokens,
+            tokens: data?.tokens,
+          });
+        } catch {
+          // Non-fatal: modal still works without token filtering metadata.
+        }
+      }
+    },
+    [layoutCatalog],
+  );
 
   const toggleSelected = (id: number) => {
     setSelectedIds((prev) => {
@@ -836,7 +933,7 @@ export function OverlaysControlPanel(props: {
                       ariaLabel={recipe.enabled ? "Disable overlay" : "Enable overlay"}
                     />
                   </div>
-                  <div className="grid w-full max-w-[7.5rem] grid-cols-2 justify-items-end gap-x-1 gap-y-1 pt-0.5">
+                  <div className="grid w-full max-w-[10.5rem] grid-cols-3 justify-items-end gap-x-1 gap-y-1 pt-0.5">
                     <button
                       type="button"
                       disabled={running || rowBusy || !recipe.enabled || attachments.length === 0}
@@ -847,6 +944,18 @@ export function OverlaysControlPanel(props: {
                     >
                       <span className={`material-symbols-outlined ${running ? "animate-spin" : ""}`} style={{ fontSize: 18 }}>
                         {running ? "progress_activity" : "play_arrow"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={rowBusy}
+                      onClick={() => void openPreviewBake(recipe)}
+                      className={iconButton("neutral")}
+                      title="Preview bake"
+                      aria-label="Preview bake"
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
+                        visibility
                       </span>
                     </button>
                     <button
@@ -874,6 +983,18 @@ export function OverlaysControlPanel(props: {
                     >
                       <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
                         palette
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={rowBusy}
+                      onClick={() => void openCopyModal(recipe)}
+                      className={iconButton("neutral")}
+                      title="Copy layout to another recipe"
+                      aria-label="Copy layout"
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: 18 }}>
+                        content_copy
                       </span>
                     </button>
                     <button
@@ -1161,6 +1282,141 @@ export function OverlaysControlPanel(props: {
             </div>
           </div>
         </div>
+      ) : null}
+
+      {previewModal ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm px-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !previewModal.loading) closePreviewModal();
+          }}
+        >
+          <div className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-[#424753]/40 bg-[#171c22]">
+            <div className="shrink-0 border-b border-[#424753]/30 px-5 py-4 flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-[18px] font-bold text-white font-headline">
+                  Preview bake · {previewModal.recipe.name}
+                </h3>
+                <p className="ui-field-description mt-0.5">
+                  {laneLabel(previewModal.recipe.lane)} · {typeLabel(previewModal.recipe)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closePreviewModal}
+                className="text-sm px-3 py-1.5 rounded-lg border border-white/15 text-slate-300 hover:text-white hover:bg-white/5"
+              >
+                Close
+              </button>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+              {previewModal.loading ? (
+                <div className="flex min-h-[16rem] items-center justify-center text-[13px] text-slate-400">
+                  Building preview…
+                </div>
+              ) : previewModal.error ? (
+                <p className="text-[13px] text-red-400">{previewModal.error}</p>
+              ) : previewModal.imageUrl ? (
+                <div className="flex flex-col items-center justify-center gap-5 sm:flex-row sm:flex-wrap sm:items-end sm:justify-center sm:gap-5">
+                  <div className="flex flex-col items-center gap-2 min-w-0">
+                    <img
+                      src={previewModal.imageUrl}
+                      alt="Preview bake large"
+                      className={`h-auto max-h-[70vh] rounded-lg border border-[#424753]/40 ${
+                        previewModal.recipe.media_type === "episode"
+                          ? "w-full max-w-[28rem] aspect-video object-contain"
+                          : "w-auto max-w-[min(100%,28rem)] aspect-[2/3] object-contain"
+                      }`}
+                    />
+                    <span className="text-[11px] font-headline uppercase tracking-wider text-slate-500">Large</span>
+                  </div>
+                  <div className="flex shrink-0 flex-col items-center gap-4">
+                    <div className="flex flex-col items-center gap-2">
+                      <img
+                        src={previewModal.imageUrl}
+                        alt="Preview bake small"
+                        width={199}
+                        height={previewModal.recipe.media_type === "episode" ? 112 : 307}
+                        className={`h-auto rounded-lg border border-[#424753]/40 ${
+                          previewModal.recipe.media_type === "episode"
+                            ? "w-[199px] aspect-video object-contain"
+                            : "w-[199px] aspect-[2/3] object-contain"
+                        }`}
+                      />
+                      <span className="text-[11px] font-headline uppercase tracking-wider text-slate-500">Small</span>
+                    </div>
+                    <div className="flex flex-col items-center gap-2">
+                      <img
+                        src={previewModal.imageUrl}
+                        alt="Preview bake medium"
+                        width={280}
+                        height={previewModal.recipe.media_type === "episode" ? 158 : 420}
+                        className={`h-auto rounded-lg border border-[#424753]/40 ${
+                          previewModal.recipe.media_type === "episode"
+                            ? "w-[280px] aspect-video object-contain"
+                            : "w-[280px] aspect-[2/3] object-contain"
+                        }`}
+                      />
+                      <span className="text-[11px] font-headline uppercase tracking-wider text-slate-500">Medium</span>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {copyRecipe ? (
+        <CopyRecipeLayoutModal
+          open={true}
+          onClose={() => setCopyRecipe(null)}
+          accentHex={accentHex}
+          themeMode={themeMode}
+          currentRecipeId={copyRecipe.id}
+          currentRecipeName={copyRecipe.name}
+          sourceLabelCount={
+            copyRecipe.layout_json &&
+            typeof copyRecipe.layout_json === "object" &&
+            Array.isArray((copyRecipe.layout_json as { labels?: unknown[] }).labels)
+              ? (copyRecipe.layout_json as { labels: unknown[] }).labels.length
+              : 0
+          }
+          evaluateCopy={(destProfileKey) => {
+            const raw = copyRecipe.layout_json && typeof copyRecipe.layout_json === "object" ? copyRecipe.layout_json : {};
+            const sourceLabels = Array.isArray((raw as { labels?: Array<Record<string, unknown>> }).labels)
+              ? (raw as { labels: Array<Record<string, unknown>> }).labels
+              : [];
+            const grayscale = Boolean((raw as { grayscale?: boolean }).grayscale);
+            const allowed = new Set(layoutCatalog?.allowed_tokens?.[destProfileKey] || []);
+            const tokenMeta = layoutCatalog?.tokens || [];
+            const droppedNames: string[] = [];
+            const kept: Array<Record<string, unknown>> = [];
+            for (const label of sourceLabels) {
+              const rawTok = String(label?.token || "");
+              const tok = rawTok === "Banner" ? "FillRectangle" : rawTok;
+              if (allowed.size === 0 || allowed.has(tok)) {
+                kept.push(JSON.parse(JSON.stringify(label)));
+              } else {
+                const display =
+                  tok === "FillRectangle"
+                    ? "Fill rectangle"
+                    : tok === "Custom"
+                      ? tokenMeta.find((t) => t.name === tok)?.label || "Text"
+                      : tokenMeta.find((t) => t.name === tok)?.label || tok;
+                droppedNames.push(display);
+              }
+            }
+            return {
+              profile: { labels: kept, grayscale },
+              droppedNames,
+            };
+          }}
+          onCopied={(message) => {
+            setActionMsg(message);
+            void reload();
+          }}
+        />
       ) : null}
     </div>
   );

@@ -16592,6 +16592,8 @@ function OverlayRecipeStudioRoute(props: {
         values={props.fieldValues}
         accentHex={props.accentHex}
         recipeStudio={{
+          recipeId: recipe.id,
+          recipeName: recipe.name,
           profileKey: recipe.profile_key,
           layoutJson,
           onSave,
