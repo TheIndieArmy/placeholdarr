@@ -1849,6 +1849,8 @@ type Props = {
   onPreviewArtControlsChange?: (node: ReactNode | null) => void;
   /** Mount Unsaved / Discard / Save on the Layout designer legend row. */
   onHeaderActionsChange?: (node: ReactNode | null) => void;
+  /** Notifies parent when draft differs from saved baseline (e.g. Studio leave guard). */
+  onDirtyChange?: (dirty: boolean) => void;
   /** Register a handler so the desk can drag-update label x/y (optional labelId). */
   onRegisterPlacementDrag?: (handler: ((x: number, y: number, labelId?: string) => void) | null) => void;
   /** Register a handler so the desk can select / clear a label. */
@@ -2511,6 +2513,10 @@ export default function PosterLayoutDesigner(props: Props) {
     return () => props.onHeaderActionsChange?.(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [headerActions]);
+
+  useEffect(() => {
+    props.onDirtyChange?.(dirty);
+  }, [dirty, props.onDirtyChange]);
 
   const selected = labels.find((l) => l.id === selectedId) || null;
 

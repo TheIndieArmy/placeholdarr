@@ -1413,7 +1413,7 @@ export function OverlaysControlPanel(props: {
             };
           }}
           onCopied={(message) => {
-            setActionMsg(message);
+            setIoMessage(message);
             void reload();
           }}
         />
