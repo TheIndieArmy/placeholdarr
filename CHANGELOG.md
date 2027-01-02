@@ -9,6 +9,45 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+### Summary
+
+Overlays is now a first-class workspace: recipe-based layouts for placeholder and real libraries, per-recipe Studio, and baking on Plex, Jellyfin, and Emby. The new Overlays home ties recipes to libraries, run/revert/export, and overlay sync progress users can trust.
+
+### Added
+
+- **Overlay recipes**: Database-backed recipes for placeholder and real lanes (movie, TV, episode; Released and Coming Soon where applicable), with library attachments, enable/disable, and scheduled overlay sync (#259).
+- **Overlays home**: Dedicated **Overlays** page lists recipes, lane filters, bulk run and enable, import/export bundles, and links into Studio (#259).
+- **Layout Studio**: Edit one recipe layout in isolation (sticky preview, save to the recipe only), with library-style back navigation and leave confirmation when edits are unsaved.
+- **Real-library overlays**: Bake composed layouts onto finished posters on **Plex**, **Jellyfin**, and **Emby** from player-linked art, with parallel upload batches and live queued progress (#259).
+- **Jellyfin and Emby real libraries**: Full-library real overlay support with ratings and format metadata on baked posters; post-upload refresh behavior tuned for non-Plex servers (#259).
+- **Format badges on real files**: Real-library overlay compose uses configurable format badge packs (resolution, HDR, audio, edition) on finished posters (#259).
+- **Real episode thumbs**: Landscape episode overlay thumbs upload per episode for attached TV libraries on real recipes (#259).
+- **Copy layout between recipes**: Copy a recipe layout to another recipe or create a new recipe from Studio or the Overlays list, with compatibility preview and overwrite confirmation (#262).
+- **Preview bake from Overlays list**: Open a JPEG preview bake for any recipe without entering Studio (#262).
+- **Revert overlays**: Revert a recipe to remove baked overlays from attached libraries, with optional disable (#259).
+- **Recipe-scoped placeholder overlays**: Placeholder bakes select layout by attached overlay recipe (including multiple placeholder recipes per profile) (#259).
+- **Placeholder delivery router**: After compose, placeholders upload via the correct path (sidecar vs media-server API) per server type (#259).
+- **Overlay metadata maintenance**: Rolling recheck of overlay-related metadata, Arr invalidation hooks, and orphan overlay cleanup (#259).
+- **Overlay sync live progress**: Placeholder determination during overlay sync reports scanning progress on the task run (#261).
+- **Stop overlay sync**: Working overlay sync runs show Stop in Tasks and the sidebar pill.
+- **Calendar-scoped Coming Soon art**: Calendar sync enqueues art refresh only for placeholder IDs in the calendar window (plus status-changed), reducing unrelated TV series art work (#261).
+
+### Changed
+
+- **Posters settings → Overlays**: Poster layout work centers on the **Overlays** tab and per-recipe Studio; global layout designer remains available where still wired (#259).
+- **Real art source order**: Real overlay targets prefer the active player's poster source before falling back through the existing art chain (#259).
+- **Emby/Jellyfin overlay UX**: Skip redundant post-upload library refresh where it hurt perceived progress; live batch labels improved (#259).
+- **Copy layout callouts**: Recipe copy modal uses teal accent panels, compatibility chip rows, and acknowledged overwrite before replacing an existing layout (#262).
+
+### Fixed
+
+- **Calendar sync status updates**: Restored TV calendar chunks that failed with a missing `Season` import (regression since 0.14.0); release-window status and poster updates run again (#261).
+- **Calendar art backfill stuck runs**: Art backfill phases open only when jobs enqueue; calendar candidates respect attached recipes; stuck `art_backfill` reconciles on calendar/lite sync (#261).
+- **Real episode overlay attach**: Episode overlay recipes attach and bake correctly; Plex API art state stays consistent after placeholder delivery (#260).
+- **Overlays list copy layout**: Success toast after copy no longer throws a missing handler error (#262).
+- **Overlay sync large libraries**: Overlay sync placeholder pre-count no longer stalls for a long time on large libraries.
+- **Overlay sync Scanning**: Overlay sync shows Scanning as working during placeholder pre-count instead of leaving the phase pending.
+
 ## Pre-release
 
 ## Released

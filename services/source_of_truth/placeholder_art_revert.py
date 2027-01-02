@@ -68,7 +68,11 @@ def collect_placeholder_ids_for_recipe_revert(
             from services.placeholder_overlay_recipe import _series_for_placeholder
 
             series = _series_for_placeholder(
-                ph, episodes=episodes, series_by_id=series_by_id, session=session
+                ph,
+                episodes=episodes,
+                series_by_id=series_by_id,
+                session=session,
+                season_by_id=entity_maps.get("season_by_id") or {},
             )
         folder = placeholder_folder_for_art(ph, movie=movie, series=series)
         if not folder:

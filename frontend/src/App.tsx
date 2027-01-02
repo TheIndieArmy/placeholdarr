@@ -9196,6 +9196,7 @@ function PosterArtOverlaysBlock(props: {
     layoutJson: RecipeStudioLayout;
     onSave: (layout: RecipeStudioLayout) => Promise<void>;
   };
+  onStudioDirtyChange?: (dirty: boolean) => void;
 }) {
   const [layoutPreview, setLayoutPreview] = useState<{
     profileKey: string;
@@ -9327,6 +9328,7 @@ function PosterArtOverlaysBlock(props: {
             onPreviewChange={handleLayoutPreviewChange}
             onPreviewArtControlsChange={setPreviewArtControls}
             onHeaderActionsChange={setLayoutHeaderActions}
+            onDirtyChange={props.recipeStudio ? props.onStudioDirtyChange : undefined}
             onRegisterPlacementDrag={registerPlacementDrag}
             onRegisterSelectLabel={registerSelectLabel}
           />
@@ -16522,7 +16524,9 @@ function OverlayRecipeStudioRoute(props: {
 }) {
   const [recipe, setRecipe] = useState<OverlayRecipe | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [exitOpen, setExitOpen] = useState(false);
+  const [studioDirty, setStudioDirty] = useState(false);
+  const [leaveOpen, setLeaveOpen] = useState(false);
+  const isLight = props.themeMode === "light";
 
   const reload = useCallback(async () => {
     try {
@@ -16559,38 +16563,65 @@ function OverlayRecipeStudioRoute(props: {
     [recipe],
   );
 
+  const requestBack = useCallback(() => {
+    if (studioDirty) {
+      setLeaveOpen(true);
+      return;
+    }
+    props.onBack();
+  }, [props.onBack, studioDirty]);
+
+  const studioBreadcrumb = (currentLabel: string) => (
+    <div
+      className={`flex flex-wrap items-center gap-3 pb-4 border-b ${isLight ? "border-[#d7e2f0]" : "border-[#424753]/30"}`}
+    >
+      <button
+        type="button"
+        onClick={requestBack}
+        className={`flex items-center gap-1.5 text-[14px] font-headline uppercase tracking-wider transition-colors ${
+          isLight ? "text-slate-500 hover:text-slate-900" : "text-slate-400 hover:text-white"
+        }`}
+      >
+        <span className="material-symbols-outlined" style={{ fontSize: 16 }}>
+          arrow_back
+        </span>
+        Overlays
+      </button>
+      <span className={isLight ? "text-slate-400" : "text-slate-600"}>/</span>
+      <span
+        className={`text-[14px] font-headline uppercase tracking-wider truncate max-w-[min(100%,42rem)] ${
+          isLight ? "text-slate-700" : "text-slate-300"
+        }`}
+      >
+        {currentLabel}
+      </span>
+    </div>
+  );
+
   if (loadError) {
     return (
-      <div className="space-y-3">
-        <button type="button" className="text-sm underline opacity-80" onClick={props.onBack}>
-          ← Overlays
-        </button>
+      <div className="space-y-4 min-w-0">
+        {studioBreadcrumb("Studio")}
         <p className="text-red-400">{loadError}</p>
       </div>
     );
   }
   if (!recipe) {
-    return <p className="text-sm opacity-70">Loading studio…</p>;
+    return (
+      <div className="space-y-4 min-w-0">
+        {studioBreadcrumb("Loading…")}
+        <p className={`text-sm ${isLight ? "text-slate-600" : "text-slate-400"}`}>Loading studio…</p>
+      </div>
+    );
   }
 
   return (
     <div className="space-y-4 min-w-0">
-      <div className="flex flex-wrap items-center gap-3">
-        <button type="button" className="text-sm underline opacity-80 hover:opacity-100" onClick={props.onBack}>
-          ← Overlays
-        </button>
-        <h1 className="text-lg font-headline uppercase tracking-widest">Studio · {recipe.name}</h1>
-        <button
-          type="button"
-          className="ml-auto text-sm px-3 py-1.5 rounded-md border border-white/15 hover:bg-white/5"
-          onClick={() => setExitOpen(true)}
-        >
-          Done
-        </button>
-      </div>
+      {studioBreadcrumb(`Studio · ${recipe.name}`)}
       <PosterArtOverlaysBlock
         values={props.fieldValues}
         accentHex={props.accentHex}
+        onStudioDirtyChange={setStudioDirty}
         recipeStudio={{
           recipeId: recipe.id,
           recipeName: recipe.name,
@@ -16599,20 +16630,21 @@ function OverlayRecipeStudioRoute(props: {
           onSave,
         }}
       />
-      {exitOpen ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4">
-          <div className="w-full max-w-sm rounded-xl border border-white/15 bg-[#171c22] p-5 space-y-3">
-            <p className="text-sm">Return to Overlays. Attach libraries and use Run now from the list.</p>
-            <div className="flex justify-end gap-2">
-              <button type="button" className="text-sm px-3 py-2 opacity-70" onClick={() => setExitOpen(false)}>
-                Keep editing
-              </button>
-              <button type="button" className="text-sm px-4 py-2 rounded-lg border border-white/20" onClick={props.onBack}>
-                Back to recipes
-              </button>
-            </div>
-          </div>
-        </div>
+      {leaveOpen ? (
+        <ConfirmModal
+          title="Leave without saving?"
+          message="You have unsaved layout changes. Leave Studio without saving?"
+          confirmLabel="Leave"
+          cancelLabel="Stay"
+          accentHex={props.accentHex}
+          themeMode={props.themeMode}
+          onCancel={() => setLeaveOpen(false)}
+          onConfirm={() => {
+            setLeaveOpen(false);
+            setStudioDirty(false);
+            props.onBack();
+          }}
+        />
       ) : null}
     </div>
   );

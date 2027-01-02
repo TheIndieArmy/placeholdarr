@@ -119,6 +119,28 @@ def seed_overlay_sync_recipes(
     publish_overlay_sync_live(int(task_run_id))
 
 
+def apply_overlay_recipe_scan_totals(
+    task_run_id: int,
+    scan_totals: dict[int, int] | None = None,
+) -> None:
+    """Fill pre-count scan totals after recipe rows are already visible in live UI."""
+    from services.task_run_history import mutate_task_run_summary
+
+    totals_map = scan_totals or {}
+
+    def _mutator(summary: dict[str, Any]) -> dict[str, Any]:
+        for rid, total in totals_map.items():
+            update_overlay_recipe_scan(
+                summary,
+                recipe_id=int(rid),
+                scan_total=max(0, int(total or 0)),
+            )
+        return summary
+
+    mutate_task_run_summary(int(task_run_id), _mutator)
+    publish_overlay_sync_live(int(task_run_id))
+
+
 def update_overlay_recipe_scan(
     summary: dict[str, Any],
     *,
@@ -446,6 +468,9 @@ def rebuild_overlay_sync_live(summary: dict[str, Any]) -> dict[str, Any]:
     upd_done, upd_total, upd_status, upd_units, upd_metrics = _rollup_phase(recipes, phase="updating")
 
     overlay_phase = str(summary.get("overlay_sync_phase") or "scanning").strip().lower()
+    if overlay_phase == "scanning" and recipes and scan_status == "pending":
+        # Pre-count and first recipe scan have started; do not leave Scanning pending.
+        scan_status = "working"
     if scan_status not in ("done", "skipped", "failed") or overlay_phase == "scanning":
         active_key = "scanning"
         active_label = "Scanning"

@@ -745,7 +745,11 @@ def try_complete_overlay_sync_task_run(
     exclude_job_id: int | None = None,
 ) -> bool:
     """Finish overlay sync once orchestration and linked placeholder art jobs complete."""
-    from services.task_run_history import finish_task_run
+    from services.task_run_history import finish_task_run, get_working_run
+
+    working = get_working_run("overlays_sync")
+    if working is None or int(working.id) != int(task_run_id):
+        return False
 
     if _pending_jobs_for_overlay_sync_task(int(task_run_id), exclude_job_id=exclude_job_id):
         logger.debug(

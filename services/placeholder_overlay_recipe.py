@@ -6,8 +6,6 @@ import os
 from contextvars import ContextVar
 from typing import Any
 
-from core.logger import logger
-
 _active_recipe_id: ContextVar[int | None] = ContextVar("placeholder_overlay_recipe_id", default=None)
 
 
@@ -55,42 +53,70 @@ def _placeholder_slot_media_type(placeholder: Any) -> str | None:
     return None
 
 
+_IN_CHUNK = 2000
+
+
+def _chunked_ids(ids: set[int] | list[int]) -> list[list[int]]:
+    ordered = sorted({int(x) for x in ids if x is not None and int(x) > 0})
+    return [ordered[i : i + _IN_CHUNK] for i in range(0, len(ordered), _IN_CHUNK)]
+
+
+def _query_by_ids(session, model, ids: set[int] | list[int]) -> list[Any]:
+    out: list[Any] = []
+    for chunk in _chunked_ids(ids):
+        out.extend(session.query(model).filter(model.id.in_(chunk)).all())
+    return out
+
+
+def load_active_placeholders_by_ids(session, placeholder_ids: list[int]) -> list[Any]:
+    """Load active Placeholder rows, avoiding one giant IN list on large libraries."""
+    from services.postgres.models import Placeholder
+
+    pids = sorted({int(x) for x in placeholder_ids if x is not None and int(x) > 0})
+    if not pids:
+        return []
+    if len(pids) >= _IN_CHUNK:
+        want = set(pids)
+        rows = (
+            session.query(Placeholder)
+            .filter(Placeholder.has_placeholder == True)  # noqa: E712
+            .all()
+        )
+        return [row for row in rows if int(row.id) in want]
+    return [
+        row
+        for row in _query_by_ids(session, Placeholder, pids)
+        if bool(getattr(row, "has_placeholder", False))
+    ]
+
+
 def _bulk_placeholder_entity_maps(session, rows: list[Any]) -> dict[str, Any]:
-    from services.postgres.models import Episode, Movie, Placeholder, Season, Series
+    from services.postgres.models import Episode, Movie, Season, Series
 
     movie_ids = {int(ph.movie_id) for ph in rows if getattr(ph, "movie_id", None)}
     episode_ids = {int(ph.episode_id) for ph in rows if getattr(ph, "episode_id", None)}
     series_ids = {int(ph.series_id) for ph in rows if getattr(ph, "series_id", None)}
+    season_ids = {int(ph.season_id) for ph in rows if getattr(ph, "season_id", None)}
 
-    movies = (
-        {int(m.id): m for m in session.query(Movie).filter(Movie.id.in_(movie_ids)).all()}
-        if movie_ids
-        else {}
-    )
-    episodes = (
-        {int(e.id): e for e in session.query(Episode).filter(Episode.id.in_(episode_ids)).all()}
-        if episode_ids
-        else {}
-    )
-    series_by_id = (
-        {int(s.id): s for s in session.query(Series).filter(Series.id.in_(series_ids)).all()}
-        if series_ids
-        else {}
-    )
+    movies = {int(m.id): m for m in _query_by_ids(session, Movie, movie_ids)} if movie_ids else {}
+    episodes = {int(e.id): e for e in _query_by_ids(session, Episode, episode_ids)} if episode_ids else {}
     for ep in episodes.values():
-        if ep.season_id:
-            season = session.query(Season).filter(Season.id == int(ep.season_id)).first()
-            if season and season.series_id:
-                sid = int(season.series_id)
-                if sid not in series_by_id:
-                    srow = session.query(Series).filter(Series.id == sid).first()
-                    if srow:
-                        series_by_id[sid] = srow
+        if getattr(ep, "season_id", None):
+            season_ids.add(int(ep.season_id))
+
+    season_by_id = {int(s.id): s for s in _query_by_ids(session, Season, season_ids)} if season_ids else {}
+    for season in season_by_id.values():
+        if getattr(season, "series_id", None):
+            series_ids.add(int(season.series_id))
+
+    series_by_id = {int(s.id): s for s in _query_by_ids(session, Series, series_ids)} if series_ids else {}
     return {
         "movies": movies,
         "episodes": episodes,
         "series_by_id": series_by_id,
-        "season_by_id": {},  # lazy below when needed
+        "season_by_id": season_by_id,
+        "_rows": rows,
+        "_rows_by_id": {int(ph.id): ph for ph in rows if getattr(ph, "id", None) is not None},
     }
 
 
@@ -100,17 +126,87 @@ def _series_for_placeholder(
     episodes: dict[int, Any],
     series_by_id: dict[int, Any],
     session,
+    season_by_id: dict[int, Any] | None = None,
 ) -> Any | None:
     from services.postgres.models import Season
 
     if getattr(ph, "series_id", None):
         return series_by_id.get(int(ph.series_id))
     ep = episodes.get(int(ph.episode_id)) if getattr(ph, "episode_id", None) else None
+    season = None
     if ep and ep.season_id:
-        season = session.query(Season).filter(Season.id == int(ep.season_id)).first()
+        if isinstance(season_by_id, dict):
+            season = season_by_id.get(int(ep.season_id))
+        if season is None:
+            season = session.query(Season).filter(Season.id == int(ep.season_id)).first()
         if season and season.series_id:
             return series_by_id.get(int(season.series_id))
     return None
+
+
+def _rows_by_id(entity_maps: dict[str, Any]) -> dict[int, Any]:
+    cached = entity_maps.get("_rows_by_id")
+    if isinstance(cached, dict):
+        return cached
+    rows = entity_maps.get("_rows") or []
+    indexed = {int(ph.id): ph for ph in rows if getattr(ph, "id", None) is not None}
+    entity_maps["_rows_by_id"] = indexed
+    return indexed
+
+
+def _enabled_placeholder_attachments_by_slot(
+    session,
+    entity_maps: dict[str, Any] | None = None,
+) -> dict[tuple[str, str], list[Any]]:
+    if isinstance(entity_maps, dict):
+        cached = entity_maps.get("_attachments_by_slot")
+        if isinstance(cached, dict):
+            return cached
+    from services.postgres.models import OverlayLibraryAttachment, OverlayRecipe
+
+    grouped: dict[tuple[str, str], list[Any]] = {}
+    rows = (
+        session.query(OverlayLibraryAttachment)
+        .join(OverlayRecipe, OverlayRecipe.id == OverlayLibraryAttachment.recipe_id)
+        .filter(
+            OverlayLibraryAttachment.lane == "placeholder",
+            OverlayRecipe.enabled == True,  # noqa: E712
+        )
+        .all()
+    )
+    for att in rows:
+        media_type = str(getattr(att, "media_type", "") or "").strip().lower()
+        variant = str(getattr(att, "variant", "") or "").strip().lower() or "default"
+        if not media_type:
+            continue
+        grouped.setdefault((media_type, variant), []).append(att)
+    if isinstance(entity_maps, dict):
+        entity_maps["_attachments_by_slot"] = grouped
+    return grouped
+
+
+def _destination_map_rows(entity_maps: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    if isinstance(entity_maps, dict):
+        cached = entity_maps.get("_map_rows")
+        if isinstance(cached, list):
+            return cached
+    from services.library_destinations import parse_library_destination_map
+
+    rows = parse_library_destination_map()
+    if isinstance(entity_maps, dict):
+        entity_maps["_map_rows"] = rows
+    return rows
+
+
+def _folder_library_cache(entity_maps: dict[str, Any] | None = None) -> dict[tuple[str, str], Any]:
+    if isinstance(entity_maps, dict):
+        cached = entity_maps.get("_folder_lib_cache")
+        if isinstance(cached, dict):
+            return cached
+        cache: dict[tuple[str, str], Any] = {}
+        entity_maps["_folder_lib_cache"] = cache
+        return cache
+    return {}
 
 
 def resolve_overlay_recipe_id_for_placeholder(
@@ -121,7 +217,7 @@ def resolve_overlay_recipe_id_for_placeholder(
     coming_soon_ids: set[int] | None = None,
 ) -> int | None:
     """Map one placeholder to its overlay recipe via library slot + released vs coming soon."""
-    from services.postgres.models import OverlayLibraryAttachment, OverlayRecipe, Placeholder
+    from services.postgres.models import Placeholder
 
     pid = int(placeholder_id)
     if entity_maps is None:
@@ -133,10 +229,8 @@ def resolve_overlay_recipe_id_for_placeholder(
         if row is None:
             return None
         entity_maps = _bulk_placeholder_entity_maps(session, [row])
-        rows = [row]
     else:
-        rows = entity_maps.get("_rows") or []
-        row = next((ph for ph in rows if int(ph.id) == pid), None)
+        row = _rows_by_id(entity_maps).get(pid)
         if row is None:
             row = (
                 session.query(Placeholder)
@@ -149,38 +243,46 @@ def resolve_overlay_recipe_id_for_placeholder(
     movies = entity_maps.get("movies") or {}
     episodes = entity_maps.get("episodes") or {}
     series_by_id = entity_maps.get("series_by_id") or {}
+    season_by_id = entity_maps.get("season_by_id") or {}
 
     media_type = _placeholder_slot_media_type(row)
     if not media_type:
         return None
 
     if coming_soon_ids is None:
-        from services.source_of_truth.placeholder_art_reconciler import collect_coming_soon_placeholder_ids
+        cached_cs = entity_maps.get("_coming_soon_ids") if isinstance(entity_maps, dict) else None
+        if isinstance(cached_cs, set):
+            coming_soon_ids = cached_cs
+        else:
+            from services.source_of_truth.placeholder_art_reconciler import collect_coming_soon_placeholder_ids
 
-        coming_soon_ids = set(collect_coming_soon_placeholder_ids(session))
+            coming_soon_ids = set(collect_coming_soon_placeholder_ids(session))
+            if isinstance(entity_maps, dict):
+                entity_maps["_coming_soon_ids"] = coming_soon_ids
     variant = "coming_soon" if pid in coming_soon_ids else "default"
 
     movie = movies.get(int(row.movie_id)) if row.movie_id else None
     series = _series_for_placeholder(
-        row, episodes=episodes, series_by_id=series_by_id, session=session
+        row,
+        episodes=episodes,
+        series_by_id=series_by_id,
+        session=session,
+        season_by_id=season_by_id,
     )
     folder = placeholder_folder_for_art(row, movie=movie, series=series)
     if not folder:
         return None
 
-    candidates = (
-        session.query(OverlayLibraryAttachment)
-        .join(OverlayRecipe, OverlayRecipe.id == OverlayLibraryAttachment.recipe_id)
-        .filter(
-            OverlayLibraryAttachment.lane == "placeholder",
-            OverlayLibraryAttachment.media_type == media_type,
-            OverlayLibraryAttachment.variant == variant,
-            OverlayRecipe.enabled == True,  # noqa: E712
-        )
-        .all()
-    )
-    for att in candidates:
-        if attachment_matches_folder(att, folder):
+    attachments_by_slot = _enabled_placeholder_attachments_by_slot(session, entity_maps)
+    map_rows = _destination_map_rows(entity_maps)
+    folder_cache = _folder_library_cache(entity_maps)
+    for att in attachments_by_slot.get((media_type, variant), []):
+        if attachment_matches_folder(
+            att,
+            folder,
+            map_rows=map_rows,
+            folder_lib_cache=folder_cache,
+        ):
             return int(att.recipe_id)
     return None
 
@@ -188,6 +290,9 @@ def resolve_overlay_recipe_id_for_placeholder(
 def attachment_matches_folder(
     attachment: Any,
     folder: str,
+    *,
+    map_rows: list[dict[str, Any]] | None = None,
+    folder_lib_cache: dict[tuple[str, str], Any] | None = None,
 ) -> bool:
     if not folder:
         return False
@@ -199,7 +304,13 @@ def attachment_matches_folder(
 
     st = str(getattr(attachment, "server_type", "") or "").strip().lower()
     sid = _sid(getattr(attachment, "section_id", ""))
-    lib_id = placeholder_library_for_folder(folder, st)
+    cache_key = (str(folder), st)
+    if isinstance(folder_lib_cache, dict) and cache_key in folder_lib_cache:
+        lib_id = folder_lib_cache[cache_key]
+    else:
+        lib_id = placeholder_library_for_folder(folder, st, map_rows=map_rows)
+        if isinstance(folder_lib_cache, dict):
+            folder_lib_cache[cache_key] = lib_id
     if lib_id is None:
         return False
     return sid == _sid(lib_id)
@@ -222,12 +333,7 @@ def filter_placeholder_ids_for_recipe_attachments(
     if target_recipe_id <= 0:
         return []
 
-    pids = sorted({int(x) for x in placeholder_ids if x is not None and int(x) > 0})
-    rows = (
-        session.query(Placeholder)
-        .filter(Placeholder.id.in_(pids), Placeholder.has_placeholder == True)  # noqa: E712
-        .all()
-    )
+    rows = load_active_placeholders_by_ids(session, placeholder_ids)
     if not rows:
         return []
 
@@ -235,7 +341,7 @@ def filter_placeholder_ids_for_recipe_attachments(
 
     coming_soon_ids = set(collect_coming_soon_placeholder_ids(session))
     entity_maps = _bulk_placeholder_entity_maps(session, rows)
-    entity_maps["_rows"] = rows
+    entity_maps["_coming_soon_ids"] = coming_soon_ids
 
     out: list[int] = []
     for ph in rows:
@@ -249,6 +355,41 @@ def filter_placeholder_ids_for_recipe_attachments(
         if rid is not None and int(rid) == target_recipe_id:
             out.append(pid)
     return sorted(out)
+
+
+def assign_placeholder_ids_to_recipes(
+    session,
+    placeholder_ids: list[int],
+) -> dict[int, list[int]]:
+    """Resolve each placeholder once and group ids by attached overlay recipe."""
+    rows = load_active_placeholders_by_ids(session, placeholder_ids)
+    if not rows:
+        return {}
+
+    from services.source_of_truth.placeholder_art_reconciler import collect_coming_soon_placeholder_ids
+
+    coming_soon_ids = set(collect_coming_soon_placeholder_ids(session))
+    entity_maps = _bulk_placeholder_entity_maps(session, rows)
+    entity_maps["_coming_soon_ids"] = coming_soon_ids
+
+    grouped: dict[int, list[int]] = {}
+    from services.task_run_cancel import maybe_check_active_cancel
+
+    for idx, ph in enumerate(rows, start=1):
+        maybe_check_active_cancel(idx, every=50)
+        pid = int(ph.id)
+        rid = resolve_overlay_recipe_id_for_placeholder(
+            session,
+            pid,
+            entity_maps=entity_maps,
+            coming_soon_ids=coming_soon_ids,
+        )
+        if rid is None:
+            continue
+        grouped.setdefault(int(rid), []).append(pid)
+    for rid, ids in grouped.items():
+        grouped[rid] = sorted(ids)
+    return grouped
 
 
 def bind_recipe_context_for_placeholder(placeholder_id: int) -> object | None:
@@ -290,8 +431,6 @@ def enqueue_placeholder_overlays_for_ids(
     owns = session is None
     session = session or get_session()
     try:
-        from services.postgres.models import Placeholder
-
         recipes = (
             session.query(OverlayRecipe)
             .filter(OverlayRecipe.lane == "placeholder", OverlayRecipe.enabled == True)  # noqa: E712
@@ -299,16 +438,12 @@ def enqueue_placeholder_overlays_for_ids(
         )
         recipes_by_id = {int(r.id): r for r in recipes}
 
-        rows = (
-            session.query(Placeholder)
-            .filter(Placeholder.id.in_(pids), Placeholder.has_placeholder == True)  # noqa: E712
-            .all()
-        )
+        rows = load_active_placeholders_by_ids(session, pids)
         from services.source_of_truth.placeholder_art_reconciler import collect_coming_soon_placeholder_ids
 
         coming_soon_ids = set(collect_coming_soon_placeholder_ids(session))
         entity_maps = _bulk_placeholder_entity_maps(session, rows)
-        entity_maps["_rows"] = rows
+        entity_maps["_coming_soon_ids"] = coming_soon_ids
 
         grouped: dict[int, list[int]] = {}
         unmatched: list[int] = []
