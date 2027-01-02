@@ -540,7 +540,9 @@ def _overlay_live_with_seq(summary: dict[str, Any], live: dict[str, Any]) -> dic
         if done < total or phases_open:
             overall_pct = min(overall_pct, 99)
     elif phases_open or stage_key in ("scanning", "updating", "queued"):
-        overall_pct = 99
+        # Totals are not known yet (recipe rows seeded, pre-count still running).
+        # Stay in progress without looking almost done.
+        overall_pct = 0
         done = 0
     else:
         overall_pct = 100
