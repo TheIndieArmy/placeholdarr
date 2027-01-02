@@ -9,6 +9,12 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## [Unreleased]
 
+## Pre-release
+
+## Released
+
+## [0.15.0] - 2027-01-01
+
 ### Summary
 
 Overlays is now a first-class workspace: recipe-based layouts for placeholder and real libraries, per-recipe Studio, and baking on Plex, Jellyfin, and Emby. The new Overlays home ties recipes to libraries, run/revert/export, and overlay sync progress users can trust.
@@ -21,6 +27,7 @@ Overlays is now a first-class workspace: recipe-based layouts for placeholder an
 - **Real-library overlays**: Bake composed layouts onto finished posters on **Plex**, **Jellyfin**, and **Emby** from player-linked art, with parallel upload batches and live queued progress (#259).
 - **Jellyfin and Emby real libraries**: Full-library real overlay support with ratings and format metadata on baked posters; post-upload refresh behavior tuned for non-Plex servers (#259).
 - **Format badges on real files**: Real-library overlay compose uses configurable format badge packs (resolution, HDR, audio, edition) on finished posters (#259).
+- **Custom format badge packs**: Backend support for user-supplied real-file format badge packs is in place for future pack-management UI. Studio ships three bundled styles (Placeholdarr Rail, Nature Canopy, Forge Ember). Power users can drop a pack folder now and pick it in Studio: create `format_badge_packs/<pack_id>/` under appdata (`/config/format_badge_packs/<pack_id>/` in Docker, or `{APPDATA_PATH}/format_badge_packs/<pack_id>/` on a host install). The folder name is the pack id. Optional `manifest.json` may set `display_name`. Put transparent PNGs in `resolution/`, `hdr/`, `audio/`, and `edition/` named with the canonical keys (`4k.png`, `dv_hdr10.png`, `truehd_atmos.png`, `directors_cut.png`, and so on). `<key>_custom.png` wins over `<key>.png`. A pack needs at least one family PNG to appear. Reload Overlay Studio after adding files. On a real-library Resolution, HDR, Audio, or Edition label, enable art and choose the pack under **Badge pack**. A new pack id falls back to bundled Placeholdarr Rail for any missing key. A user folder that reuses a bundled id (`placeholdarr-rail`, `nature-canopy`, or `forge-ember`) replaces that pack, so include every key you still need. Save the recipe, then run the overlay so bakes pick up the new art.
 - **Real episode thumbs**: Landscape episode overlay thumbs upload per episode for attached TV libraries on real recipes (#259).
 - **Copy layout between recipes**: Copy a recipe layout to another recipe or create a new recipe from Studio or the Overlays list, with compatibility preview and overwrite confirmation (#262).
 - **Preview bake from Overlays list**: Open a JPEG preview bake for any recipe without entering Studio (#262).
@@ -48,10 +55,6 @@ Overlays is now a first-class workspace: recipe-based layouts for placeholder an
 - **Overlay sync large libraries**: Overlay sync placeholder pre-count no longer stalls for a long time on large libraries.
 - **Overlay sync Scanning**: Overlay sync shows Scanning as working during placeholder pre-count instead of leaving the phase pending.
 - **Overlay sync sidebar start**: Overlay sync sidebar stays at 0% until scan totals are known, instead of flashing 99% at 0/0.
-
-## Pre-release
-
-## Released
 
 ## [0.14.4] - 2026-12-20
 

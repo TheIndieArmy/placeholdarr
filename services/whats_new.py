@@ -21,6 +21,9 @@ class WhatsNewNotice:
     body: str
     cta_label: str | None = None
     cta_path: str | None = None
+    callout: str | None = None
+    callout_path: str | None = None
+    ctas: tuple[tuple[str, str], ...] = ()
     # When True, unmatched upgrades open the startup modal until acknowledged.
     requires_ack: bool = False
 
@@ -30,6 +33,46 @@ class WhatsNewNotice:
 # never see upgrade-only notices.
 # Titles omit the version — the UI groups notices under a version header.
 NOTICES: tuple[WhatsNewNotice, ...] = (
+    WhatsNewNotice(
+        id="overlays-0-15-0",
+        since_version="0.15.0",
+        title="New Year, New Overlays: Jellyfin/Emby, real files, overhauled UX",
+        callout=(
+            "Emby and Jellyfin users must now set their default placeholder libraries "
+            "in Settings → Paths."
+        ),
+        callout_path="/settings/paths",
+        body=(
+            "The new version of Poster Overlays is here. Overlays can now be applied to real files, "
+            "including content not managed through Arrs. Support for Emby and Jellyfin has also been "
+            "added. Overlays have moved out of Settings and into their own menu. The new UX gives you "
+            "more control over which overlays are applied where.\n\n"
+            "• Overlays can now be applied to real content files. Placeholdarr scans media server "
+            "libraries, so titles not managed by Placeholdarr or Arrs can be included.\n"
+            "  • Studio now offers dynamic Resolution, HDR, Audio, and Edition elements that "
+            "read file information. Use basic text, or choose one of the three included art styles.\n"
+            "• Jellyfin and Emby support has also been added.\n"
+            "• The overhauled UX offers greater flexibility. The overlays you want, where you want them.\n"
+            "  • You can create as many overlays as you like per profile and attach different "
+            "libraries to each.\n"
+            "  • That lets you create different looks for different libraries. Give your 4K "
+            "library its own overlay, or leave a library out to keep those posters clean.\n"
+            "• A new Overlay Sync task keeps everything updated.\n"
+            "  • The first sync after updating may take some time while overlays are re-established. "
+            "Thereafter, syncs only update what's needed.\n"
+            "  • Like other syncs, you can adjust the cadence in Settings → Library Sync.\n"
+            "    • Adjust Metadata recheck to control how long overlays stay valid before they are "
+            "checked for needed updates. This is especially helpful for content not managed by "
+            "Placeholdarr or Arrs.\n\n"
+            "Check the README for full details. As always, report issues and feedback on GitHub."
+        ),
+        ctas=(
+            ("Open Paths", "/settings/paths"),
+            ("Open Posters", "/posters"),
+            ("Open Library Sync", "/settings/library-sync"),
+        ),
+        requires_ack=True,
+    ),
     WhatsNewNotice(
         id="webhook-apikey",
         since_version="0.9.16",
@@ -739,6 +782,9 @@ def _notice_payload(notice: WhatsNewNotice) -> dict[str, Any]:
         "body": notice.body,
         "cta_label": notice.cta_label,
         "cta_path": notice.cta_path,
+        "callout": notice.callout,
+        "callout_path": notice.callout_path,
+        "ctas": [{"label": label, "path": path} for label, path in notice.ctas],
         "requires_ack": bool(notice.requires_ack),
     }
 

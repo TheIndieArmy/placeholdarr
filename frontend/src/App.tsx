@@ -3901,7 +3901,7 @@ export function App() {
 
         {whatsNewNotices.length > 0 ? (
           <div className="fixed inset-0 z-[90] flex items-center justify-center bg-[#0f1419]/85 backdrop-blur-sm p-6">
-            <div className="w-full max-w-lg max-h-[min(90vh,720px)] flex flex-col overflow-hidden rounded-2xl border border-[#424753]/40 bg-[#171c22] shadow-2xl">
+            <div className="w-full max-w-2xl max-h-[min(90vh,720px)] flex flex-col overflow-hidden rounded-2xl border border-[#424753]/40 bg-[#171c22] shadow-2xl">
               <div className="shrink-0 flex items-center justify-between gap-3 border-b border-[#424753]/40 bg-[#171c22] px-6 py-4">
                 <p className="text-[13px] font-headline uppercase tracking-widest text-slate-400">What&apos;s new</p>
                 <button
@@ -3926,18 +3926,45 @@ export function App() {
                       {group.notices.map((notice) => (
                         <div key={notice.id} className="space-y-2">
                           <h3 className="text-[20px] font-headline font-bold text-white">{notice.title}</h3>
-                          <p className="text-[16px] text-slate-300 leading-relaxed whitespace-pre-wrap">{notice.body}</p>
-                          {notice.cta_path && notice.cta_label ? (
-                            <button
-                              type="button"
-                              disabled={whatsNewBusy}
-                              className="text-[14px] font-headline uppercase tracking-wider text-slate-200 underline decoration-slate-500 underline-offset-4 hover:text-white disabled:opacity-50"
-                              onClick={() => {
-                                void acknowledgeWhatsNew(notice.cta_path as string);
-                              }}
-                            >
-                              {notice.cta_label}
-                            </button>
+                          {notice.callout ? (
+                            <div className="rounded-lg border border-amber-400/45 bg-amber-400/10 px-3 py-2 text-[15px] font-semibold text-amber-100 leading-relaxed">
+                              {notice.callout_path ? (
+                                <button
+                                  type="button"
+                                  disabled={whatsNewBusy}
+                                  className="text-left font-semibold text-amber-100 underline decoration-amber-200/70 underline-offset-4 hover:text-white disabled:opacity-50"
+                                  onClick={() => {
+                                    void acknowledgeWhatsNew(notice.callout_path as string);
+                                  }}
+                                >
+                                  {notice.callout}
+                                </button>
+                              ) : (
+                                notice.callout
+                              )}
+                            </div>
+                          ) : null}
+                          <WhatsNewNoticeBody body={notice.body} />
+                          {whatsNewNoticeCtas(notice).length ? (
+                            <div className="flex flex-wrap gap-x-4 gap-y-2 pt-1">
+                              {whatsNewNoticeCtas(notice).map((cta, idx) => (
+                                <button
+                                  key={`${notice.id}-${cta.path}`}
+                                  type="button"
+                                  disabled={whatsNewBusy}
+                                  className={
+                                    idx === 0 && notice.callout
+                                      ? "text-[14px] font-headline uppercase tracking-wider text-amber-200 underline decoration-amber-300/70 underline-offset-4 hover:text-white disabled:opacity-50"
+                                      : "text-[14px] font-headline uppercase tracking-wider text-slate-200 underline decoration-slate-500 underline-offset-4 hover:text-white disabled:opacity-50"
+                                  }
+                                  onClick={() => {
+                                    void acknowledgeWhatsNew(cta.path);
+                                  }}
+                                >
+                                  {cta.label}
+                                </button>
+                              ))}
+                            </div>
                           ) : null}
                         </div>
                       ))}
@@ -16514,6 +16541,83 @@ const COLLECTIONS_RECIPES_PATH = "/collections";
 const COLLECTIONS_ORDERING_PATH = "/collections/ordering";
 const POSTERS_PATH = "/posters";
 const POSTERS_LANGUAGE_PATH = "/posters/language";
+
+function whatsNewNoticeCtas(notice: WhatsNewNotice): { label: string; path: string }[] {
+  if (Array.isArray(notice.ctas) && notice.ctas.length) {
+    return notice.ctas.filter((cta) => cta.label && cta.path);
+  }
+  if (notice.cta_path && notice.cta_label) {
+    return [{ label: notice.cta_label, path: notice.cta_path }];
+  }
+  return [];
+}
+
+function WhatsNewNoticeBody(props: { body: string }) {
+  const blocks: ReactNode[] = [];
+  const lines = String(props.body || "").split("\n");
+  let listItems: { indent: number; text: string }[] = [];
+  let prose: string[] = [];
+
+  const flushProse = () => {
+    const text = prose.join("\n").trim();
+    prose = [];
+    if (!text) return;
+    blocks.push(
+      <p key={`p-${blocks.length}`} className="text-[16px] text-slate-300 leading-relaxed whitespace-pre-wrap">
+        {text}
+      </p>,
+    );
+  };
+
+  const flushList = () => {
+    if (!listItems.length) return;
+    const items = listItems;
+    listItems = [];
+    const renderLevel = (start: number, indent: number): { nodes: ReactNode[]; next: number } => {
+      const nodes: ReactNode[] = [];
+      let i = start;
+      while (i < items.length && items[i].indent >= indent) {
+        if (items[i].indent > indent) break;
+        const text = items[i].text;
+        const key = `li-${indent}-${i}`;
+        i += 1;
+        let nested: ReactNode = null;
+        if (i < items.length && items[i].indent > indent) {
+          const child = renderLevel(i, items[i].indent);
+          nested = <ul className="list-disc pl-5 space-y-1 mt-1">{child.nodes}</ul>;
+          i = child.next;
+        }
+        nodes.push(
+          <li key={key} className="leading-relaxed">
+            {text}
+            {nested}
+          </li>,
+        );
+      }
+      return { nodes, next: i };
+    };
+    const tree = renderLevel(0, items[0].indent);
+    blocks.push(
+      <ul key={`ul-${blocks.length}`} className="list-disc pl-5 space-y-1 text-[16px] text-slate-300">
+        {tree.nodes}
+      </ul>,
+    );
+  };
+
+  for (const line of lines) {
+    const match = line.match(/^(\s*)(?:[•\-]|\*)\s+(.*)$/);
+    if (match) {
+      flushProse();
+      listItems.push({ indent: match[1].length, text: match[2] });
+      continue;
+    }
+    flushList();
+    prose.push(line);
+  }
+  flushList();
+  flushProse();
+  return <div className="space-y-3">{blocks}</div>;
+}
 
 function OverlayRecipeStudioRoute(props: {
   recipeId: number;

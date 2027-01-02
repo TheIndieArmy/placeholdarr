@@ -7,6 +7,9 @@ export type WhatsNewNotice = {
   body: string;
   cta_label?: string | null;
   cta_path?: string | null;
+  callout?: string | null;
+  callout_path?: string | null;
+  ctas?: { label: string; path: string }[] | null;
   requires_ack?: boolean;
 };
 
