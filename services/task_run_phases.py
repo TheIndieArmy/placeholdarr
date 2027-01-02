@@ -1645,6 +1645,70 @@ def reconcile_stuck_art_backfill_tasks() -> int:
     return fixed
 
 
+def reconcile_stuck_overlay_sync_tasks() -> int:
+    """Repair overlays_sync runs stuck WORKING at ~99% after worker jobs finish."""
+    from services.overlay_sync_live import (
+        LIVE_KEY,
+        OVERLAY_SYNC_RECIPES_KEY,
+        _overlay_live_with_seq,
+        rebuild_overlay_sync_live,
+        reconcile_overlay_recipe_update_row,
+    )
+    from services.postgres.db import get_session
+    from services.postgres.models import ScheduledTaskRun
+    from services.task_run_history import mutate_task_run_summary
+
+    session = get_session()
+    fixed = 0
+    try:
+        rows = (
+            session.query(ScheduledTaskRun)
+            .filter(
+                ScheduledTaskRun.task_key == "overlays_sync",
+                ScheduledTaskRun.status == "working",
+            )
+            .all()
+        )
+        for row in rows:
+            task_run_id = int(row.id)
+            if _pending_jobs_for_overlay_sync_task(task_run_id):
+                continue
+
+            changed_holder: list[bool] = [False]
+
+            def _mutator(summary: dict[str, Any]) -> dict[str, Any]:
+                recipes = summary.get(OVERLAY_SYNC_RECIPES_KEY)
+                if not isinstance(recipes, dict):
+                    return summary
+                for key, recipe in recipes.items():
+                    if not isinstance(recipe, dict):
+                        continue
+                    if reconcile_overlay_recipe_update_row(
+                        recipe,
+                        idle_no_worker_jobs=True,
+                    ):
+                        changed_holder[0] = True
+                        recipes[key] = recipe
+                if not changed_holder[0]:
+                    return summary
+                summary[OVERLAY_SYNC_RECIPES_KEY] = recipes
+                summary[LIVE_KEY] = _overlay_live_with_seq(summary, rebuild_overlay_sync_live(summary))
+                return summary
+
+            mutate_task_run_summary(task_run_id, _mutator)
+
+            if try_complete_overlay_sync_task_run(task_run_id):
+                fixed += 1
+    finally:
+        session.close()
+    if fixed:
+        logger.info(
+            f"reconciled {fixed} stuck overlay sync task run(s)",
+            extra={"emoji_type": "success"},
+        )
+    return fixed
+
+
 def finalize_art_backfill_phase(
     task_run_id: int,
     art_run_id: str,

@@ -13,6 +13,16 @@ Sections appear in order: **Unreleased**, **Pre-release** (betas), then **Releas
 
 ## Released
 
+## [0.15.1] - 2027-01-02
+
+### Summary
+
+Overlay sync runs no longer hang at 99% when all worker jobs have finished but recipe progress counters never closed.
+
+### Fixed
+
+- **Overlay sync stuck at 99%**: When every batch finished but item counts lagged, or overlay jobs were idle with empty in-flight work, recipe rows now close and the parent task can finish. Loading **Tasks** history runs the same reconciler used for full sync art backfill (`reconcile_stuck_overlay_sync_tasks`). Batch completion also marks a recipe done when all batches are accounted for even if `update_done` is slightly short.
+
 ## [0.15.0] - 2027-01-01
 
 ### Summary

@@ -36,7 +36,10 @@ from services.task_run_history import (
     list_recent_runs,
     maybe_prune_old_task_runs,
 )
-from services.task_run_phases import reconcile_stuck_art_backfill_tasks
+from services.task_run_phases import (
+    reconcile_stuck_art_backfill_tasks,
+    reconcile_stuck_overlay_sync_tasks,
+)
 
 router = APIRouter()
 
@@ -234,6 +237,7 @@ async def tasks_history(
     """
     reconcile_stuck_art_backfill_tasks()
     reconcile_stuck_placeholder_refresh_tasks()
+    reconcile_stuck_overlay_sync_tasks()
     maybe_prune_old_task_runs()
     keys = None
     if task_keys is not None and str(task_keys).strip():

@@ -291,6 +291,79 @@ def mark_overlay_recipe_batch_failed(
         logger.debug(f"overlay recipe batch failed mark skipped: {exc}", extra={"emoji_type": "debug"})
 
 
+def reconcile_overlay_recipe_update_row(
+    row: dict[str, Any],
+    *,
+    idle_no_worker_jobs: bool = False,
+) -> bool:
+    """Repair recipe Updating counters when batches finished but the row never closed.
+
+    When ``idle_no_worker_jobs`` is true (no PENDING/CLAIMED overlay jobs for the sync),
+  also close idle recipes that still show working with empty ``in_flight`` so the parent
+    task can finish instead of sitting at 99%.
+    """
+    if not isinstance(row, dict):
+        return False
+    status = str(row.get("update_status") or "pending").strip().lower()
+    if status in ("done", "skipped", "failed"):
+        return False
+    in_flight = row.get("in_flight") if isinstance(row.get("in_flight"), dict) else {}
+    if in_flight:
+        return False
+
+    batches_total = int(row.get("batches_total") or 0)
+    batches_done = int(row.get("batches_done") or 0)
+    update_total = int(row.get("update_total") or 0)
+    update_done = int(row.get("update_done") or 0)
+    changed = False
+
+    if update_total <= 0:
+        row["update_status"] = "skipped"
+        row["in_flight"] = {}
+        return True
+
+    if batches_total > 0 and batches_done >= batches_total:
+        if update_done < update_total:
+            row["update_done"] = update_total
+            changed = True
+        row["update_status"] = "done"
+        row["in_flight"] = {}
+        return True
+
+    if update_done >= update_total and (batches_total <= 0 or batches_done >= batches_total):
+        row["update_status"] = "done"
+        row["in_flight"] = {}
+        return changed or status != "done"
+
+    if not idle_no_worker_jobs or status not in ("working", "pending"):
+        return changed
+
+    recipe_id = row.get("recipe_id") or row.get("id")
+    if batches_total > 0 and batches_done < batches_total:
+        row["batches_done"] = batches_total
+        changed = True
+    if update_done < update_total:
+        row["update_done"] = update_total
+        changed = True
+    row["update_status"] = "done"
+    row["in_flight"] = {}
+    logger.info(
+        f"Overlay sync reconciled idle recipe row to done recipe_id={recipe_id!r} "
+        f"(no overlay worker jobs left; re-run sync if items were missed)",
+        extra={"emoji_type": "info"},
+    )
+    return True
+
+
+def _refresh_overlay_recipe_update_status(row: dict[str, Any]) -> None:
+    """Set update_status from batch/item counters after a bump."""
+    reconcile_overlay_recipe_update_row(row, idle_no_worker_jobs=False)
+    status = str(row.get("update_status") or "pending").strip().lower()
+    update_total = int(row.get("update_total") or 0)
+    if status not in ("done", "skipped", "failed") and update_total > 0:
+        row["update_status"] = "working"
+
+
 def bump_overlay_recipe_update(
     summary: dict[str, Any],
     *,
@@ -311,18 +384,7 @@ def bump_overlay_recipe_update(
         row["update_done"] = int(row.get("update_done") or 0) + max(0, int(items_processed))
     if failed_inc:
         row["update_failed"] = int(row.get("update_failed") or 0) + int(failed_inc)
-    update_total = int(row.get("update_total") or 0)
-    update_done = int(row.get("update_done") or 0)
-    status = str(row.get("update_status") or "pending").strip().lower()
-    if status == "skipped":
-        pass
-    elif update_total <= 0:
-        row["update_status"] = "skipped"
-    elif update_done >= update_total and int(row.get("batches_done") or 0) >= int(row.get("batches_total") or 0):
-        row["update_status"] = "done"
-        row["in_flight"] = {}
-    else:
-        row["update_status"] = "working"
+    _refresh_overlay_recipe_update_status(row)
     _set_recipe_row(summary, recipe_id, row)
     return summary
 
